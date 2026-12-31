@@ -79,6 +79,8 @@ pub struct TextRun {
     pub underline: bool = false
     pub strike: bool = false
     pub shift: Shift = .Normal
+    /// Differs from the rest of the line when set.
+    pub paint: Option<Paint> = .None
 }
 
 /// One line of text. `width` is what the layout measured, so the checker can compare it.
@@ -93,8 +95,8 @@ pub struct Text {
     pub paint: Paint = .Ink
     /// Styled runs from left to right. Empty means the whole line is `text` in `font`.
     pub runs: Vec<TextRun> = []
-    /// Turned a quarter about its own point, so that it reads upwards.
-    pub turned: bool = false
+    /// Degrees turned clockwise about its own point. -90 reads upwards.
+    pub turn: f64 = 0.0
 }
 
 /// What a group means. The checker's rules depend on it.

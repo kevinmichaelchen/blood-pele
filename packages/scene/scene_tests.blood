@@ -101,10 +101,21 @@ test "the wrap shorthand is a setting" {
 
 test "turned text is written and checked standing up" {
     let s = Scene { kind: "x", width: 30.0, height: 100.0 }
-    s.text(Text { text: "side", x: 20.0, y: 50.0, width: 80.0, font: Font {}, turned: true })
+    s.text(Text { text: "side", x: 20.0, y: 50.0, width: 80.0, font: Font {}, turn: -90.0 })
     assert check(s).is_empty()
     assert to_svg(s).contains("transform=\"rotate(-90 20 50)\"")
     let short = Scene { kind: "x", width: 100.0, height: 30.0 }
-    short.text(Text { text: "side", x: 50.0, y: 15.0, width: 80.0, font: Font {}, turned: true })
+    short.text(Text { text: "side", x: 50.0, y: 15.0, width: 80.0, font: Font {}, turn: -90.0 })
     assert check(short).len() == 1
+}
+
+test "slanted text is checked where it lands" {
+    // 100 wide at 45 degrees reaches about 71 left and 71 down from its end.
+    let s = Scene { kind: "x", width: 100.0, height: 100.0 }
+    s.text(Text { text: "a", x: 85.0, y: 15.0, width: 100.0, font: Font {}, anchor: .End, turn: -45.0 })
+    assert check(s).is_empty()
+    assert to_svg(s).contains("rotate(-45 85 15)")
+    let low = Scene { kind: "x", width: 100.0, height: 100.0 }
+    low.text(Text { text: "a", x: 85.0, y: 40.0, width: 100.0, font: Font {}, anchor: .End, turn: -45.0 })
+    assert check(low).len() == 1
 }

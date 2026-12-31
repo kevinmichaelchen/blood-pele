@@ -687,19 +687,15 @@ priv fn node_rgba(custom: Vec<(str, u32)>, id: str, i: u64) -> u32 {
 
 pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
     let conf_w = cfg_num(src, "sankey.width", "width", 600.0, 1.0, 10000.0)
-    let first = draw_at(model, src, options, conf_w, m)?
-    let result = first
-    if options.max_width is .Some(avail) {
-        if std.f64.is_finite(avail) && avail > 0.0 && result.width > avail {
-            let floor = std.f64.min(160.0, conf_w)
-            let plot = conf_w
+    let result = draw_at(model, src, options, conf_w, m)?
+    if options.max_width is .Some(avail) && std.f64.is_finite(avail) && avail > 0.0 {
+        let floor = std.f64.min(160.0, conf_w)
+        let plot = conf_w
+        // A narrower chart can push a label to its bar's other side and grow again, so try a few times.
+        for _ in 0..8 {
+            if result.width <= avail || plot <= floor { break }
+            plot = std.f64.max(floor, plot - std.f64.max(8.0, result.width - avail))
             result = draw_at(model, src, options, plot, m)?
-            let round: u64 = 0
-            while round < 3 && result.width > avail && plot > floor {
-                plot = std.f64.max(floor, plot - (result.width - avail))
-                result = draw_at(model, src, options, plot, m)?
-                round += 1
-            }
         }
     }
     result
@@ -931,7 +927,15 @@ priv fn draw_at<M: scene.Measure>(model: Model, src: scene.Source, options: scen
                 }
             }
         }
-        scene.put(mut s, lab, x, cy, anchor, .Ink)
+        if pl.value.is_empty() || lab.lines.len() != 1 {
+            scene.put(mut s, lab, x, cy, anchor, .Ink)
+        } else {
+            let runs: Vec<scene.TextRun> = [
+                scene.TextRun { text: pl.text.clone(), font },
+                scene.TextRun { text: " ${pl.value}", font, paint: .Some(.Muted) },
+            ]
+            s.text(scene.Text { text: lab_text, x, y: font.baseline(cy), width: lab.width, font, anchor, runs })
+        }
         s.close()
     }
     s.close()

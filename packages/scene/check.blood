@@ -77,8 +77,16 @@ priv fn Text.bounds(t: Text) -> Rect {
     let x = match t.anchor { .Start => t.x, .Middle => t.x - t.width / 2.0, .End => t.x - t.width }
     let rise = t.font.size * 0.75
     let h = t.font.size * 0.95
-    if t.turned { return Rect { x: t.x - rise, y: t.y - (x - t.x + t.width), w: h, h: t.width } }
-    Rect { x, y: t.y - rise, w: t.width, h }
+    let flat = Rect { x, y: t.y - rise, w: t.width, h }
+    if t.turn == 0.0 { return flat }
+    let a = t.turn * std.f64.PI / 180.0
+    let (c, s) = (std.f64.cos(a), std.f64.sin(a))
+    let (left, right, top, bottom) = (flat.x - t.x, flat.right() - t.x, flat.y - t.y, flat.bottom() - t.y)
+    let x0 = std.f64.min(left * c, right * c) + std.f64.min(-top * s, -bottom * s)
+    let x1 = std.f64.max(left * c, right * c) + std.f64.max(-top * s, -bottom * s)
+    let y0 = std.f64.min(left * s, right * s) + std.f64.min(top * c, bottom * c)
+    let y1 = std.f64.max(left * s, right * s) + std.f64.max(top * c, bottom * c)
+    Rect { x: t.x + x0, y: t.y + y0, w: x1 - x0, h: y1 - y0 }
 }
 
 priv fn inside(inner: Rect, outer: Rect) -> bool {

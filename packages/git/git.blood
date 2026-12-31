@@ -37,6 +37,8 @@ priv const LABEL_GAP: f64 = 20.0
 priv const TAIL: f64 = 20.0
 priv const NOTCH: f64 = 7.0
 priv const TAG_GAP: f64 = 6.0
+/// Sine and cosine of 45 degrees.
+priv const HALF: f64 = 0.7071067811865476
 priv const SERIES: [u32; 8] = [
     0x5b7bd5ff, 0xe08a3cff, 0x4fa36cff, 0xc9557aff, 0x8c6bc8ff, 0x3aa0a8ff, 0xb8952fff, 0x7d8896ff,
 ]
@@ -792,6 +794,23 @@ priv fn sort_floats(mut list: Vec<f64>) {
     }
 }
 
+/// Where a tilted commit label goes: it ends at `x`, `y` beside its commit.
+@derive(Copy)
+priv struct Slant { x: f64, y: f64, degrees: f64, bounds: scene.Rect }
+
+/// Labels trail back towards the older commits, so they stay clear of the branch line.
+priv fn slant(x: f64, y: f64, l: scene.Label, vertical: bool, flip: bool) -> Slant {
+    let k = HALF * l.height / 2.0
+    let ax = if vertical { x - DOT - 3.0 - k } else { x + 3.0 }
+    let ay = if vertical { y } else { y + DOT + 3.0 + k }
+    let reach = HALF * l.width + k
+    let up = vertical && flip
+    // Two units of room for the background, which is a little larger than the text.
+    let top = if up { ay - reach } else { ay - k }
+    let bounds = scene.Rect { x: ax - reach, y: top, w: reach + k, h: reach + k }.grow(2.0)
+    Slant { x: ax, y: ay, degrees: if up { 45.0 } else { -45.0 }, bounds }
+}
+
 pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
     if model.direction != "LR" { return draw_dir(model, src, options, model.direction, m) }
     let across = draw_dir(model, src, options, "LR", m)
@@ -900,13 +919,7 @@ priv fn draw_dir<M: scene.Measure>(model: Model, src: scene.Source, options: sce
             let lw = l.width
             let lh = l.height
             if rotate {
-                if vertical {
-                    label_main = lw
-                    label_cross = lh
-                } else {
-                    label_main = lh
-                    label_cross = lw
-                }
+                label_cross = HALF * (lw + lh)
             } else {
                 if vertical {
                     label_main = lh
@@ -1027,38 +1040,26 @@ priv fn draw_dir<M: scene.Measure>(model: Model, src: scene.Source, options: sce
         if v.has_label && v.label is .Some(l) {
             let lw = l.width
             let lh = l.height
-            if !vertical {
-                if rotate {
-                    let cx = x
-                    let cy = y + DOT + 3.0 + lw / 2.0
-                    min_x = std.f64.min(min_x, cx - lh / 2.0 - 2.0)
-                    max_x = std.f64.max(max_x, cx + lh / 2.0 + 2.0)
-                    min_y = std.f64.min(min_y, cy - lw / 2.0 - 2.0)
-                    max_y = std.f64.max(max_y, cy + lw / 2.0 + 2.0)
-                } else {
-                    let cx = x
-                    let cy = y + DOT + 6.0 + lh / 2.0
-                    min_x = std.f64.min(min_x, cx - lw / 2.0 - 2.0)
-                    max_x = std.f64.max(max_x, cx + lw / 2.0 + 2.0)
-                    min_y = std.f64.min(min_y, cy - lh / 2.0 - 2.0)
-                    max_y = std.f64.max(max_y, cy + lh / 2.0 + 2.0)
-                }
+            if rotate {
+                let r = slant(x, y, l, vertical, flip).bounds
+                min_x = std.f64.min(min_x, r.x)
+                max_x = std.f64.max(max_x, r.right())
+                min_y = std.f64.min(min_y, r.y)
+                max_y = std.f64.max(max_y, r.bottom())
+            } else if !vertical {
+                let cx = x
+                let cy = y + DOT + 6.0 + lh / 2.0
+                min_x = std.f64.min(min_x, cx - lw / 2.0 - 2.0)
+                max_x = std.f64.max(max_x, cx + lw / 2.0 + 2.0)
+                min_y = std.f64.min(min_y, cy - lh / 2.0 - 2.0)
+                max_y = std.f64.max(max_y, cy + lh / 2.0 + 2.0)
             } else {
-                if rotate {
-                    let cx = x - DOT - 3.0 - lh / 2.0
-                    let cy = y
-                    min_x = std.f64.min(min_x, cx - lh / 2.0 - 2.0)
-                    max_x = std.f64.max(max_x, cx + lh / 2.0 + 2.0)
-                    min_y = std.f64.min(min_y, cy - lw / 2.0 - 2.0)
-                    max_y = std.f64.max(max_y, cy + lw / 2.0 + 2.0)
-                } else {
-                    let cx = x - DOT - 6.0 - lw / 2.0
-                    let cy = y
-                    min_x = std.f64.min(min_x, cx - lw / 2.0 - 2.0)
-                    max_x = std.f64.max(max_x, cx + lw / 2.0 + 2.0)
-                    min_y = std.f64.min(min_y, cy - lh / 2.0 - 2.0)
-                    max_y = std.f64.max(max_y, cy + lh / 2.0 + 2.0)
-                }
+                let cx = x - DOT - 6.0 - lw / 2.0
+                let cy = y
+                min_x = std.f64.min(min_x, cx - lw / 2.0 - 2.0)
+                max_x = std.f64.max(max_x, cx + lw / 2.0 + 2.0)
+                min_y = std.f64.min(min_y, cy - lh / 2.0 - 2.0)
+                max_y = std.f64.max(max_y, cy + lh / 2.0 + 2.0)
             }
         }
         if !v.tags.is_empty() {
@@ -1328,46 +1329,48 @@ priv fn draw_dir<M: scene.Measure>(model: Model, src: scene.Source, options: sce
         if v.has_label && v.label is .Some(l) {
             let lw = l.width
             let lh = l.height
-            if !vertical {
-                if rotate {
-                    let cx = x
-                    let cy = y + DOT + 3.0 + lw / 2.0
-                    let bounds = scene.Rect { x: cx - lh / 2.0 - 2.0, y: cy - lw / 2.0 - 2.0, w: lh + 4.0, h: lw + 4.0 }
-                    s.open(scene.Group { role: .Label, class: "commit-label", bounds: .Some(bounds) })
-                    scene.put_turned(mut s, l, cx, cy, .Muted)
-                    s.close()
-                } else {
-                    let cx = x
-                    let cy = y + DOT + 6.0 + lh / 2.0
-                    let bounds = scene.Rect { x: cx - lw / 2.0 - 2.0, y: cy - lh / 2.0 - 2.0, w: lw + 4.0, h: lh + 4.0 }
-                    s.open(scene.Group { role: .Label, class: "commit-label", bounds: .Some(bounds) })
-                    s.shape(scene.Shape {
-                        geom: .Box { rect: scene.Rect { x: cx - lw / 2.0 - 2.0, y: cy - lh / 2.0 + 1.0, w: lw + 4.0, h: lh - 2.0 }, radius: 3.0 },
-                        fill: .Background,
-                    })
-                    scene.put(mut s, l, cx, cy, .Middle, .Muted)
-                    s.close()
-                }
+            if rotate {
+                let at = slant(x, y, l, vertical, flip)
+                s.open(scene.Group { role: .Label, class: "commit-label", bounds: .Some(at.bounds) })
+                // The label's own background keeps lines it crosses from running through the words.
+                let along = HALF * (lw + 2.0)
+                let side = HALF * std.f64.max(lh / 2.0 - 2.0, 0.0)
+                let near = HALF * 2.0
+                let d = if at.degrees < 0.0 { 1.0 } else { -1.0 }
+                s.shape(scene.Shape {
+                    geom: .Path { segs: [
+                        .Move { x: at.x + near - side, y: at.y - d * (near + side) },
+                        .Line { x: at.x + near + side, y: at.y - d * (near - side) },
+                        .Line { x: at.x - along + side, y: at.y + d * (along + side) },
+                        .Line { x: at.x - along - side, y: at.y + d * (along - side) },
+                        .Close,
+                    ] },
+                    fill: .Background,
+                })
+                scene.put_slanted(mut s, l, at.x, at.y, .End, at.degrees, .Muted)
+                s.close()
+            } else if !vertical {
+                let cx = x
+                let cy = y + DOT + 6.0 + lh / 2.0
+                let bounds = scene.Rect { x: cx - lw / 2.0 - 2.0, y: cy - lh / 2.0 - 2.0, w: lw + 4.0, h: lh + 4.0 }
+                s.open(scene.Group { role: .Label, class: "commit-label", bounds: .Some(bounds) })
+                s.shape(scene.Shape {
+                    geom: .Box { rect: scene.Rect { x: cx - lw / 2.0 - 2.0, y: cy - lh / 2.0 + 1.0, w: lw + 4.0, h: lh - 2.0 }, radius: 3.0 },
+                    fill: .Background,
+                })
+                scene.put(mut s, l, cx, cy, .Middle, .Muted)
+                s.close()
             } else {
-                if rotate {
-                    let cx = x - DOT - 3.0 - lh / 2.0
-                    let cy = y
-                    let bounds = scene.Rect { x: cx - lh / 2.0 - 2.0, y: cy - lw / 2.0 - 2.0, w: lh + 4.0, h: lw + 4.0 }
-                    s.open(scene.Group { role: .Label, class: "commit-label", bounds: .Some(bounds) })
-                    scene.put_turned(mut s, l, cx, cy, .Muted)
-                    s.close()
-                } else {
-                    let cx = x - DOT - 6.0 - lw / 2.0
-                    let cy = y
-                    let bounds = scene.Rect { x: cx - lw / 2.0 - 2.0, y: cy - lh / 2.0 - 2.0, w: lw + 4.0, h: lh + 4.0 }
-                    s.open(scene.Group { role: .Label, class: "commit-label", bounds: .Some(bounds) })
-                    s.shape(scene.Shape {
-                        geom: .Box { rect: scene.Rect { x: cx - lw / 2.0 - 2.0, y: cy - lh / 2.0 + 1.0, w: lw + 4.0, h: lh - 2.0 }, radius: 3.0 },
-                        fill: .Background,
-                    })
-                    scene.put(mut s, l, cx, cy, .Middle, .Muted)
-                    s.close()
-                }
+                let cx = x - DOT - 6.0 - lw / 2.0
+                let cy = y
+                let bounds = scene.Rect { x: cx - lw / 2.0 - 2.0, y: cy - lh / 2.0 - 2.0, w: lw + 4.0, h: lh + 4.0 }
+                s.open(scene.Group { role: .Label, class: "commit-label", bounds: .Some(bounds) })
+                s.shape(scene.Shape {
+                    geom: .Box { rect: scene.Rect { x: cx - lw / 2.0 - 2.0, y: cy - lh / 2.0 + 1.0, w: lw + 4.0, h: lh - 2.0 }, radius: 3.0 },
+                    fill: .Background,
+                })
+                scene.put(mut s, l, cx, cy, .Middle, .Muted)
+                s.close()
             }
         }
         if !v.tags.is_empty() {

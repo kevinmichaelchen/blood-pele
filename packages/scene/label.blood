@@ -1115,29 +1115,36 @@ pub fn shorten<M: Measure>(l: Label, room: f64, m: M) -> Label {
 pub fn put(mut sc: Scene, l: Label, x: f64, cy: f64, anchor: Anchor, paint: Paint) {
     let top = cy - l.height / 2.0
     for i in 0..l.lines.len() {
-        put_line(mut sc, l, i, x, l.font.baseline(top + (i.to_f64() + 0.5) * l.line_height), anchor, paint, false)
+        put_line(mut sc, l, i, x, l.font.baseline(top + (i.to_f64() + 0.5) * l.line_height), anchor, paint, 0.0)
     }
 }
 
 /// Adds a label that reads upwards, centred on a point.
 pub fn put_turned(mut sc: Scene, l: Label, cx: f64, cy: f64, paint: Paint) {
-    let left = cx - l.height / 2.0
+    put_slanted(mut sc, l, cx, cy, .Middle, -90.0, paint)
+}
+
+/// Adds a label turned clockwise by `degrees` about a point on its middle line.
+pub fn put_slanted(mut sc: Scene, l: Label, x: f64, y: f64, anchor: Anchor, degrees: f64, paint: Paint) {
+    let a = degrees * std.f64.PI / 180.0
+    let (c, s) = (std.f64.cos(a), std.f64.sin(a))
     for i in 0..l.lines.len() {
-        put_line(mut sc, l, i, l.font.baseline(left + (i.to_f64() + 0.5) * l.line_height), cy, .Middle, paint, true)
+        let down = l.font.baseline((i.to_f64() + 0.5) * l.line_height - l.height / 2.0)
+        put_line(mut sc, l, i, x - s * down, y + c * down, anchor, paint, degrees)
     }
 }
 
-priv fn put_line(mut sc: Scene, l: Label, i: u64, x: f64, y: f64, anchor: Anchor, paint: Paint, turned: bool) {
+priv fn put_line(mut sc: Scene, l: Label, i: u64, x: f64, y: f64, anchor: Anchor, paint: Paint, turn: f64) {
     let line = l.lines[i]
     if line.runs.len() == 0 || line.width <= 0.0 { return }
     let r = line.runs[0]
     if line.runs.len() == 1 && !r.underline && !r.strike && r.shift == .Normal {
-        sc.text(Text { text: r.text.clone(), x, y, width: line.width, font: r.font, anchor, paint, turned })
+        sc.text(Text { text: r.text.clone(), x, y, width: line.width, font: r.font, anchor, paint, turn })
         return
     }
     let runs: Vec<TextRun> = []
     for run in line.runs {
         runs.push(TextRun { text: run.text.clone(), font: run.font, underline: run.underline, strike: run.strike, shift: run.shift })
     }
-    sc.text(Text { text: line.text.clone(), x, y, width: line.width, font: l.font, anchor, paint, runs, turned })
+    sc.text(Text { text: line.text.clone(), x, y, width: line.width, font: l.font, anchor, paint, runs, turn })
 }

@@ -291,3 +291,16 @@ test "mutated sankey text never traps or hangs" (seed: u64, mut random: std.Tape
         iter += 1
     }
 }
+
+test "the value in a label is quieter than the name" {
+    let svg = scene.to_svg(drawn("sankey-beta\nCoal,Power,25")?)
+    assert svg.contains("<tspan>Coal</tspan><tspan fill=")
+}
+
+test "every width a chart can fit is respected" {
+    let text = "sankey-beta\nLong node name here 0,Beta flow 1,40\nBeta flow 1,Long node name here 2,30\nLong node name here 2,Node C 3,20\nNode C 3,Long node name here 4,10\nLong node name here 0,Alpha 4,9"
+    for w in 260..660 {
+        let avail = w.to_f64()
+        assert drawn(text, scene.Options { max_width: .Some(avail) })?.width <= avail
+    }
+}

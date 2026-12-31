@@ -360,3 +360,12 @@ test "mutated git text never traps or hangs" (seed: u64, mut random: std.Tape) {
         iter += 1
     }
 }
+
+test "commit labels tilt away from the branch line" {
+    // Upright names sat on top of the line in top-to-bottom graphs.
+    for (dir, turn) in [("LR", "rotate(-45 "), ("TB", "rotate(-45 "), ("BT", "rotate(45 ")] {
+        let s = drawn("gitGraph $dir:\n  commit id: \"a rather long name\"\n  commit id: \"two\"")?
+        assert scene.check(s).is_empty()
+        assert scene.to_svg(s).contains(turn)
+    }
+}
