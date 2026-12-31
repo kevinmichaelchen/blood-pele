@@ -9,6 +9,8 @@ pub fn layout<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scen
         "sequenceDiagram" => sequence.draw(sequence.parse(src, options)?, src, options, m),
         "graph" | "flowchart" | "flowchart-elk" => flowchart.draw(flowchart.parse(src, options)?, src, options, m)?,
         "stateDiagram" | "stateDiagram-v2" => state.draw(state.parse(src, options)?, src, options, m)?,
+        "classDiagram" | "classDiagram-v2" => class.draw(class.parse(src, options)?, src, options, m)?,
+        "erDiagram" => er.draw(er.parse(src, options)?, src, options, m)?,
         other => fail .Unsupported { header: other.clone() },
     }
 }

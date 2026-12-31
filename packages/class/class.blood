@@ -1,0 +1,1183 @@
+/// Class diagrams: model and parser.
+namespace class
+
+@derive(Copy, Eq, Show)
+pub enum Dir { Tb, Bt, Lr, Rl }
+
+@derive(Copy, Eq, Show)
+pub enum EndKind { None, Aggregation, Extension, Composition, Dependency, Lollipop }
+
+@derive(Copy, Eq, Show)
+pub enum LineKind { Solid, Dashed }
+
+@derive(Copy, Eq, Show)
+pub enum Classifier { None, Static, Abstract }
+
+pub struct Member {
+    pub text: str,
+    pub method: bool,
+    pub classifier: Classifier,
+}
+
+pub struct ClassNode {
+    pub id: str,
+    pub kind: str,
+    pub label: str,
+    pub annotations: Vec<str>,
+    pub attributes: Vec<Member>,
+    pub methods: Vec<Member>,
+    pub css_classes: Vec<str>,
+    pub parent: Option<str>,
+    pub link: Option<str>,
+    pub tooltip: Option<str>,
+}
+
+pub struct Relation {
+    pub from_id: str,
+    pub to_id: str,
+    pub from_label: str,
+    pub to_label: str,
+    pub label: str,
+    pub start: EndKind,
+    pub end: EndKind,
+    pub line: LineKind,
+}
+
+pub struct Note {
+    pub id: str,
+    pub text: str,
+    pub target: Option<str>,
+    pub parent: Option<str>,
+}
+
+pub struct Interface {
+    pub id: str,
+    pub label: str,
+    pub owner: Option<str>,
+}
+
+pub struct Namespace {
+    pub id: str,
+    pub label: str,
+    pub parent: Option<str>,
+    pub explicit: bool,
+}
+
+pub struct Model {
+    pub title: Option<str> = .None
+    pub acc_title: Option<str> = .None
+    pub acc_descr: Option<str> = .None
+    pub direction: Dir = .Tb
+    pub classes: Vec<ClassNode> = []
+    pub relations: Vec<Relation> = []
+    pub notes: Vec<Note> = []
+    pub interfaces: Vec<Interface> = []
+    pub namespaces: Vec<Namespace> = []
+    pub class_defs: Map<str, flowchart.Style>
+    pub styles: Map<str, flowchart.Style>
+    pub css_assign: Vec<(str, str)> = []
+}
+
+pub struct Builder {
+    pub model: Model,
+    pub class_at: Map<str, u64>,
+    pub ns_at: Map<str, u64>,
+    pub note_count: u64 = 0,
+    pub interface_count: u64 = 0,
+    pub ns_stack: Vec<str> = [],
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let low = std.text.ascii_lower_str(src.header)
+    if low != "classdiagram" && low != "classdiagram-v2" {
+        fail .Unsupported { header: src.header.clone() }
+    }
+    let head = src.lines[0].text.clone()
+    let after_head = head[low.len()..head.len()].trim().clone()
+    let bad = ""
+    if !after_head.is_empty() {
+        // The header may be followed by a semicolon and statements.
+        if after_head.starts_with(";") {
+            bad = after_head[1..after_head.len()].trim().clone()
+        } else {
+            fail .Syntax { line: src.lines[0].at, message: "Unexpected text after the header: $after_head" }
+        }
+    }
+    let b = Builder {
+        model: Model {
+            title: src.title.clone(),
+            class_defs: Map.new(),
+            styles: Map.new(),
+        },
+        class_at: Map.new(),
+        ns_at: Map.new(),
+    }
+    if !bad.is_empty() {
+        let parts = split_semicolons(bad)
+        for p in parts { parse_statement(mut b, p.1, p.0)? }
+    }
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        i += 1
+        let text = line.text.clone()
+        if text.is_empty() { continue }
+        if text == "}" {
+            if b.ns_stack.is_empty() { fail .Syntax { line: line.at, message: "This } has no namespace to close." } }
+            let _ = b.ns_stack.pop() ?? ""
+            continue
+        }
+        if after_kw(text, "accDescr") is .Some(rest) {
+            let body = rest.trim().clone()
+            if body.starts_with("{") {
+                let inner = body[1..body.len()].clone()
+                let close = inner.find("}") ?? std.u64.MAX
+                if close < std.u64.MAX {
+                    set_acc_descr(mut b, inner[0..close].trim().clone())
+                } else {
+                    let parts: Vec<str> = []
+                    if !inner.trim().is_empty() { parts.push(inner.trim().clone()) }
+                    let closed = false
+                    while i < src.lines.len() {
+                        let l = src.lines[i]
+                        i += 1
+                        let t = l.text.clone()
+                        if t == "}" || t.ends_with("}") {
+                            if t != "}" {
+                                let piece = t[0..t.len() - 1].trim().clone()
+                                if !piece.is_empty() { parts.push(piece) }
+                            }
+                            closed = true
+                            break
+                        }
+                        if !t.is_empty() { parts.push(t) }
+                    }
+                    if !closed { fail .Syntax { line: line.at, message: "accDescr has no closing brace." } }
+                    set_acc_descr(mut b, std.text.join(parts, "\n"))
+                }
+            } else if body.starts_with(":") {
+                set_acc_descr(mut b, body[1..body.len()].trim().clone())
+            } else if !body.is_empty() {
+                set_acc_descr(mut b, body)
+            }
+            continue
+        }
+        if after_kw(text, "namespace") is .Some(rest) {
+            parse_namespace(mut b, rest, line.at)?;
+            continue
+        }
+        if after_kw(text, "classDef") is .Some(rest) {
+            parse_classdef(mut b, rest);
+            continue
+        }
+        if after_kw(text, "class") is .Some(rest) {
+            parse_class_stmt(mut b, rest, line.at, src.lines, mut i)?;
+            continue
+        }
+        if after_kw(text, "style") is .Some(rest) {
+            parse_style_stmt(mut b, rest);
+            continue
+        }
+        if after_kw(text, "cssClass") is .Some(rest) {
+            parse_cssclass(mut b, rest, line.at)?;
+            continue
+        }
+        if after_kw(text, "link") is .Some(rest) {
+            parse_link_stmt(mut b, rest, line.at, false)?;
+            continue
+        }
+        if after_kw(text, "click") is .Some(rest) {
+            parse_link_stmt(mut b, rest, line.at, true)?;
+            continue
+        }
+        if after_kw(text, "callback") is .Some(rest) {
+            parse_callback_stmt(mut b, rest, line.at)?;
+            continue
+        }
+        if after_kw(text, "note") is .Some(rest) {
+            parse_note(mut b, text, line.at)?;
+            continue
+        }
+        if after_kw(text, "direction") is .Some(rest) {
+            let d = parse_dir(rest) ?? fail .Syntax { line: line.at, message: "\"${rest.trim()}\" is not a direction." }
+            b.model.direction = d
+            continue
+        }
+        if after_kw(text, "accTitle") is .Some(rest) {
+            let body = strip_colon(rest);
+            if !body.is_empty() { b.model.acc_title = .Some(body) }
+            continue
+        }
+        if after_kw(text, "title") is .Some(rest) {
+            let body = strip_colon(rest);
+            if !body.is_empty() { b.model.title = .Some(body) }
+            continue
+        }
+        if text.starts_with("<<") {
+            parse_annotation_stmt(mut b, text, line.at)?;
+            continue
+        }
+        parse_statement(mut b, text, line.at)?;
+    }
+    if !b.ns_stack.is_empty() {
+        fail .Syntax { line: src.lines[src.lines.len() - 1].at, message: "A namespace has no closing brace." }
+    }
+    // Apply class assignments now that all classes exist.
+    let assigns = std.mem.take(mut b.model.css_assign)
+    for pair in assigns {
+        let id = pair.0.clone()
+        let cls = pair.1.clone()
+        if b.class_at.lookup(id) is .Some(idx) {
+            b.model.classes[idx].css_classes.push(cls)
+        }
+    }
+    let node_limit = std.f64.min(options.max_nodes.to_f64(), 4000.0).to_u64()
+    let edge_limit = std.f64.min(options.max_edges.to_f64(), 8000.0).to_u64()
+    let count = b.model.classes.len() + b.model.notes.len() + b.model.interfaces.len()
+    if count > node_limit { fail .Limit { what: "nodes", max: node_limit } }
+    if b.model.relations.len() > edge_limit { fail .Limit { what: "edges", max: edge_limit } }
+    b.model
+}
+
+priv fn set_acc_descr(mut b: Builder, raw: str) {
+    let parts: Vec<str> = []
+    for l in raw.split("\n") {
+        let t = l.trim().clone()
+        if !t.is_empty() { parts.push(move t) }
+    }
+    b.model.acc_descr = .Some(std.text.join(parts, "\n"))
+}
+
+priv fn strip_colon(rest: str) -> str {
+    let t = rest.trim().clone()
+    if t.starts_with(":") { t[1..t.len()].trim().clone() } else { t }
+}
+
+/// The rest of `text` after `word` as a whole keyword, with a leading colon removed.
+pub fn after_kw(text: str, word: str) -> Option<str> {
+    if !text.starts_with(word) { return .None }
+    if text.len() == word.len() { return .Some("") }
+    let b = text.byte(word.len())
+    if b != 32 && b != 9 && b != 58 { return .None }
+    .Some(text[word.len()..text.len()].trim().clone())
+}
+
+priv fn is_ws(b: u8) -> bool { b == 32 || b == 9 }
+
+pub fn parse_dir(raw: str) -> Option<Dir> {
+    let t = std.text.ascii_lower_str(raw.trim())
+    let word = first_word(t)
+    match word {
+        "tb" | "td" => .Some(.Tb),
+        "bt" => .Some(.Bt),
+        "lr" => .Some(.Lr),
+        "rl" => .Some(.Rl),
+        _ => .None,
+    }
+}
+
+priv fn first_word(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && !is_ws(s.byte(i)) && s.byte(i) != 58 && s.byte(i) != 59 { i += 1 }
+    s[0..i].clone()
+}
+
+pub fn first_token(text: str) -> str {
+    let s = text.trim()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 10 { break }
+        i += 1
+    }
+    s[0..i].clone()
+}
+
+pub fn rest_after_token(text: str) -> str {
+    let s = text.trim()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 10 { break }
+        i += 1
+    }
+    s[i..s.len()].trim().clone()
+}
+
+priv fn split_semicolons(text: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for part in text.split(";") {
+        let t = part.trim().clone()
+        if !t.is_empty() { out.push((0, move t)) }
+    }
+    out
+}
+
+priv fn trim_slice(s: str, a: u64, b: u64) -> str {
+    let lo = a
+    let hi = b
+    while lo < hi && (s.byte(lo) == 32 || s.byte(lo) == 9) { lo += 1 }
+    while hi > lo && (s.byte(hi - 1) == 32 || s.byte(hi - 1) == 9) { hi -= 1 }
+    s[lo..hi].clone()
+}
+
+priv fn name_byte_ok(b: u8) -> bool {
+    if is_ws(b) { return false }
+    match b {
+        123 | 125 | 91 | 93 | 40 | 41 | 58 | 59 | 44 | 34 | 60 | 62 | 42 | 124 | 38 | 96 => false,
+        _ => true,
+    }
+}
+
+/// Reads a name at or after `start`. Returns the cleaned name and the position after it.
+/// A name may be backtick quoted or contain `~generic~` parts.
+pub fn read_name_at(s: str, start: u64) -> (str, u64, bool) {
+    let n = s.len()
+    let i = start
+    while i < n && is_ws(s.byte(i)) { i += 1 }
+    if i >= n { return ("", i, false) }
+    if s.byte(i) == 96 {
+        let end = s.find_from("`", i + 1) catch { NotFound => return ("", n, false) }
+        return (s[i + 1..end].clone(), end + 1, true)
+    }
+    let mut_i = i
+    while mut_i < n {
+        let b = s.byte(mut_i)
+        if b == 126 {
+            let end = s.find_from("~", mut_i + 1) catch { NotFound => return ("", n, false) }
+            mut_i = end + 1
+            continue
+        }
+        if !name_byte_ok(b) { break }
+        if b == 45 && mut_i + 1 < n && s.byte(mut_i + 1) == 45 { break }
+        if b == 46 && mut_i + 1 < n && s.byte(mut_i + 1) == 46 { break }
+        mut_i += 1
+    }
+    if mut_i <= i { return ("", mut_i, false) }
+    (s[i..mut_i].clone(), mut_i, true)
+}
+
+pub fn strip_backticks(raw: str) -> str {
+    let t = raw.trim().clone()
+    if t.len() >= 2 && t.starts_with("`") && t.ends_with("`") {
+        return t[1..t.len() - 1].clone()
+    }
+    t
+}
+
+pub fn split_generic(id: str) -> (str, str) {
+    let at = id.find("~") catch { NotFound => return (id.clone(), "") }
+    if at == 0 { return (id.clone(), "") }
+    let end = id.find_from("~", at + 1) catch { NotFound => id.len() }
+    (id[0..at].clone(), id[at + 1..end].clone())
+}
+
+pub fn clean_id(raw: str) -> str {
+    let (name, _) = split_generic(strip_backticks(raw))
+    name
+}
+
+pub fn read_quoted(s: str, start: u64) -> (str, u64, bool) {
+    let n = s.len()
+    let i = start
+    while i < n && is_ws(s.byte(i)) { i += 1 }
+    if i >= n || s.byte(i) != 34 { return ("", i, false) }
+    let end = s.find_from("\"", i + 1) catch { NotFound => return ("", n, false) }
+    (s[i + 1..end].clone(), end + 1, true)
+}
+
+pub fn parse_member(raw: str, method_hint: bool) -> Member {
+    let input = raw.trim().clone()
+    if method_hint || input.contains(")") {
+        if try_parse_method(input, true) is .Some(m) { return m }
+        if method_hint {
+            // A method with no parentheses is kept as written.
+        }
+    }
+    parse_attribute(input)
+}
+
+priv fn is_visibility(b: u8) -> bool {
+    b == 43 || b == 45 || b == 35 || b == 126
+}
+
+pub fn generic_text(raw: str) -> str {
+    if !raw.contains("~") { return raw.clone() }
+    let at: Vec<u64> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == 126 { at.push(i) }
+        i += 1
+    }
+    if at.len() <= 1 { return raw.clone() }
+    let lead = at.len() % 2 != 0 && raw.starts_with("~")
+    let mut_lo: u64 = if lead { 1 } else { 0 }
+    let mut_hi: u64 = at.len()
+    let open: Vec<bool> = Vec.filled(at.len(), false)
+    let close: Vec<bool> = Vec.filled(at.len(), false)
+    while mut_lo + 1 <= mut_hi && mut_lo < mut_hi {
+        open[mut_lo] = true
+        close[mut_hi - 1] = true
+        mut_lo += 1
+        mut_hi -= 1
+    }
+    let out = ""
+    let mut_prev: u64 = 0
+    for k in 0..at.len() {
+        let p = at[k]
+        if p > mut_prev { out.push(raw[mut_prev..p].clone()) }
+        if open[k] { out.push("<") }
+        else if close[k] { out.push(">") }
+        else { out.push("~") }
+        mut_prev = p + 1
+    }
+    if mut_prev < raw.len() { out.push(raw[mut_prev..raw.len()].clone()) }
+    out
+}
+
+priv fn try_parse_method(input: str, allow: bool) -> Option<Member> {
+    let n = input.len()
+    // Find the last ')' and the '(' before it, like the class member grammar.
+    let close = find_last_byte(input, 41) ?? return .None
+    if close == 0 { return .None }
+    let open = find_last_before(input, 40, close) ?? return .None
+    if open == 0 { return .None }
+    let visible = is_visibility(input.byte(0)) && open > 1
+    let vis = if visible { input[0..1].clone() } else { "" }
+    let name_start = if visible { 1 } else { 0 }
+    let id_part = generic_text(input[name_start..open].trim().clone())
+    let params = generic_text(trim_slice(input, open + 1, close))
+    let mut_rest = close + 1
+    let classifier = ""
+    if mut_rest < n {
+        let next = input.byte(mut_rest)
+        if next == 36 || next == 42 {
+            classifier = input[mut_rest..mut_rest + 1].clone()
+            mut_rest += 1
+        } else if is_ws(next) {
+            mut_rest += 1
+        }
+    }
+    let mut_ret = trim_slice(input, mut_rest, n)
+    if classifier.is_empty() && !mut_ret.is_empty() {
+        let last = mut_ret.byte(mut_ret.len() - 1)
+        if last == 36 || last == 42 {
+            classifier = mut_ret[mut_ret.len() - 1..mut_ret.len()].clone()
+            mut_ret = mut_ret[0..mut_ret.len() - 1].trim().clone()
+        }
+    }
+    let cls: Classifier = if classifier == "$" { .Static } else if classifier == "*" { .Abstract } else { .None }
+    let display = "${vis}${id_part}(${params})"
+    let text = if mut_ret.is_empty() { display } else { "${display} : ${generic_text(mut_ret)}" }
+    .Some(Member { text: text.trim().clone(), method: allow, classifier: cls })
+}
+
+priv fn find_last_byte(s: str, b: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == b { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_last_before(s: str, b: u8, limit: u64) -> Option<u64> {
+    let i = limit
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == b { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_attribute(input: str) -> Member {
+    if input.is_empty() { return Member { text: "", method: false, classifier: .None } }
+    let first = input.byte(0)
+    let visible = is_visibility(first)
+    let mut_end = input.len()
+    let classifier = ""
+    if mut_end > 0 {
+        let last = input.byte(mut_end - 1)
+        if last == 36 || last == 42 {
+            classifier = input[mut_end - 1..mut_end].clone()
+            mut_end -= 1
+        }
+    }
+    let start = if visible { 1 } else { 0 }
+    let body = generic_text(trim_slice(input, start, mut_end))
+    let vis = if visible { input[0..1].clone() } else { "" }
+    let text = "${vis}${body}"
+    let cls: Classifier = if classifier == "$" { .Static } else if classifier == "*" { .Abstract } else { .None }
+    Member { text: text.trim().clone(), method: false, classifier: cls }
+}
+
+pub fn ensure_class(mut b: Builder, raw_id: str) -> u64 {
+    let cleaned = strip_backticks(raw_id)
+    let (id, kind) = split_generic(cleaned)
+    if b.class_at.lookup(id) is .Some(i) {
+        let idx = i
+        if !kind.is_empty() && b.model.classes[idx].kind.is_empty() {
+            b.model.classes[idx].kind = kind.clone()
+        }
+        return idx
+    }
+    let parent: Option<str> = if b.ns_stack.is_empty() { .None } else { .Some(b.ns_stack[b.ns_stack.len() - 1].clone()) }
+    let classes: Vec<str> = ["default"]
+    let idx = b.model.classes.len()
+    b.model.classes.push(ClassNode {
+        id: id.clone(),
+        kind,
+        label: id.clone(),
+        annotations: [],
+        attributes: [],
+        methods: [],
+        css_classes: classes,
+        parent,
+        link: .None,
+        tooltip: .None,
+    })
+    b.class_at.insert(id, idx)
+    idx
+}
+
+pub fn add_member_text(mut b: Builder, idx: u64, text: str) {
+    let t = text.trim().clone()
+    if t.is_empty() { return }
+    if t.starts_with("<<") && t.ends_with(">>") && t.len() >= 4 {
+        let a = t[2..t.len() - 2].trim().clone()
+        if !a.is_empty() { b.model.classes[idx].annotations.push(a) }
+        return
+    }
+    let member = parse_member(t, false)
+    if member.text.is_empty() { return }
+    if member.method {
+        b.model.classes[idx].methods.push(move member)
+    } else {
+        b.model.classes[idx].attributes.push(move member)
+    }
+}
+
+fn parse_annotation_stmt(mut b: Builder, text: str, line: u64) fails { scene.Error } {
+    let close = text.find_from(">>", 2) catch { NotFound => fail .Syntax { line, message: "An annotation has no closing >>." } }
+    let annotation = text[2..close].trim().clone()
+    let rest = text[close + 2..text.len()].trim().clone()
+    let (raw, _, ok) = read_name_at(rest, 0)
+    if !ok { fail .Syntax { line, message: "Expected a class name after an annotation." } }
+    let idx = ensure_class(mut b, raw)
+    if !annotation.is_empty() { b.model.classes[idx].annotations.push(annotation) }
+}
+
+priv fn parse_class_stmt(mut b: Builder, rest: str, line: u64, lines: [scene.Line], mut i: u64) fails { scene.Error } {
+    let (raw_name, pos, ok) = read_name_at(rest, 0)
+    if !ok { fail .Syntax { line, message: "Expected a class name." } }
+    let mut_p = pos
+    let n = rest.len()
+    // `class A,B hot` assigns a style class to the listed classes.
+    if mut_p < n && rest.byte(mut_p) == 44 {
+        let ids: Vec<str> = [raw_name.clone()]
+        while mut_p < n && rest.byte(mut_p) == 44 {
+            mut_p += 1
+            let (raw2, pos2, ok2) = read_name_at(rest, mut_p)
+            if !ok2 { fail .Syntax { line, message: "Expected a class name after comma." } }
+            ids.push(raw2)
+            mut_p = pos2
+        }
+        let classes_raw = rest[mut_p..n].trim().clone()
+        let classes: Vec<str> = []
+        for c in classes_raw.replace(",", " ").split(" ") {
+            let x = c.trim().clone()
+            if !x.is_empty() { classes.push(x) }
+        }
+        for id in ids {
+            let _ = ensure_class(mut b, id)
+            let nm = clean_id(id)
+            for c in classes { b.model.css_assign.push((nm.clone(), c.clone())) }
+        }
+        return
+    }
+    while mut_p < n && is_ws(rest.byte(mut_p)) { mut_p += 1 }
+    let mut_classes: Vec<str> = []
+    if mut_p + 2 < n && rest.byte(mut_p) == 58 && rest.byte(mut_p + 1) == 58 && rest.byte(mut_p + 2) == 58 {
+        let end = find_token_end(rest, mut_p + 3)
+        let raw = rest[mut_p + 3..end].clone()
+        if !raw.is_empty() {
+            for c in raw.replace(",", " ").split(" ") {
+                let t = c.trim().clone()
+                if !t.is_empty() { mut_classes.push(move t) }
+            }
+        }
+        mut_p = end
+    }
+    while mut_p < n && is_ws(rest.byte(mut_p)) { mut_p += 1 }
+    let mut_label = clean_name(raw_name)
+    let idx = ensure_class(mut b, raw_name)
+    for c in mut_classes { b.model.classes[idx].css_classes.push(c.clone()) }
+    // Optional label: class Name["..."]
+    if mut_p < n && rest.byte(mut_p) == 91 {
+        let close = rest.find_from("]", mut_p + 1) catch { NotFound => fail .Syntax { line, message: "A class label has no closing ]." } }
+        let inner = trim_slice(rest, mut_p + 1, close)
+        let stripped = if inner.len() >= 2 && inner.starts_with("\"") && inner.ends_with("\"") {
+            inner[1..inner.len() - 1].clone()
+        } else {
+            inner
+        }
+        mut_label = stripped
+        b.model.classes[idx].label = mut_label.clone()
+        mut_p = close + 1
+    }
+    while mut_p < n && is_ws(rest.byte(mut_p)) { mut_p += 1 }
+    // Optional annotation after the name: class Shape <<interface>>
+    if mut_p + 1 < n && rest.byte(mut_p) == 60 && rest.byte(mut_p + 1) == 60 {
+        let close = rest.find_from(">>", mut_p + 2) catch { NotFound => fail .Syntax { line, message: "An annotation has no closing >>." } }
+        let annotation = rest[mut_p + 2..close].trim().clone()
+        if !annotation.is_empty() { b.model.classes[idx].annotations.push(annotation) }
+        mut_p = close + 2
+    }
+    while mut_p < n && is_ws(rest.byte(mut_p)) { mut_p += 1 }
+    if mut_p >= n { return }
+    if rest.byte(mut_p) != 123 {
+        let tail = rest[mut_p..n].trim().clone()
+        if tail.starts_with(":::") {
+            let raw = rest[mut_p + 3..n].trim().clone()
+            for c in raw.replace(",", " ").split(" ") {
+                let t = c.trim().clone()
+                if !t.is_empty() { b.model.classes[idx].css_classes.push(t) }
+            }
+            return
+        }
+        for c in tail.replace(",", " ").split(" ") {
+            let t = c.trim().clone()
+            if !t.is_empty() { b.model.classes[idx].css_classes.push(t) }
+        }
+        return
+    }
+    // Class body.
+    let after = rest[mut_p + 1..n].clone()
+    if after.trim().is_empty() {
+        let mut_closed = false
+        while i < lines.len() {
+            let l = lines[i]
+            i += 1
+            let t = l.text.clone()
+            if t == "}" {
+                mut_closed = true
+                break
+            }
+            let close = find_unquoted(t, 125)
+            if close is .Some(c) {
+                let piece = t[0..c].trim().clone()
+                if !piece.is_empty() { add_member_text(mut b, idx, piece) }
+                mut_closed = true
+                break
+            }
+            add_member_text(mut b, idx, t)
+        }
+        if !mut_closed { fail .Syntax { line, message: "A class body has no closing brace." } }
+    } else {
+        let close = find_unquoted(after, 125)
+        if close is .Some(c) {
+            let inside = after[0..c].trim().clone()
+            if !inside.is_empty() { add_member_text(mut b, idx, inside) }
+            let tail = after[c + 1..after.len()].trim().clone()
+            if !tail.is_empty() { fail .Syntax { line, message: "Unexpected text after a class body." } }
+        } else {
+            let inside = after.trim().clone()
+            if !inside.is_empty() { add_member_text(mut b, idx, inside) }
+            let mut_closed = false
+            while i < lines.len() {
+                let l = lines[i]
+                i += 1
+                let t = l.text.clone()
+                if t == "}" { mut_closed = true; break }
+                let close2 = find_unquoted(t, 125)
+                if close2 is .Some(c) {
+                    let piece = t[0..c].trim().clone()
+                    if !piece.is_empty() { add_member_text(mut b, idx, piece) }
+                    mut_closed = true
+                    break
+                }
+                add_member_text(mut b, idx, t)
+            }
+            if !mut_closed { fail .Syntax { line, message: "A class body has no closing brace." } }
+        }
+    }
+}
+
+priv fn find_token_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if is_ws(b) || b == 123 || b == 91 || b == 60 { break }
+        i += 1
+    }
+    i
+}
+
+priv fn clean_name(raw: str) -> str {
+    strip_backticks(raw)
+}
+
+priv fn find_unquoted(s: str, ch: u8) -> Option<u64> {
+    let n = s.len()
+    let mut_i: u64 = 0
+    let quote = false
+    while mut_i < n {
+        let b = s.byte(mut_i)
+        if b == 34 { quote = !quote } else if !quote && b == ch { return .Some(mut_i) }
+        mut_i += 1
+    }
+    .None
+}
+
+priv fn parse_namespace(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let t = rest.trim().clone()
+    if t.is_empty() { fail .Syntax { line, message: "Expected a namespace name." } }
+    let brace = find_unquoted(t, 123) ?? fail .Syntax { line, message: "A namespace statement needs a {." }
+    let head = trim_slice(t, 0, brace)
+    let tail = t[brace + 1..t.len()].trim().clone()
+    if !tail.is_empty() { fail .Syntax { line, message: "Unexpected text after namespace {" } }
+    let name = head.clone()
+    let label: Option<str> = .None
+    if head.ends_with("]") {
+        let open = head.find("[") catch { NotFound => std.u64.MAX }
+        if open < std.u64.MAX {
+            let raw_name = trim_slice(head, 0, open)
+            let raw_label = trim_slice(head, open + 1, head.len() - 1)
+            name = strip_backticks(raw_name)
+            let stripped = if raw_label.len() >= 2 && raw_label.starts_with("\"") && raw_label.ends_with("\"") {
+                raw_label[1..raw_label.len() - 1].clone()
+            } else { raw_label }
+            label = .Some(stripped)
+        }
+    } else {
+        name = strip_backticks(name)
+    }
+    let prefix = if b.ns_stack.is_empty() { "" } else { b.ns_stack[b.ns_stack.len() - 1].clone() }
+    let qualified = add_namespace(mut b, name, label, prefix)
+    b.ns_stack.push(qualified)
+}
+
+priv fn add_namespace(mut b: Builder, id: str, label: Option<str>, prefix: str) -> str {
+    let qualified = if prefix.is_empty() { id.clone() } else { "${prefix}.${id}" }
+    let mut_parent = prefix.clone()
+    let mut_from: u64 = if prefix.is_empty() { 0 } else { prefix.len() + 1 }
+    loop {
+        let rest = qualified[mut_from..qualified.len()].clone()
+        let dot = rest.find(".") catch { NotFound => std.u64.MAX }
+        let leaf = dot == std.u64.MAX
+        let cur_end = if leaf { qualified.len() } else { mut_from + dot }
+        let part = if leaf { rest.clone() } else { rest[0..dot].clone() }
+        if b.ns_at.lookup(qualified[0..cur_end]) is .Some(i) {
+            if leaf {
+                b.model.namespaces[i].explicit = true
+                if label is .Some(l) { b.model.namespaces[i].label = l.clone() }
+            }
+        } else {
+            let idx = b.model.namespaces.len()
+            let chosen: str = if leaf && label is .Some(l) { l.clone() } else { part.clone() }
+            let parent: Option<str> = if mut_parent.is_empty() { .None } else { .Some(mut_parent.clone()) }
+            let ns_id = owned_slice(qualified, 0, cur_end)
+            b.model.namespaces.push(Namespace { id: ns_id.clone(), label: chosen, parent, explicit: leaf })
+            b.ns_at.insert(ns_id, idx)
+        }
+        if leaf { return qualified }
+        mut_parent = owned_slice(qualified, 0, cur_end)
+        mut_from = cur_end + 1
+    }
+}
+
+priv fn owned_slice(s: str, a: u64, b: u64) -> str {
+    s[a..b].clone()
+}
+
+priv fn parse_classdef(mut b: Builder, rest: str) {
+    let target = first_token(rest).clone()
+    let decls = rest_after_token(rest)
+    if target.is_empty() || decls.is_empty() { return }
+    let st = flowchart.parse_decls(decls)
+    for name in target.split(",") {
+        let n = name.trim().clone()
+        if n.is_empty() { continue }
+        let base = b.model.class_defs.lookup(n) ?? flowchart.Style {}
+        b.model.class_defs.insert(n, flowchart.merge_style(base, st))
+    }
+}
+
+priv fn parse_style_stmt(mut b: Builder, rest: str) {
+    let target = first_token(rest).clone()
+    let decls = rest_after_token(rest)
+    if target.is_empty() || decls.is_empty() { return }
+    let st = flowchart.parse_decls(decls)
+    for name in target.replace(",", " ").split(" ") {
+        let n = name.trim().clone()
+        if n.is_empty() { continue }
+        let base = b.model.styles.lookup(n) ?? flowchart.Style {}
+        b.model.styles.insert(n, flowchart.merge_style(base, st))
+    }
+}
+
+priv fn parse_cssclass(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let t = rest.trim().clone()
+    let quoted = t.starts_with("\"")
+    let ids_raw = if quoted {
+        let (q, _, ok) = read_quoted(t, 0)
+        if !ok { fail .Syntax { line, message: "A cssClass id list has no closing quote." } }
+        q
+    } else { first_token(t) }
+    let pos = if quoted {
+        let (_, end, _) = read_quoted(t, 0)
+        end
+    } else { ids_raw.len() }
+    let classes_raw = t[pos..t.len()].trim().clone()
+    if ids_raw.is_empty() || classes_raw.is_empty() { return }
+    let classes: Vec<str> = []
+    for c in classes_raw.replace(",", " ").split(" ") {
+        let x = c.trim().clone()
+        if !x.is_empty() { classes.push(x) }
+    }
+    for id in ids_raw.split(",") {
+        let name = clean_id(id.trim().clone())
+        if name.is_empty() { continue }
+        for c in classes { b.model.css_assign.push((name.clone(), c.clone())) }
+    }
+}
+
+priv fn parse_link_stmt(mut b: Builder, rest: str, line: u64, click: bool) fails { scene.Error } {
+    let (raw_id, pos, ok) = read_name_at(rest, 0)
+    if !ok { fail .Syntax { line, message: "Expected a class name." } }
+    let mut_p = pos
+    let n = rest.len()
+    while mut_p < n && is_ws(rest.byte(mut_p)) { mut_p += 1 }
+    let url_raw = ""
+    let mut_is_href = false
+    if click {
+        // click id href "url" ... or click id call fn() ...
+        let mut_e = mut_p
+        while mut_e < n && !is_ws(rest.byte(mut_e)) { mut_e += 1 }
+        let word = std.text.ascii_lower_str(rest[mut_p..mut_e].clone())
+        if word == "href" {
+            mut_is_href = true
+            mut_p = mut_e
+        } else if word == "call" || word == "callback" {
+            // Callbacks never run and draw nothing.
+            return
+        } else {
+            return
+        }
+        while mut_p < n && is_ws(rest.byte(mut_p)) { mut_p += 1 }
+    }
+    let (q, _end, ok2) = read_quoted(rest, mut_p)
+    if !ok2 {
+        if click && !mut_is_href { return }
+        fail .Syntax { line, message: "A link needs a quoted address." }
+    }
+    url_raw = q.trim().clone()
+    if !url_raw.is_empty() {
+        let url = scene.decode_entities(url_raw)
+        let id = clean_id(raw_id)
+        if b.class_at.lookup(id) is .Some(idx) {
+            b.model.classes[idx].link = .Some(url)
+            b.model.classes[idx].css_classes.push("clickable")
+        }
+    }
+}
+
+priv fn parse_callback_stmt(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let (_id, _, ok) = read_name_at(rest, 0)
+    if !ok { fail .Syntax { line, message: "Expected a class name." } }
+    // callbacks are ignored and draw nothing.
+}
+
+priv fn parse_note(mut b: Builder, text: str, line: u64) fails { scene.Error } {
+    let rest = text[4..text.len()].trim().clone()
+    let target: Option<str> = .None
+    if rest.starts_with("for") && rest.len() > 3 && (rest.byte(3) == 32 || rest.byte(3) == 9) {
+        let after = rest[3..rest.len()].trim().clone()
+        let (raw_id, pos, ok) = read_name_at(after, 0)
+        if !ok { fail .Syntax { line, message: "Expected a class name after note for." } }
+        target = .Some(clean_id(raw_id))
+        let mut_p = pos
+        while mut_p < after.len() && is_ws(after.byte(mut_p)) { mut_p += 1 }
+        let (qt, _, okq) = read_quoted(after, mut_p)
+        if !okq { fail .Syntax { line, message: "A note needs a quoted text." } }
+        add_note(mut b, qt, target)
+        return
+    }
+    let (qt, _, okq) = read_quoted(rest, 0)
+    if !okq { fail .Syntax { line, message: "A note needs a quoted text." } }
+    add_note(mut b, qt, .None)
+}
+
+priv fn add_note(mut b: Builder, text: str, target: Option<str>) {
+    let id = "note${b.model.notes.len()}"
+    let parent: Option<str> = if b.ns_stack.is_empty() { .None } else { .Some(b.ns_stack[b.ns_stack.len() - 1].clone()) }
+    b.model.notes.push(Note { id, text: text.clone(), target: target.clone(), parent })
+    b.note_count += 1
+}
+
+priv fn parse_statement(mut b: Builder, text: str, line: u64) fails { scene.Error } {
+    let s = text.trim().clone()
+    if s.is_empty() { return }
+    // A relation line has -- or .. outside quotes, unless a member colon comes before it.
+    let marker = find_line_marker(s)
+    let colon = find_top_colon(s)
+    if marker is .Some(mi) {
+        let member_first = colon is .Some(ci) && ci < mi
+        if !member_first {
+            parse_relation(mut b, s, line)?;
+            return
+        }
+    }
+    if colon is .Some(ci) {
+        let left = trim_slice(s, 0, ci)
+        let member = trim_slice(s, ci + 1, s.len())
+        let (raw_id, _, ok) = read_name_at(left, 0)
+        if !ok { fail .Syntax { line, message: "Expected a class name before :." } }
+        // Ensure the whole left side was the name (possibly with generic).
+        let idx = ensure_class(mut b, raw_id)
+        add_member_text(mut b, idx, member)
+        return
+    }
+    // A bare name declares a class, as Mermaid accepts.
+    let (raw_id, pos, ok) = read_name_at(s, 0)
+    if ok && s[pos..s.len()].trim().is_empty() {
+        let _ = ensure_class(mut b, raw_id)
+        return
+    }
+    fail .Syntax { line, message: "Could not read this statement: $s" }
+}
+
+priv fn find_top_colon(s: str) -> Option<u64> {
+    let n = s.len()
+    let i: u64 = 0
+    let quote = false
+    let backtick = false
+    while i < n {
+        let b = s.byte(i)
+        if quote {
+            if b == 34 { quote = false }
+        } else if backtick {
+            if b == 96 { backtick = false }
+        } else if b == 34 { quote = true }
+        else if b == 96 { backtick = true }
+        else if b == 58 {
+            if i + 2 < n && s.byte(i + 1) == 58 && s.byte(i + 2) == 58 {
+                i += 3
+                continue
+            }
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_line_marker(s: str) -> Option<u64> {
+    let n = s.len()
+    let i: u64 = 0
+    let quote = false
+    let backtick = false
+    while i + 1 < n {
+        let b = s.byte(i)
+        if quote {
+            if b == 34 { quote = false }
+        } else if backtick {
+            if b == 96 { backtick = false }
+        } else if b == 34 { quote = true }
+        else if b == 96 { backtick = true }
+        else if (b == 45 && s.byte(i + 1) == 45) || (b == 46 && s.byte(i + 1) == 46) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn marker_at_end(s: str) -> (EndKind, str) {
+    // A marker glued to a name must be unambiguous; o and * need a space before them.
+    let t = s.trim().clone()
+    let n = t.len()
+    if n == 0 { return (.None, t) }
+    if n >= 2 && t.ends_with("()") { return (.Lollipop, trim_slice(t, 0, n - 2)) }
+    if n >= 2 && t.ends_with("<|") { return (.Extension, trim_slice(t, 0, n - 2)) }
+    if n >= 2 && t.ends_with("|>") { return (.Extension, trim_slice(t, 0, n - 2)) }
+    let last = t.byte(n - 1)
+    if last == 60 { return (.Dependency, trim_slice(t, 0, n - 1)) }
+    if last == 62 { return (.Dependency, trim_slice(t, 0, n - 1)) }
+    if last == 42 || last == 111 {
+        let spaced = n == 1 || is_ws(t.byte(n - 2));
+        if spaced {
+            let prev = if n > 1 { t.byte(n - 2) } else { 32 }
+            // A lone "o" or "*" is not a class name marker without a preceding name.
+            if !is_ws(prev) || n > 1 {
+                return (if last == 42 { .Composition } else { .Aggregation }, trim_slice(t, 0, n - 1))
+            }
+        }
+    }
+    (.None, t)
+}
+
+priv fn marker_at_start(s: str) -> (EndKind, str) {
+    let t = s.trim().clone()
+    let n = t.len()
+    if n == 0 { return (.None, t) }
+    if n >= 2 && t.starts_with("()") { return (.Lollipop, trim_slice(t, 2, n)) }
+    if n >= 2 && t.starts_with("<|") { return (.Extension, trim_slice(t, 2, n)) }
+    if n >= 2 && t.starts_with("|>") { return (.Extension, trim_slice(t, 2, n)) }
+    let first = t.byte(0)
+    if first == 60 { return (.Dependency, trim_slice(t, 1, n)) }
+    if first == 62 { return (.Dependency, trim_slice(t, 1, n)) }
+    if first == 42 || first == 111 {
+        let spaced = n == 1 || is_ws(t.byte(1)) || t.byte(1) == 34 || t.byte(1) == 96;
+        if spaced {
+            let rest = trim_slice(t, 1, n)
+            if !rest.is_empty() {
+                return (if first == 42 { .Composition } else { .Aggregation }, rest)
+            }
+        }
+    }
+    (.None, t)
+}
+
+priv fn parse_relation(mut b: Builder, s: str, line: u64) fails { scene.Error } {
+    let marker = find_line_marker(s) ?? fail .Syntax { line, message: "Expected a relation line." }
+    let colon = find_end_colon(s, marker)
+    let body = if colon is .Some(ci) { trim_slice(s, 0, ci) } else { s.clone() }
+    let rel_label = if colon is .Some(ci) { strip_relation_label(trim_slice(s, ci + 1, s.len())) } else { "" }
+    let marker2 = find_line_marker(body) ?? fail .Syntax { line, message: "Expected a relation line." }
+    let line_kind: LineKind = if body.byte(marker2) == 45 { .Solid } else { .Dashed }
+    let left_raw = trim_slice(body, 0, marker2)
+    let right_raw = trim_slice(body, marker2 + 2, body.len())
+    if left_raw.is_empty() || right_raw.is_empty() {
+        fail .Syntax { line, message: "A relation needs a class on each side." }
+    }
+    let (start, left) = marker_at_end(left_raw)
+    // Left: optional quoted cardinality before the marker was stripped, so parse name then label.
+    let (left_name_raw, left_label, left_classes, ok_l) = parse_named_end(left, true)
+    if !ok_l { fail .Syntax { line, message: "Could not read the left side of a relation." } }
+    let (end, right) = marker_at_start(right_raw)
+    let (right_name_raw, right_label, right_classes, ok_r) = parse_named_end(right, false)
+    if !ok_r { fail .Syntax { line, message: "Could not read the right side of a relation." } }
+    let from_name = clean_id(left_name_raw)
+    let to_name = clean_id(right_name_raw)
+    if from_name.is_empty() || to_name.is_empty() {
+        fail .Syntax { line, message: "A relation needs a class on each side." }
+    }
+    let from_title = trim_title(left_label)
+    let to_title = trim_title(right_label)
+    for c in left_classes { b.model.css_assign.push((from_name.clone(), c.clone())) }
+    for c in right_classes { b.model.css_assign.push((to_name.clone(), c.clone())) }
+    // Lollipop ends make an interface text node instead of a class.
+    if start == .Lollipop && end == .None {
+        let _ = ensure_class(mut b, to_name)
+        let iface_id = "interface${b.model.interfaces.len()}"
+        b.model.interfaces.push(Interface { id: iface_id.clone(), label: from_name, owner: .Some(to_name.clone()) })
+        b.model.relations.push(Relation {
+            from_id: iface_id, to_id: to_name, from_label: from_title,
+            to_label: to_title, label: rel_label, start, end, line: line_kind,
+        })
+        return
+    }
+    if end == .Lollipop && start == .None {
+        let _ = ensure_class(mut b, from_name)
+        let iface_id = "interface${b.model.interfaces.len()}"
+        b.model.interfaces.push(Interface { id: iface_id.clone(), label: to_name, owner: .Some(from_name.clone()) })
+        b.model.relations.push(Relation {
+            from_id: from_name, to_id: iface_id, from_label: from_title,
+            to_label: to_title, label: rel_label, start, end, line: line_kind,
+        })
+        return
+    }
+    let _ = ensure_class(mut b, from_name)
+    let _ = ensure_class(mut b, to_name)
+    b.model.relations.push(Relation {
+        from_id: from_name, to_id: to_name, from_label: from_title,
+        to_label: to_title, label: rel_label, start, end, line: line_kind,
+    })
+}
+
+priv fn find_end_colon(s: str, after: u64) -> Option<u64> {
+    let n = s.len()
+    let i = after + 2
+    let quote = false
+    let backtick = false
+    while i < n {
+        let b = s.byte(i)
+        if quote {
+            if b == 34 { quote = false }
+        } else if backtick {
+            if b == 96 { backtick = false }
+        } else if b == 34 { quote = true }
+        else if b == 96 { backtick = true }
+        else if b == 58 {
+            if i + 2 < n && s.byte(i + 1) == 58 && s.byte(i + 2) == 58 {
+                i += 3
+                continue
+            }
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn strip_relation_label(raw: str) -> str {
+    let t = raw.trim().clone()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        return t[1..t.len() - 1].clone()
+    }
+    t
+}
+
+/// Parses `name[:::class] "cardinality"` on one side.
+priv fn parse_named_end(raw: str, _left: bool) -> (str, str, Vec<str>, bool) {
+    let t = raw.trim().clone()
+    if t.is_empty() { return ("", "", [], false) }
+    if t.starts_with("\"") {
+        let (q, end, ok) = read_quoted(t, 0)
+        if !ok { return ("", "", [], false) }
+        let rest = t[end..t.len()].trim().clone()
+        let (name, classes, after) = read_name_classes(rest, 0)
+        if name.is_empty() { return ("", "", [], false) }
+        if !rest[after..rest.len()].trim().is_empty() { return ("", "", [], false) }
+        return (name, q, classes, true)
+    }
+    let (name, classes, pos) = read_name_classes(t, 0)
+    if name.is_empty() { return ("", "", [], false) }
+    let rest = t[pos..t.len()].trim().clone()
+    if rest.is_empty() { return (name, "", classes, true) }
+    if rest.starts_with("\"") {
+        let (q, _, okq) = read_quoted(rest, 0)
+        if !okq { return ("", "", [], false) }
+        return (name, q, classes, true)
+    }
+    return ("", "", [], false)
+}
+
+priv fn read_name_classes(s: str, start: u64) -> (str, Vec<str>, u64) {
+    let (raw, mut_pos, ok) = read_name_at(s, start)
+    let classes: Vec<str> = []
+    if !ok { return ("", classes, mut_pos) }
+    let n = s.len()
+    if mut_pos + 2 < n && s.byte(mut_pos) == 58 && s.byte(mut_pos + 1) == 58 && s.byte(mut_pos + 2) == 58 {
+        let begin = mut_pos + 3
+        let mut_e = begin
+        while mut_e < n {
+            let b = s.byte(mut_e)
+            if is_ws(b) || b == 34 { break }
+            mut_e += 1
+        }
+        let suffix = s[begin..mut_e].clone()
+        for c in suffix.replace(",", " ").split(" ") {
+            let x = c.trim().clone()
+            if !x.is_empty() { classes.push(x) }
+        }
+        mut_pos = mut_e
+    }
+    (raw, classes, mut_pos)
+}
+
+priv fn trim_title(t: str) -> str {
+    let s = t.trim().clone()
+    if s == "none" { "" } else { s }
+}
