@@ -67,7 +67,7 @@ Building it needs LLVM's `clang` and `wasm-ld`, because Apple's `clang` cannot t
 ## Order of work
 
 1. **Foundation.** Scene, SVG, checker, pie chart, command-line tool. *Done.*
-2. **Layered layout and sequence diagrams.** The two hardest and most used parts. *Sequence diagrams done.*
+2. **Layered layout and sequence diagrams.** The two hardest and most used parts. *Done.*
 3. **Styled text in labels:** bold, italic, HTML tags and entities such as `&lt;`. Shared by every type. *Done.*
 4. **Flowchart,** then class, state and entity diagrams.
 5. **The remaining types,** simplest first, following [parity.md](parity.md).
