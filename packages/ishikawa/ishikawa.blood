@@ -367,13 +367,16 @@ priv fn across_draw<M: scene.Measure>(model: Ishikawa, options: scene.Options, m
                 s.close()
             }
         }
-        // Arrowhead where the bone meets the spine.
+        // The rib, which starts at its box and points at the spine.
         let dx = SLANT / slanted
-        let dy = sign / slanted
+        let dy = -sign / slanted
         let bx = ax - dx * ARROW
         let by = oy - dy * ARROW
         let px = -dy * 3.36
         let py = dx * 3.36
+        s.open(scene.Group { role: .Edge, class: "edge rib", id: "rib-${ci3}" })
+        s.shape(scene.Shape { geom: .Path { segs: [.Move { x: end_x, y: end_y }, .Line { x: ax - dx * (ARROW - 1.0), y: oy - dy * (ARROW - 1.0) }] }, stroke: .Line })
+        s.close()
         s.open(scene.Group { role: .Plain, class: "marker" })
         s.shape(scene.Shape {
             geom: .Path { segs: [

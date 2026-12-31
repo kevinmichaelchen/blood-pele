@@ -67,7 +67,7 @@ test "draws spine, head, category boxes, cause labels and edges" {
     assert s.kind == "ishikawa"
     assert count_role(s, .Node) == 2
     assert count_role(s, .Label) == 1
-    assert count_role(s, .Edge) == 2
+    assert count_role(s, .Edge) == 3
     let svg = scene.to_svg(s)
     assert svg.contains("Blurry")
     assert svg.contains("Effect")
@@ -193,4 +193,23 @@ test "mutated ishikawa text never traps or hangs" (seed: u64, mut random: std.Ta
         assert mutated_ok(text)
         iter += 1
     }
+}
+
+test "each category has a rib from its box to the spine" {
+    let src = scene.read("ishikawa\n Effect\n  Above\n   Cause\n  Below\n")?
+    let s = draw(parse(src)?, src, scene.Options {}, scene.TableMeasure {})
+    let spine = 0.0
+    let ribs: u64 = 0
+    let class = ""
+    for item in s.items {
+        match item {
+            .Open(g) => class = g.class.clone(),
+            .Shape(shape) => if shape.geom is .Path { segs } && segs.len() == 2 && segs[1] is .Line { y, .. } {
+                if class == "edge spine" { spine = y }
+                if class == "edge rib" { ribs += 1; assert std.f64.abs(y - spine) < 8.0 }
+            }
+            _ => {}
+        }
+    }
+    assert ribs == 2
 }
