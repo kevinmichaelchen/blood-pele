@@ -313,7 +313,7 @@ pub fn parse_date(input: str, template: str, anchor: i64) -> Option<i64> {
         if rest.starts_with("[") {
             let end = rest.find_from("]", 1) catch { NotFound => rest.len() }
             let lit = if end > 1 { rest[1..end].clone() } else { "" }
-            if r.pos + lit.len() > text.len() || text[r.pos..r.pos + lit.len()] != lit {
+            if !scene.matches_at(text, r.pos, lit) {
                 return .None
             }
             r.pos += lit.len()
@@ -349,7 +349,7 @@ pub fn parse_date(input: str, template: str, anchor: i64) -> Option<i64> {
             if !nr.ok { return .None }
             r.pos = nr.pos
             let suf = ordinal_suffix(v)
-            if r.pos + suf.len() > text.len() || text[r.pos..r.pos + suf.len()] != suf { return .None }
+            if !scene.matches_at(text, r.pos, suf) { return .None }
             r.pos += suf.len(); d_opt = .Some(v); ti += 2
         } else if rest.starts_with("DD") {
             let (v, nr) = read_digits(text, r, 1, 2)

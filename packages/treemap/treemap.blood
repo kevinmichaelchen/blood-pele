@@ -57,8 +57,11 @@ priv fn split_style_decls(raw: str) -> Vec<(str, str)> {
     while i < n {
         let b = raw.byte(i)
         if b == 92 && i + 1 < n {
-            cur.push(raw[i..i + 2].clone())
-            i += 2
+            cur.push("\\")
+            i += 1
+            let next = std.text.decode_char(raw, i)
+            std.text.push_char(mut cur, next.c)
+            i += next.len
             continue
         }
         if b == 40 { depth += 1 }
@@ -69,8 +72,9 @@ priv fn split_style_decls(raw: str) -> Vec<(str, str)> {
             i += 1
             continue
         }
-        std.text.push_char(mut cur, std.text.decode_char(raw, i).c)
-        i += 1
+        let next = std.text.decode_char(raw, i)
+        std.text.push_char(mut cur, next.c)
+        i += next.len
     }
     parts.push(cur)
     for part in parts {

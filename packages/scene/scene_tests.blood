@@ -119,3 +119,13 @@ test "slanted text is checked where it lands" {
     low.text(Text { text: "a", x: 85.0, y: 40.0, width: 100.0, font: Font {}, anchor: .End, turn: -45.0 })
     assert check(low).len() == 1
 }
+
+test "text is matched at any byte" {
+    // Byte 2 is inside the wide character.
+    let text = "a\u{394}Bc"
+    assert !matches_at(text, 2, "B")
+    assert matches_at(text, 3, "Bc")
+    assert !matches_at(text, 3, "Bcd")
+    assert !matches_at(text, 99, "")
+    assert matches_at_any_case(text, 3, "bC")
+}

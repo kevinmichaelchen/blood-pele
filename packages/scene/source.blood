@@ -121,3 +121,20 @@ pub fn read(input: str, options: Options = Options {}) -> Source fails { Error }
     }
     Source { header, title, config, lines }
 }
+
+/// Whether `pat` starts at byte `at`. Unlike comparing a slice, this is safe at any byte: a slice
+/// that ends inside a wide character traps.
+pub fn matches_at(text: str, at: u64, pat: str) -> bool {
+    if at > text.len() || pat.len() > text.len() - at { return false }
+    for i in 0..pat.len() { if text.byte(at + i) != pat.byte(i) { return false } }
+    true
+}
+
+/// `matches_at`, ignoring the case of ASCII letters.
+pub fn matches_at_any_case(text: str, at: u64, pat: str) -> bool {
+    if at > text.len() || pat.len() > text.len() - at { return false }
+    for i in 0..pat.len() { if lower(text.byte(at + i)) != lower(pat.byte(i)) { return false } }
+    true
+}
+
+priv fn lower(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }

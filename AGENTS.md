@@ -10,6 +10,7 @@ Read [docs/architecture.md](docs/architecture.md) first. [docs/parity.md](docs/p
 - **Write it, do not port it.** Pele is a reference for behaviour. Do not translate its source or Blood's `pkg/mermaid` line by line.
 - **Do not repeat Pele's bugs.** They are listed in [docs/research/pele-issues.md](docs/research/pele-issues.md). Add a test for each one your type could have.
 - Diagram text is untrusted. No input may trap, hang, or produce a script or unsafe link. Bound every loop by input size, and enforce `scene.Options` limits.
+- Match text with `scene.matches_at`, never by cutting a slice of a fixed length: a slice that ends inside a wide character traps.
 - The same input must give the same output. No clocks, randomness or unordered iteration.
 - Comments explain why, briefly. No comments that restate code.
 

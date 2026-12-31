@@ -259,7 +259,7 @@ priv fn parse_bracket_label(mut p: Cur, line: u64, closer: str) -> str fails { s
         let k = i + 1
         let j = k
         while j < p.text.len() && ws(p.text.byte(j)) { j += 1 }
-        if j + close_len > p.text.len() || p.text[j..j + close_len] != closer {
+        if !scene.matches_at(p.text, j, closer) {
             fail fail_at(line, "A shape label is not closed properly.")
         }
         p.at = j + close_len

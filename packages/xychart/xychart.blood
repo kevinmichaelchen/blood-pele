@@ -75,7 +75,7 @@ priv fn find_outside(raw: str, pat: str) -> u64 {
             i += 1
             continue
         }
-        if raw[i..n].starts_with(pat) { return i }
+        if scene.matches_at(raw, i, pat) { return i }
         i += 1
     }
     std.u64.MAX

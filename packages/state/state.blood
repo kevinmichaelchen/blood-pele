@@ -108,7 +108,7 @@ pub fn fail_at(line: u64, msg: str) -> scene.Error {
 /// Matches `word` case-insensitively at the start of `text`, ending at a space, tab, colon or end.
 priv fn kw(text: str, word: str) -> Option<str> {
     if text.len() < word.len() { return .None }
-    if std.text.ascii_lower_str(text[0..word.len()].clone()) != word { return .None }
+    if !scene.matches_at_any_case(text, 0, word) { return .None }
     if text.len() == word.len() { return .Some("") }
     let b = text.byte(word.len())
     if b == 32 || b == 9 || b == 58 {

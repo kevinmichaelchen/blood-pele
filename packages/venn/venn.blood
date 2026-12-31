@@ -45,7 +45,7 @@ priv fn starts_kw(text: str, kw: str) -> Option<str> {
     let n = text.len()
     let m = kw.len()
     if n < m { return .None }
-    if std.text.ascii_lower_str(text[0..m].clone()) != std.text.ascii_lower_str(kw) { return .None }
+    if !scene.matches_at_any_case(text, 0, kw) { return .None }
     if n > m {
         let b = text.byte(m)
         if b == 45 || is_word(b) { return .None }

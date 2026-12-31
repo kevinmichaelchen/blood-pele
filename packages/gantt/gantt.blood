@@ -139,7 +139,7 @@ priv fn parse_click(mut model: Gantt, line: scene.Line, rest: str) fails { scene
     let n = low.len()
     let at: u64 = 0
     while at + 4 <= n {
-        if low[at..at + 4] == "href" {
+        if scene.matches_at(low, at, "href") {
             let before = at == 0 || is_space(low.byte(at - 1));
             let after = at + 4 == n || is_space(low.byte(at + 4));
             if before && after { href_at = at; has_href = true; break }

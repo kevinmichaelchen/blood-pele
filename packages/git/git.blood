@@ -51,7 +51,7 @@ priv fn starts_kw(text: str, kw: str) -> Option<str> {
     let n = text.len()
     let m = kw.len()
     if n < m { return .None }
-    if text[0..m].clone() != kw { return .None }
+    if !scene.matches_at(text, 0, kw) { return .None }
     if n > m {
         let b = text.byte(m)
         if is_word(b) || b == 45 { return .None }
@@ -89,8 +89,7 @@ priv fn take_byte(mut c: Cur) {
 
 priv fn starts_prop(mut c: Cur, pat: str) -> bool {
     skip(mut c)
-    if c.pos + pat.len() > c.text.len() { return false }
-    c.text[c.pos..c.pos + pat.len()].clone() == pat
+    scene.matches_at(c.text, c.pos, pat)
 }
 
 priv fn take_prop(mut c: Cur, pat: str) {
