@@ -4,5 +4,5 @@ Package {
     version: "0.1.0"
     src: "."
     entry: "pele.main"
-    deps: [Dep { name: "scene" }, Dep { name: "pie" }, Dep { name: "sequence" }]
+    deps: [Dep { name: "scene" }, Dep { name: "pie" }, Dep { name: "sequence" }, Dep { name: "flowchart" }]
 }

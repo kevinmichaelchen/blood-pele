@@ -1,0 +1,206 @@
+/// Edge geometry: outline clipping, curves and marker shapes.
+namespace flowchart
+
+pub struct RouteResult {
+    pub segs: Vec<scene.Seg>,
+    pub has_line: bool,
+    pub start_tip: P = P { x: 0.0, y: 0.0 },
+    pub end_tip: P = P { x: 0.0, y: 0.0 },
+    pub start_out: P = P { x: 1.0, y: 0.0 },
+    pub end_out: P = P { x: 1.0, y: 0.0 },
+}
+
+pub fn norm_vec(dx: f64, dy: f64) -> P {
+    let len = std.f64.hypot(dx, dy)
+    if len < 1e-9 { return P { x: 1.0, y: 0.0 } }
+    P { x: dx / len, y: dy / len }
+}
+
+pub fn cross(ax: f64, ay: f64, bx: f64, by: f64) -> f64 { ax * by - ay * bx }
+
+/// Moves the end of an edge onto the node's real outline along the edge's own approaching
+/// segment, so clipping never bends the route into a neighbouring node.
+pub fn clip_edge_end(poly: Vec<P>, rect: scene.Rect, from: P, end: P) -> P {
+    if poly.len() < 3 { return end }
+    let dx = end.x - from.x
+    let dy = end.y - from.y
+    if std.f64.hypot(dx, dy) < 1e-9 { return end }
+    let best = 1.0e18
+    let found = false
+    let n = poly.len()
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        let sx = b.x - a.x
+        let sy = b.y - a.y
+        let denom = cross(dx, dy, sx, sy)
+        if std.f64.abs(denom) < 1e-12 { continue }
+        let qx = a.x - from.x
+        let qy = a.y - from.y
+        let t = cross(qx, qy, sx, sy) / denom
+        let u = cross(qx, qy, dx, dy) / denom
+        if t >= -1e-6 && u >= -1e-6 && u <= 1.0 + 1e-6 {
+            if t < 0.0 { t = 0.0 }
+            if t < best { best = t; found = true }
+        }
+    }
+    if !found { return end }
+    P { x: from.x + dx * best, y: from.y + dy * best }
+}
+
+pub fn marker_trim(m: Marker) -> f64 {
+    match m {
+        .None => 0.0,
+        .Arrow => 8.0,
+        .Circle => 8.0,
+        .Cross => 4.0,
+    }
+}
+
+priv fn drop_dupes(points: Vec<P>) -> Vec<P> {
+    let out: Vec<P> = []
+    for p in points {
+        if out.len() > 0 {
+            let q = out[out.len() - 1]
+            if std.f64.hypot(p.x - q.x, p.y - q.y) < 1e-4 { continue }
+        }
+        out.push(p)
+    }
+    out
+}
+
+priv fn shift_end(points: Vec<P>, start: bool, amount: f64) {
+    // Done by the caller on the local vector copy.
+    let _ = points
+    let _ = start
+    let _ = amount
+}
+
+priv fn corner_radius(cur: P, obstacles: [scene.Rect]) -> f64 {
+    if obstacles.len() > 300 { return 2.5 }
+    for r in obstacles {
+        if r.grow(14.0).contains(cur.x, cur.y) { return 2.0 }
+    }
+    8.0
+}
+
+pub fn make_route(raw: Vec<P>, curve: Curve, sm: Marker, em: Marker, obstacles: [scene.Rect]) -> RouteResult {
+    let res = RouteResult { segs: [], has_line: false }
+    let pts = drop_dupes(raw)
+    if pts.len() < 2 { return res }
+    let n = pts.len()
+    let raw_start = pts[0]
+    let raw_end = pts[n - 1]
+    let trim_s = marker_trim(sm)
+    let trim_e = marker_trim(em)
+    let line = pts.clone()
+    if trim_s > 0.0 {
+        let d = norm_vec(pts[1].x - pts[0].x, pts[1].y - pts[0].y)
+        let seg = std.f64.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)
+        let t = std.f64.min(trim_s, seg * 0.45)
+        line[0] = P { x: pts[0].x + d.x * t, y: pts[0].y + d.y * t }
+    }
+    if trim_e > 0.0 {
+        let d = norm_vec(pts[n - 1].x - pts[n - 2].x, pts[n - 1].y - pts[n - 2].y)
+        let seg = std.f64.hypot(pts[n - 1].x - pts[n - 2].x, pts[n - 1].y - pts[n - 2].y)
+        let t = std.f64.min(trim_e, seg * 0.45)
+        line[n - 1] = P { x: pts[n - 1].x - d.x * t, y: pts[n - 1].y - d.y * t }
+    }
+    let path_pts = line.clone()
+    if (curve == .Step || curve == .StepBefore || curve == .StepAfter || curve == .StepMiddle) && path_pts.len() == 2 {
+        let a = path_pts[0]
+        let b = path_pts[1]
+        let stepped: Vec<P> = []
+        if curve == .StepBefore {
+            stepped.push(a)
+            stepped.push(P { x: a.x, y: b.y })
+            stepped.push(b)
+        } else if curve == .StepMiddle {
+            let mx = (a.x + b.x) / 2.0
+            let my = (a.y + b.y) / 2.0
+            if std.f64.abs(a.x - b.x) > std.f64.abs(a.y - b.y) {
+                stepped.push(a); stepped.push(P { x: mx, y: a.y }); stepped.push(P { x: mx, y: b.y }); stepped.push(b)
+            } else {
+                stepped.push(a); stepped.push(P { x: a.x, y: my }); stepped.push(P { x: b.x, y: my }); stepped.push(b)
+            }
+        } else {
+            stepped.push(a)
+            stepped.push(P { x: b.x, y: a.y })
+            stepped.push(b)
+        }
+        path_pts = stepped
+    }
+    // Directions come from the final geometry so markers line up with step bends.
+    let m = path_pts.len()
+    let start_dir = norm_vec(path_pts[1].x - path_pts[0].x, path_pts[1].y - path_pts[0].y)
+    let end_dir = norm_vec(path_pts[m - 1].x - path_pts[m - 2].x, path_pts[m - 1].y - path_pts[m - 2].y)
+    let segs: Vec<scene.Seg> = []
+    if curve == .Smooth && path_pts.len() > 2 {
+        segs.push(.Move { x: path_pts[0].x, y: path_pts[0].y })
+        let k = 1
+        while k < m - 1 {
+            let prev = path_pts[k - 1]
+            let cur = path_pts[k]
+            let next = path_pts[k + 1]
+            let d1 = std.f64.hypot(cur.x - prev.x, cur.y - prev.y)
+            let d2 = std.f64.hypot(next.x - cur.x, next.y - cur.y)
+            let lim = corner_radius(cur, obstacles)
+            let r = std.f64.min(lim, std.f64.min(d1, d2) * 0.45)
+            if r < 0.5 {
+                segs.push(.Line { x: cur.x, y: cur.y })
+            } else {
+                let entry = P { x: cur.x + (prev.x - cur.x) * (r / d1), y: cur.y + (prev.y - cur.y) * (r / d1) }
+                let exit = P { x: cur.x + (next.x - cur.x) * (r / d2), y: cur.y + (next.y - cur.y) * (r / d2) }
+                segs.push(.Line { x: entry.x, y: entry.y })
+                segs.push(.Quad { cx: cur.x, cy: cur.y, x: exit.x, y: exit.y })
+            }
+            k += 1
+        }
+        segs.push(.Line { x: path_pts[m - 1].x, y: path_pts[m - 1].y })
+    } else {
+        segs.push(.Move { x: path_pts[0].x, y: path_pts[0].y })
+        for i in 1..m {
+            segs.push(.Line { x: path_pts[i].x, y: path_pts[i].y })
+        }
+    }
+    RouteResult {
+        segs,
+        has_line: true,
+        start_tip: raw_start,
+        end_tip: raw_end,
+        start_out: P { x: 0.0 - start_dir.x, y: 0.0 - start_dir.y },
+        end_out: end_dir,
+    }
+}
+
+pub fn add_marker(mut s: scene.Scene, kind: Marker, tip: P, out_dir: P, paint: scene.Paint, bg: scene.Paint, width: f64) {
+    if kind == .None { return }
+    let perp = P { x: 0.0 - out_dir.y, y: out_dir.x }
+    if kind == .Arrow {
+        let base = P { x: tip.x - out_dir.x * 8.0, y: tip.y - out_dir.y * 8.0 }
+        let a = P { x: base.x + perp.x * 3.6, y: base.y + perp.y * 3.6 }
+        let b = P { x: base.x - perp.x * 3.6, y: base.y - perp.y * 3.6 }
+        let segs: Vec<scene.Seg> = [.Move { x: tip.x, y: tip.y }, .Line { x: a.x, y: a.y }, .Line { x: b.x, y: b.y }, .Close]
+        s.shape(scene.Shape { geom: .Path { segs }, fill: paint, stroke: .None })
+        return
+    }
+    let c = P { x: tip.x - out_dir.x * 4.0, y: tip.y - out_dir.y * 4.0 }
+    if kind == .Circle {
+        s.shape(scene.Shape {
+            geom: .Ellipse { cx: c.x, cy: c.y, rx: 3.5, ry: 3.5 },
+            fill: paint,
+            stroke: .None,
+        })
+        let _ = bg
+        let _ = width
+        return
+    }
+    // A cross marker: two diagonal strokes around the endpoint.
+    let r = 3.5
+    let a1 = P { x: c.x + out_dir.x * r + perp.x * r, y: c.y + out_dir.y * r + perp.y * r }
+    let a2 = P { x: c.x - out_dir.x * r - perp.x * r, y: c.y - out_dir.y * r - perp.y * r }
+    let b1 = P { x: c.x + out_dir.x * r - perp.x * r, y: c.y + out_dir.y * r - perp.y * r }
+    let b2 = P { x: c.x - out_dir.x * r + perp.x * r, y: c.y - out_dir.y * r + perp.y * r }
+    let segs: Vec<scene.Seg> = [.Move { x: a1.x, y: a1.y }, .Line { x: a2.x, y: a2.y }, .Move { x: b1.x, y: b1.y }, .Line { x: b2.x, y: b2.y }]
+    s.shape(scene.Shape { geom: .Path { segs }, fill: .None, stroke: paint, width })
+}

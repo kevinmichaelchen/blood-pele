@@ -1,0 +1,8 @@
+/// Mermaid flowcharts.
+Package {
+    name: "flowchart"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scene" }, Dep { name: "graph" }]
+}
