@@ -1,141 +1,147 @@
 # Architecture proposal
 
-Evidence and issue numbers come from [the Pele research](research/pele-issues.md).
+Evidence and issue numbers come from [the Pele research](research/pele-issues.md). A GPT architect reviewed the first draft against Pele's source. [What changed](#what-the-review-changed) is at the end.
 
 ## Recommendation
 
-**Fork Pele 1.13.0 and replace its middle, one diagram type at a time.** Keep its parsers, tests and public API. Put a shared drawing model, the *scene*, between layout and SVG, and check every scene against rules that catch the faults people keep reporting.
+**Fork Pele 1.13.0, keep its renderers, and add three things: a checker that reads the finished drawing, a layout step that runs separately from drawing, and a viewer that keeps its state.**
 
 Do not start again, and do not move to Rust or WebAssembly:
 
-- The parsers carry about 7,000 tests, many ported from Mermaid. They are the costliest part to rebuild and not where most complaints lie.
+- Pele has 6,992 passing tests, and many of its parser tests are ported from Mermaid. Rebuilding that is the largest cost and would not address most complaints.
 - A typical render takes 0.044 ms. WebAssembly would add download size and startup time, which are the larger costs.
 
-## The problem in the current design
+## Why these three
 
-Each of the 33 diagram types measures text, lays itself out and writes SVG strings in its own renderer. Anything shared has to be right 33 times. The issues show where it is not:
-
-| Behaviour | Works in | Missing or wrong in |
+| Complaint | Cause in the code | Change |
 |---|---|---|
-| Internal links | flowchart, agentflow, ER | state (#141) |
-| `maxWidth` | swimlane labels, sequence, others | flowchart labels (#142), Cynefin (#167) |
-| Text drawn on a coloured shape | author-set fills | Gantt, git, timeline, sequence (#114) |
-| Mermaid font-size settings | quadrant | sequence (#166) |
+| Lines through boxes, text outside boxes, missing slices | Some tests check geometry, but only for chosen cases. No rule covers every diagram type | Checker |
+| Slow on large diagrams and resizing | Fitting a width lays the diagram out again and builds its SVG each time | Separate layout |
+| Zoom resets, dead links, lost focus | Redrawing, resizing and zoom each change the same state | Viewer |
+| Fixes stuck for two months | One person merges | Automated checks and releases |
 
-An SVG string is also hard to check. Tests can compare it with a snapshot, but cannot easily ask "does this line cross an unrelated box?"
+Most renderers already share text and SVG helpers, so shared fixes such as strikethrough do not need a new drawing model.
 
 ## Design
 
 ```mermaid
 flowchart LR
-  Text[Mermaid text] --> Parse[Parsers<br/>kept from Pele]
-  Parse --> Layout[Layout<br/>per type]
-  Measure[Text engine] --> Layout
-  Layout --> Scene[Scene]
-  Scene --> SVG[SVG string]
-  Scene --> Viewer[Browser viewer]
-  Scene --> CLI[CLI: SVG and PNG]
-  Scene -.-> Check[Scene rules<br/>tests and CI]
+  Text[Mermaid text] --> Parse[Parsers<br/>kept]
+  Parse --> Layout[Layout<br/>once per candidate]
+  Measure[Text measurement] --> Layout
+  Layout --> Draw[Draw the winner<br/>existing SVG helpers]
+  Draw --> SVG[SVG]
+  SVG --> Viewer[Browser viewer]
+  SVG --> CLI[CLI: SVG and PNG]
+  SVG -.-> Check[Checker<br/>tests and CI only]
+  Layout -.-> Check
 ```
 
-### Scene
+### Checker
 
-A plain, serialisable list of what will be drawn: boxes, paths, text runs, groups and links. Each item has its position, its source id, and a colour *role* such as `surface` or `on-accent`, not a colour value.
+A test tool that reads the final SVG, plus the node and edge positions the layouts already keep. It runs on the test corpus and on generated diagrams, and is not shipped.
 
-Links, inline styles, text decoration, accessibility labels and SVG escaping are then written once, in the SVG writer. Adding strikethrough (#123) becomes one change for all types.
-
-### Scene rules
-
-These run on the test corpus and on generated diagrams, not in production:
-
-| Rule | Would have caught |
+| Rule | Issue it covers |
 |---|---|
-| Text fits inside its box | #164, #124 (needs real browser widths) |
-| Each edge ends on the border of the thing it names | #128 |
-| No edge passes through an unrelated node | #138 |
+| An edge leaves its source outward, ends on its target's border, and is visible between them | #128 |
+| An edge does not pass through a node, including its own | #128, #138 |
+| Text fits inside its box, measured in a real browser | #124, #164 |
 | The drawing's bounds hug its contents | #119 |
 | Width stays within `maxWidth`, or the type declares a minimum | #142, #167 |
 | Pie wedges add up to a full circle | #162 |
-| Every link in the model is in the scene | #141 |
-| Text and the shape behind it use a contrasting pair of roles | #114 |
+| Every *permitted* link in the source is in the SVG, and no other | #141 |
 
-Dense graphs cannot always satisfy the edge rule, so it needs a counted allowance that may not grow.
+It is needed before any pull request is merged. Pull request #129 fixes #128 and passes its tests, but its arrow runs through the node it starts from. The test looks only at the arrow's tip.
 
-### Text engine
+Dense graphs cannot always avoid nodes, so that rule needs a counted allowance that may not grow.
 
-One module owns line breaking, widths and font settings.
+### Layout separate from drawing
 
-- Break by grapheme and by word, using `Intl.Segmenter` where available, so CJK words (#145) and emoji stay whole.
-- In a browser, measure with a canvas made by the page, not an `OffscreenCanvas` (#164).
-- On a server, use width tables for named fonts, including emoji. Report which source was used, so a host can redraw in the browser when it needs exact widths.
+When a left-to-right flowchart does not fit, Pele tries it across and down, each loose and tight. Every try does the full layout and builds the full SVG, then all but one are thrown away. `mount()` adds a natural-size render and a trial at 1 px, so one mount can cost nine passes.
 
-### Layout
+- Split each renderer's `draw` into *place* and *draw*. Compare placed widths, then draw only the winner.
+- Reuse measured labels and placed candidates while the text, fonts and options are unchanged. A resize then usually only picks another candidate.
+- Have each type report whether width can change it, which removes the 1 px trial.
+- Replace fixed size cut-offs with a budget counted in steps, not time, so results stay repeatable.
 
-Keep Pele's layered layout and improve it behind a small interface: sized nodes and edges in, positions and routes out. That is also the extension point for ELK and others (#163).
+Start with flowchart. Convert other types only where measurement shows a gain.
 
-- Replace fixed size cut-offs with a work budget counted in steps, not time, so results stay repeatable and quality falls off gradually.
-- Have each layout report whether width can change its result. `mount()` then no longer needs its 1 px trial layout.
+### Text measurement
+
+- Keep the existing `TextMeasurer` as the only way in. The browser version moves to the viewer, so core no longer reaches for `document`.
+- Measure with a canvas made by the page (#164), break lines by word (#145), and add emoji widths for servers (#124).
 
 ### Viewer
 
-Zoom causes more open issues than any other area, so it becomes a separate package with one owner for size, position and gestures.
+Seven open issues are about zoom. The fix is one owner for view, size and gestures. Start from the pull requests that already exist: #161 adds saving and restoring the view and keeping it on resize.
 
-- The view (scale and position) survives redraws and resizes (#105, #154).
-- Controls sit outside the scrolling area, so they cannot create a scrollbar (#154) or cover the drawing.
-- A press becomes a drag only after it moves, so links work when zoomed (#130).
-- Redraws keep keyboard focus (#131).
-- Diagrams above a measured size can be laid out in a worker. `render()` stays synchronous.
+- The view survives redraws as well as resizes (#154 needs both).
+- Controls sit outside the scrolling area, so they cannot create a scrollbar.
+- A press becomes a drag only after it moves, so links work when zoomed (#130), and redraws keep keyboard focus (#131).
+- Any worker receives source text and plain options. Parsed models cannot be sent to one, because Pele only accepts the exact object that `parse()` returned.
 
-### Packages
+### Security
 
-| Package | Contents |
-|---|---|
-| `core` | Parsers, text, layout, scene, SVG writer. No runtime dependencies, no DOM |
-| `viewer` | `mount()`, zoom, folding, worker support |
-| `cli` | Files in, SVG or PNG out (#86, #169). May have dependencies |
+Diagram text is untrusted. These stay as they are, with tests:
+
+- URL and style filtering, and XML escaping
+- Limits on source size, edges and output
+- The host's `sanitize` hook. Icon and math resolvers are trusted host code, and diagram text must not be able to reach past them
+
+`var()` in styles (#152) needs a decision on which variables a diagram may read. Pele currently allows only `--pele-*` in palettes.
 
 ### Compatibility
 
-- Keep `render()`, `parse()`, `mount()`, `--pele-*` variables, `pele-*` classes and `data-id`. Tools such as `pele-animate` select on them (#78).
-- Target a named Mermaid version. A weekly job runs the newest Mermaid's parser specs and docs examples and opens an issue on any difference, which would have flagged #168.
-- Support Mermaid's `theme:` names by mapping them to `--pele-*` values (#121). This departs from upstream, which declined bundled themes (#85).
+- Keep the entry points (`pele`, `/core`, `/lazy`, `/diagrams/*`), `register()`, `render()`, `parse()`, `mount()`, `--pele-*`, `pele-*` classes and `data-id`. Tools such as `pele-animate` select on them (#78).
+- Extend Pele's existing check of the packed npm files to cover all of these.
+- Run the newest Mermaid's parser specs weekly and open an issue on any difference. That would have flagged #168.
+
+### Packages
+
+Keep one package with separate entry points. Add a second for the CLI, because PNG output needs dependencies that the renderer must not have.
+
+## An option, not a commitment: a shared scene model
+
+A scene is a structured list of everything drawn, sitting between layout and SVG. It would make checks and alternative outputs easier. It would also duplicate positions the layouts already hold, allocate more, and still need checks on the final SVG.
+
+Try it only if the checker proves hard to write against SVG. Prototype it on two unlike types, flowchart and sequence. Adopt it only if it finds real faults the checker missed, or removes a clear amount of duplicate code.
 
 ## Targets
 
 | Measure | Pele 1.13.0 | Target |
 |---|---:|---:|
-| Open bugs with a regression test | n/a | All that reproduce |
-| Core plus flowchart, gzipped | 66 kB | 50 kB |
-| Full bundle, gzipped | 270 kB | No larger |
-| First render after load, Node | 6.0 ms | 3 ms |
-| 60 subgraphs × 20 nodes | 55.8 ms | 30 ms |
-| Typical small flowchart | 0.044 ms | No slower than 0.06 ms |
-| Layouts per `mount()` that does not fit | 3 | 2 |
+| Layout passes for one `mount()` that does not fit (LR flowchart) | up to 9 | up to 4 |
+| SVG strings built for that `mount()` | up to 9 | 1 |
+| 60 subgraphs × 20 nodes, one render | 55.8 ms | 30 ms |
+| First render after load | 6.0 ms | 3 ms |
+| Core plus flowchart, gzipped | 66 kB | No larger |
+| Typical small flowchart | 0.044 ms | No slower than 0.05 ms |
 
-The scene adds an allocation step, so small diagrams may get slightly slower. The size and speed targets are goals, not forecasts. The first flowchart port tests them.
+The pass counts follow from the design. The times are goals. Before they gate anything, take a new baseline after step 2 with fixed inputs, Node version, fonts and machine: the median of repeated fresh processes for startup, and the distribution of warm runs for the rest.
 
 ## Order of work
 
-Each step ends in something usable.
-
-1. **Import and rescue.** Bring in Pele with its history and authorship. Review the 33 open pull requests, choose between the duplicates, and add a regression test for each fix. *Done when all 25 issues with a pull request are fixed or rejected with a reason.*
-2. **Set up the checks.** CI in Chromium, Firefox and WebKit, screenshots of the corpus, and speed and size limits. *Done when #154 and #164 have been tested in the browsers they were reported in.*
-3. **Port flowcharts to the scene.** This is the test of the whole idea. *Done when output matches or each difference is approved, the scene rules run, and the small-diagram and bundle targets hold.* If they do not, keep the current renderers and run the rules on parsed SVG instead.
-4. **Rebuild the viewer.** This does not depend on step 3 and can run alongside it.
-5. **Port the other types**, starting with those that share flowchart layout: state, class, ER, requirement, use case and agentflow.
-6. **Add features:** registered layouts, CLI and PNG, `theme:` names, folding.
+1. **Import and check.** Bring in Pele with its history, licence notices and authorship. Build the checker and run CI in Chromium, Firefox and WebKit. *Done when the checker fails on 1.13.0 for #119, #128, #138, #141, #142, #162 and #167, and browser tests reproduce #130, #131 and #154.*
+2. **Rescue.** Review the 33 open pull requests against the checker, choose between duplicates, and repair or reject the rest. *Done when each has a decision, every accepted fix has a test that failed before it, and the first release is out.*
+3. **Separate layout from drawing** for flowcharts. *Done when pass counts meet the target and output is identical or each difference is approved.*
+4. **Fix the viewer.** Independent of step 3. *Done when browser tests show the view kept across redraw and resize, links opening while zoomed, and focus kept.*
+5. **Add features:** Gantt width and `theme:` names (#121), registered layouts (#163), square corners (#175), CLI and PNG (#169), folding (#178).
 
 ## Risks
 
 | Risk | Response |
 |---|---|
-| Upstream becomes active again | Keep rescued fixes as separate commits, so they can be offered back |
-| 33 types is a lot to maintain | Port by use. Unported types keep working through the old renderer |
-| Rescued pull requests contain mistakes | Review each one; passing tests is not enough |
-| Same fault as upstream: one person merging | Automate checks and releases from the first step |
+| Upstream becomes active again | Keep each rescued fix as its own commit, so it can be offered back |
+| Rescued pull requests contain mistakes | #129 shows they do. Passing its own tests is not enough |
+| 33 diagram types is a lot to maintain | Leave types alone unless an issue or measurement calls for it |
+| One person merging, as upstream | Automate checks and releases in step 1 |
 
 ## Decisions needed
 
-1. **Who is it for?** This plan assumes a public drop-in replacement, kept private for now. A personal tool could stop after step 2 plus the features you want.
+1. **Who is it for?** This plan assumes a public drop-in replacement, private for now. For personal use, stop after step 2 and add only the features you want.
 2. **Is a fork acceptable?** Starting clean would mean rebuilding the parsers first.
 3. **Should fixes go back to Pele?** The plan keeps that possible but does not do it.
+
+## What the review changed
+
+The first draft replaced every renderer's output with a scene model. The review showed that most renderers already share the relevant code, that a scene would still need checks on the final SVG, and that repeated layouts were undercounted. The scene is now optional, the checker comes first, and the security and worker limits were added. Its main code claims were checked again before being accepted.
