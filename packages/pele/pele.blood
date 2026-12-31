@@ -1,0 +1,15 @@
+/// Mermaid text in, SVG out.
+namespace pele
+
+/// Reads `text`, finds its diagram type and lays it out.
+pub fn layout<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    match src.header {
+        "pie" => pie.draw(pie.parse(src, options)?, src, options, m),
+        other => fail .Unsupported { header: other.clone() },
+    }
+}
+
+pub fn render(text: str, options: scene.Options = scene.Options {}, colors: scene.Colors = .Variables) -> str fails { scene.Error } {
+    scene.to_svg(layout(text, options, scene.TableMeasure {})?, options, colors)
+}

@@ -1,0 +1,8 @@
+/// The library entry point and command-line tool.
+Package {
+    name: "pele"
+    version: "0.1.0"
+    src: "."
+    entry: "pele.main"
+    deps: [Dep { name: "scene" }, Dep { name: "pie" }]
+}

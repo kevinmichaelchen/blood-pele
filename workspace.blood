@@ -1,0 +1,5 @@
+/// One package per diagram type, so each builds and tests on its own.
+Workspace {
+    members: ["packages/*"]
+    toolchain: "0.0.28"
+}

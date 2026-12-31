@@ -1,0 +1,120 @@
+/// Turns raw diagram text into a header, settings and numbered lines.
+namespace scene
+
+@derive(Eq, Show)
+pub struct Line {
+    /// Line number in the original text, from 1.
+    pub at: u64
+    /// Text with outer spaces removed.
+    pub text: str
+    /// Leading spaces. A tab counts as one.
+    pub indent: u64
+}
+
+pub struct Source {
+    /// First word of the diagram, such as `pie`.
+    pub header: str
+    pub title: Option<str> = .None
+    /// Settings by dotted name, such as `pie.donutHole`. Front matter first, directives over it.
+    pub config: Map<str, str>
+    /// Non-empty lines, comments removed. The header line comes first.
+    pub lines: Vec<Line>
+}
+
+pub fn Source.text(s: Source, key: str) -> Option<str> { s.config.lookup(key) }
+
+pub fn Source.number(s: Source, key: str) -> Option<f64> {
+    let .Some(v) = s.config.lookup(key) else { return .None }
+    let n = std.num.parse_f64(v) catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(n) { .Some(n) } else { .None }
+}
+
+pub fn Source.flag(s: Source, key: str) -> Option<bool> {
+    let .Some(v) = s.config.lookup(key) else { return .None }
+    match v { "true" => .Some(true), "false" => .Some(false), _ => .None }
+}
+
+priv fn collect(doc: yaml.Doc, id: yaml.NodeId, prefix: str, mut into: Map<str, str>) {
+    if doc.kind(id) != .Map {
+        if doc.as_str(id) is .Some(v) { into.insert(prefix.clone(), move v) }
+        return
+    }
+    let cur = doc.first_child(id)
+    while cur is .Some(key) {
+        let .Some(value) = doc.next_child(id, key) else { return }
+        if doc.as_str(key) is .Some(name) {
+            let full = if prefix.is_empty() { name.clone() } else { "$prefix.$name" }
+            collect(doc, value, full, mut into)
+        }
+        cur = doc.next_child(id, value)
+    }
+}
+
+/// Settings Pele and Mermaid could not read are ignored there, so they are here too.
+priv fn read_yaml(text: str, prefix: str, mut into: Map<str, str>) {
+    let doc = yaml.Doc.parse_with(text, yaml.Options { max_depth: 32, max_nodes: 10_000 }) catch { yaml.Error { .. } => return }
+    if doc.root_id() is .Some(root) { collect(doc, root, prefix, mut into) }
+}
+
+/// `%%{init: {...}}%%` is a YAML flow mapping, so the YAML reader handles it, single quotes included.
+priv fn read_directive(text: str, mut config: Map<str, str>) {
+    let found: Map<str, str> = Map.new()
+    read_yaml(text, "", mut found)
+    for (k, v) in found.entries() {
+        for head in ["init.", "initialize."] {
+            if k.starts_with(head) { config.insert(k[head.len()..k.len()].clone(), v.clone()) }
+        }
+    }
+}
+
+pub fn read(input: str, options: Options = Options {}) -> Source fails { Error } {
+    if input.len() > options.max_input { fail .Limit { what: "bytes of text", max: options.max_input } }
+    let clean = input.replace("\r\n", "\n").replace("\r", "\n")
+    if clean.starts_with("\u{FEFF}") { clean = clean[3..clean.len()].clone() }
+    let raw = clean.split("\n")
+    let config: Map<str, str> = Map.new()
+    let title: Option<str> = .None
+    let i: u64 = 0
+    while i < raw.len() && raw[i].trim().is_empty() { i += 1 }
+    if i < raw.len() && raw[i].trim() == "---" {
+        let end = i + 1
+        while end < raw.len() && raw[end].trim() != "---" { end += 1 }
+        if end == raw.len() { fail .Syntax { line: i + 1, message: "The front matter has no closing ---." } }
+        let front: Map<str, str> = Map.new()
+        read_yaml(std.text.join(raw.slice(i + 1, end), "\n"), "", mut front)
+        for (k, v) in front.entries() {
+            if k == "title" { title = .Some(v.clone()) }
+            if k.starts_with("config.") { config.insert(k[7..k.len()].clone(), v.clone()) }
+        }
+        i = end + 1
+    }
+    let lines: Vec<Line> = []
+    while i < raw.len() {
+        let text = raw[i].trim()
+        if text.starts_with("%%{") {
+            let start = i
+            let body = text[2..text.len()].clone()
+            while !body.contains("}%%") {
+                i += 1
+                if i >= raw.len() { fail .Syntax { line: start + 1, message: "The directive has no closing }%%." } }
+                body.push("\n")
+                body.push(raw[i])
+            }
+            let stop = body.find("}%%") catch { NotFound => body.len() - 1 }
+            read_directive(body[0..stop + 1], mut config)
+        } else if !text.is_empty() && !text.starts_with("%%") {
+            let indent = raw[i].len() - raw[i].trim_start().len()
+            lines.push(Line { at: i + 1, text: text.clone(), indent })
+        }
+        i += 1
+    }
+    if lines.is_empty() { fail .Empty }
+    let first = lines[0].text.clone()
+    let header = ""
+    for c in first.chars() {
+        let u: u32 = c
+        if u == 32 || u == 9 || u == 58 || u == 59 { break }
+        std.text.push_char(mut header, c)
+    }
+    Source { header, title, config, lines }
+}

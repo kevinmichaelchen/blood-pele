@@ -1,0 +1,11 @@
+/// Everything the diagram types share: source text, drawing model, text measuring, SVG, checker.
+Package {
+    name: "scene"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "xml", source: .Blood },
+        Dep { name: "yaml", source: .Blood },
+    ]
+}

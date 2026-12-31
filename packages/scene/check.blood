@@ -1,0 +1,171 @@
+/// Finds drawing faults in a finished scene. Used by tests, not when rendering.
+namespace scene
+
+/// Rounding slack.
+priv const SLACK: f64 = 0.6
+/// How far an edge's line may stop short of its node, leaving room for an arrowhead.
+priv const HEAD: f64 = 14.0
+
+@derive(Copy)
+priv struct Pt { x: f64, y: f64 }
+
+/// Points along a path. Curves become 16 straight pieces. Arcs count as one, so rules that
+/// follow a line are not exact on them.
+priv fn flatten(segs: Vec<Seg>) -> Vec<Pt> {
+    let pts: Vec<Pt> = []
+    let at = Pt { x: 0.0, y: 0.0 }
+    let start = at
+    for seg in segs {
+        match seg {
+            .Move { x, y } => { at = Pt { x, y }; start = at; pts.push(at) }
+            .Line { x, y } => { at = Pt { x, y }; pts.push(at) }
+            .Quad { cx, cy, x, y } => {
+                for i in 1..=16 {
+                    let t = i.to_f64() / 16.0
+                    let u = 1.0 - t
+                    pts.push(Pt { x: u * u * at.x + 2.0 * u * t * cx + t * t * x, y: u * u * at.y + 2.0 * u * t * cy + t * t * y })
+                }
+                at = Pt { x, y }
+            }
+            .Cubic { ax, ay, bx, by, x, y } => {
+                for i in 1..=16 {
+                    let t = i.to_f64() / 16.0
+                    let u = 1.0 - t
+                    pts.push(Pt {
+                        x: u * u * u * at.x + 3.0 * u * u * t * ax + 3.0 * u * t * t * bx + t * t * t * x,
+                        y: u * u * u * at.y + 3.0 * u * u * t * ay + 3.0 * u * t * t * by + t * t * t * y,
+                    })
+                }
+                at = Pt { x, y }
+            }
+            .Arc { x, y, .. } => { at = Pt { x, y }; pts.push(at) }
+            .Close => { at = start; pts.push(at) }
+        }
+    }
+    pts
+}
+
+/// Whether the segment from `a` to `b` enters `r`.
+priv fn crosses(a: Pt, b: Pt, r: Rect) -> bool {
+    if r.w <= 0.0 || r.h <= 0.0 { return false }
+    let lo = 0.0
+    let hi = 1.0
+    for (from, d, min, max) in [(a.x, b.x - a.x, r.x, r.right()), (a.y, b.y - a.y, r.y, r.bottom())] {
+        if std.f64.abs(d) < 0.000001 {
+            if from <= min || from >= max { return false }
+        } else {
+            let t1 = (min - from) / d
+            let t2 = (max - from) / d
+            lo = std.f64.max(lo, std.f64.min(t1, t2))
+            hi = std.f64.min(hi, std.f64.max(t1, t2))
+        }
+    }
+    lo < hi
+}
+
+priv struct Placed { id: str, role: Role, bounds: Rect }
+
+/// Distance from a point to the border of `r`, from inside or outside.
+priv fn border_gap(p: Pt, r: Rect) -> f64 {
+    let dx = std.f64.max(std.f64.max(r.x - p.x, p.x - r.right()), 0.0)
+    let dy = std.f64.max(std.f64.max(r.y - p.y, p.y - r.bottom()), 0.0)
+    if dx > 0.0 || dy > 0.0 { return std.f64.hypot(dx, dy) }
+    std.f64.min(std.f64.min(p.x - r.x, r.right() - p.x), std.f64.min(p.y - r.y, r.bottom() - p.y))
+}
+
+priv fn Text.bounds(t: Text) -> Rect {
+    let x = match t.anchor { .Start => t.x, .Middle => t.x - t.width / 2.0, .End => t.x - t.width }
+    Rect { x, y: t.y - t.font.size * 0.75, w: t.width, h: t.font.size * 0.95 }
+}
+
+priv fn inside(inner: Rect, outer: Rect) -> bool {
+    let o = outer.grow(SLACK)
+    o.contains(inner.x, inner.y) && o.contains(inner.right(), inner.bottom())
+}
+
+priv fn check_edge(e: Group, pts: Vec<Pt>, placed: Vec<Placed>, mut faults: Vec<str>) {
+    if pts.len() < 2 { faults.push("edge ${e.id} has no line"); return }
+    let last = pts.len() - 1
+    for (id, end, name) in [(e.from.clone(), pts[0], "start"), (e.to.clone(), pts[last], "end")] {
+        let found = false
+        for p in placed {
+            if p.id != id { continue }
+            found = true
+            // Node shapes such as diamonds lie inside their bounds, so allow half the smaller side.
+            let room = HEAD + if p.role == .Node { std.f64.min(p.bounds.w, p.bounds.h) / 2.0 } else { 0.0 }
+            if border_gap(end, p.bounds) > room { faults.push("edge ${e.id} does not $name at $id") }
+        }
+        if !found && !id.is_empty() { faults.push("edge ${e.id} names a missing $name: $id") }
+    }
+    for p in placed {
+        if p.role != .Node { continue }
+        // An edge may touch the border of the nodes it joins, but not cross their middle.
+        let own = p.id == e.from || p.id == e.to
+        let body = p.bounds.grow(if own { -std.f64.min(p.bounds.w, p.bounds.h) * 0.4 } else { -1.0 })
+        for i in 0..last {
+            if crosses(pts[i], pts[i + 1], body) { faults.push("edge ${e.id} passes through ${p.id}"); break }
+        }
+    }
+}
+
+/// Every fault found, in plain words. An empty list means the scene passed.
+pub fn check(s: Scene) -> Vec<str> {
+    let faults: Vec<str> = []
+    if !(std.f64.is_finite(s.width) && std.f64.is_finite(s.height) && s.width > 0.0 && s.height > 0.0) {
+        faults.push("the drawing has no size")
+        return faults
+    }
+    let canvas = Rect { x: 0.0, y: 0.0, w: s.width, h: s.height }
+    let placed: Vec<Placed> = []
+    for item in s.items {
+        if item is .Open(g) && g.bounds is .Some(b) {
+            if g.role is .Node | .Cluster { placed.push(Placed { id: g.id.clone(), role: g.role, bounds: b }) }
+            if !inside(b, canvas) { faults.push("${g.class} ${g.id} is outside the drawing") }
+        }
+    }
+    for i in 0..placed.len() {
+        for j in i + 1..placed.len() {
+            if placed[i].role == .Node && placed[j].role == .Node && placed[i].bounds.grow(-SLACK).overlaps(placed[j].bounds) {
+                faults.push("${placed[i].id} overlaps ${placed[j].id}")
+            }
+        }
+    }
+    // Indexes of the open groups' items, and the line collected for the open edge.
+    let open: Vec<u64> = []
+    let line: Vec<Pt> = []
+    for i in 0..s.items.len() {
+        match s.items[i] {
+            .Open(g) => { open.push(i); if g.role == .Edge { line.clear() } }
+            .Close => {
+                let at = open.pop() catch { NotFound => { faults.push("a group closes twice"); return faults } }
+                if s.items[at] is .Open(g) && g.role == .Edge { check_edge(g, line, placed, mut faults) }
+            }
+            .Shape(shape) => match shape.geom {
+                .Box { rect, .. } => if !inside(rect, canvas) { faults.push("a box is outside the drawing") }
+                .Ellipse { cx, cy, rx, ry } => {
+                    if !inside(Rect { x: cx - rx, y: cy - ry, w: 2.0 * rx, h: 2.0 * ry }, canvas) {
+                        faults.push("an ellipse is outside the drawing")
+                    }
+                }
+                .Path { segs } => {
+                    let pts = flatten(segs)
+                    for p in pts {
+                        if !canvas.grow(SLACK).contains(p.x, p.y) { faults.push("a path is outside the drawing"); break }
+                    }
+                    if shape.fill == .None && line.is_empty() { line = move pts }
+                }
+            }
+            .Text(t) => {
+                let b = t.bounds()
+                if !inside(b, canvas) { faults.push("text \"${t.text}\" is outside the drawing") }
+                for at in open {
+                    if s.items[at] is .Open(g) && g.role is .Node | .Label && g.bounds is .Some(r) && !inside(b, r) {
+                        faults.push("text \"${t.text}\" does not fit ${g.class} ${g.id}")
+                    }
+                }
+            }
+        }
+    }
+    if !open.is_empty() { faults.push("a group is never closed") }
+    faults
+}

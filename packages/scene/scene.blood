@@ -1,0 +1,153 @@
+/// The drawing model. A diagram type builds a `Scene`; SVG output and the checker read it.
+namespace scene
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+pub fn Rect.right(r: Rect) -> f64 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> f64 { r.y + r.h }
+
+/// Grows `r` by `by` on every side. A negative `by` shrinks it.
+pub fn Rect.grow(r: Rect, by: f64) -> Rect {
+    Rect { x: r.x - by, y: r.y - by, w: r.w + 2.0 * by, h: r.h + 2.0 * by }
+}
+
+pub fn Rect.contains(r: Rect, x: f64, y: f64) -> bool {
+    x >= r.x && x <= r.right() && y >= r.y && y <= r.bottom()
+}
+
+pub fn Rect.overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+/// A theme colour by purpose, a numbered series colour, or a fixed `0xRRGGBBAA` colour.
+@derive(Copy, Eq, Show)
+pub enum Paint {
+    None
+    Background
+    Ink
+    Muted
+    Line
+    Surface
+    SurfaceAlt
+    Border
+    Accent
+    Critical
+    Series(u32)
+    /// Text drawn on top of `Series` of the same number.
+    OnSeries(u32)
+    Fixed(u32)
+}
+
+/// One step of a path, in absolute coordinates.
+@derive(Copy, Eq, Show)
+pub enum Seg {
+    Move { x: f64, y: f64 }
+    Line { x: f64, y: f64 }
+    Quad { cx: f64, cy: f64, x: f64, y: f64 }
+    Cubic { ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64 }
+    Arc { rx: f64, ry: f64, large: bool, sweep: bool, x: f64, y: f64 }
+    Close
+}
+
+pub enum Geom {
+    Box { rect: Rect, radius: f64 }
+    Ellipse { cx: f64, cy: f64, rx: f64, ry: f64 }
+    Path { segs: Vec<Seg> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Dash { Solid, Dashed, Dotted }
+
+pub struct Shape {
+    pub geom: Geom
+    pub fill: Paint = .None
+    pub stroke: Paint = .None
+    pub width: f64 = 1.0
+    pub dash: Dash = .Solid
+}
+
+@derive(Copy, Eq, Show)
+pub enum Anchor { Start, Middle, End }
+
+/// One line of text. `width` is what the layout measured, so the checker can compare it.
+pub struct Text {
+    pub text: str
+    pub x: f64
+    /// Baseline, not centre. See `Font.baseline`.
+    pub y: f64
+    pub width: f64
+    pub font: Font
+    pub anchor: Anchor = .Middle
+    pub paint: Paint = .Ink
+}
+
+/// What a group means. The checker's rules depend on it.
+@derive(Copy, Eq, Show)
+pub enum Role { Plain, Node, Cluster, Edge, Label }
+
+/// A set of items drawn together. `class` is written with a `pele-` prefix.
+/// Nodes, clusters and labels give `bounds`. Edges give the ids they join in `from` and `to`.
+pub struct Group {
+    pub role: Role = .Plain
+    pub class: str
+    pub id: str = ""
+    pub bounds: Option<Rect> = .None
+    pub from: str = ""
+    pub to: str = ""
+    pub href: Option<str> = .None
+}
+
+/// Items in painting order. Every `Open` has a matching `Close`.
+pub enum Item {
+    Open(Group)
+    Close
+    Shape(Shape)
+    Text(Text)
+}
+
+pub struct Scene {
+    /// Diagram type, such as `pie`.
+    pub kind: str
+    pub width: f64
+    pub height: f64
+    /// Accessible name and description.
+    pub title: Option<str> = .None
+    pub descr: Option<str> = .None
+    pub items: Vec<Item> = []
+}
+
+pub fn Scene.open(mut s: Scene, move g: Group) { s.items.push(.Open(move g)) }
+pub fn Scene.close(mut s: Scene) { s.items.push(.Close) }
+pub fn Scene.shape(mut s: Scene, move shape: Shape) { s.items.push(.Shape(move shape)) }
+pub fn Scene.text(mut s: Scene, move text: Text) { s.items.push(.Text(move text)) }
+
+/// Why a diagram could not be drawn. Lines count from 1 in the original text.
+@derive(Eq, Show)
+pub enum Error {
+    Empty
+    Unsupported { header: str }
+    Syntax { line: u64, message: str }
+    Limit { what: str, max: u64 }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Empty => "The diagram is empty.",
+        .Unsupported { header } => "Unknown diagram type: $header",
+        .Syntax { line, message } => "Line $line: $message",
+        .Limit { what, max } => "Too many $what. The limit is $max.",
+    }
+}
+
+/// Set by the caller. Diagram text cannot change these.
+@derive(Copy, Eq)
+pub struct Options {
+    pub font_size: f64 = 16.0
+    pub padding: f64 = 8.0
+    /// The width available. A type that can draw itself narrower does so.
+    pub max_width: Option<f64> = .None
+    pub max_input: u64 = 262_144
+    pub max_nodes: u64 = 5_000
+    pub max_edges: u64 = 10_000
+}

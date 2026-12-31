@@ -1,0 +1,15 @@
+namespace pele
+
+test "an unknown type is refused by name" {
+    let _ = render("nonsense\n a") catch { e => { assert e == .Unsupported { header: "nonsense" }; return } }
+    assert false
+}
+
+test "plain colours leave no CSS variables" {
+    assert !render("pie\n\"a\" : 1\n\"b\" : 2", scene.Options {}, .Light)?.contains("var(")
+}
+
+test "the same text gives the same drawing" {
+    let text = "pie\n\"a\" : 1\n\"b\" : 2"
+    assert render(text)? == render(text)?
+}
