@@ -94,3 +94,7 @@ test "emoji are measured at least as wide as they draw" {
     assert m.width("✅", Font {}) > 20.0
     assert m.width("👩‍👩‍👧", Font {}) == m.width("👧", Font {})
 }
+
+test "the wrap shorthand is a setting" {
+    assert read("%%{wrap}%%\npie")?.flag("wrap") == .Some(true)
+}

@@ -1,0 +1,873 @@
+namespace sequence
+
+priv fn drawn(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, scene.TableMeasure {})
+}
+
+priv fn model_of(text: str) -> Sequence fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_class(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items {
+        if item is .Open(g) && g.class == class { n += 1 }
+    }
+    n
+}
+
+priv fn count_class_prefix(s: scene.Scene, prefix: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items {
+        if item is .Open(g) && g.class.starts_with(prefix) { n += 1 }
+    }
+    n
+}
+
+priv fn count_shapes_in_class(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    let depth: u64 = 0
+    for item in s.items {
+        match item {
+            .Open(g) => {
+                if g.class == class && depth == 0 { depth = 1 } else if depth > 0 { depth += 1 }
+            }
+            .Close => { if depth > 0 { depth -= 1 } }
+            .Shape(shape) => {
+                if depth > 0 {
+                    match shape.geom {
+                        .Path { .. } => n += 1,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+priv fn text_lines_in_class(s: scene.Scene, class: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let inside = false
+    for item in s.items {
+        match item {
+            .Open(g) => { if g.class == class { inside = true } }
+            .Close => { if inside { inside = false } }
+            .Text(t) => { if inside { out.push(t.text.clone()) } }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        e => return match e {
+            .Syntax { line, .. } => line,
+            _ => 0,
+        }
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line {
+        dbg("expected syntax error on line $line, got $got for: ${text}")
+    }
+    assert got == line
+}
+
+priv struct LabelBox { id: str, box: scene.Rect }
+priv struct Endpoint { from: str, to: str, self_msg: bool, sx: f64, sy: f64, ex: f64, ey: f64 }
+priv struct ActBox { actor: str, rect: scene.Rect }
+priv struct NodeBox { actor: str, rect: scene.Rect }
+
+priv fn text_bounds(t: scene.Text) -> scene.Rect {
+    let x = match t.anchor {
+        .Start => t.x,
+        .Middle => t.x - t.width / 2.0,
+        .End => t.x - t.width,
+    }
+    scene.Rect { x, y: t.y - t.font.size * 0.75, w: t.width, h: t.font.size * 0.95 }
+}
+
+priv fn path_ends(segs: Vec<scene.Seg>) -> (f64, f64, f64, f64) {
+    let sx = 0.0
+    let sy = 0.0
+    let ex = 0.0
+    let ey = 0.0
+    let started = false
+    for seg in segs {
+        let x = 0.0
+        let y = 0.0
+        let has = true
+        match seg {
+            .Move { x: px, y: py } => { x = px; y = py }
+            .Line { x: px, y: py } => { x = px; y = py }
+            .Quad { x: px, y: py, .. } => { x = px; y = py }
+            .Cubic { x: px, y: py, .. } => { x = px; y = py }
+            .Arc { x: px, y: py, .. } => { x = px; y = py }
+            .Close => { has = false }
+        }
+        if has {
+            if !started { sx = x; sy = y; started = true }
+            ex = x
+            ey = y
+        }
+    }
+    (sx, sy, ex, ey)
+}
+
+priv fn actor_has_x(actor: str, x: f64, y: f64, self_msg: bool, lifelines: Map<str, f64>, acts: Vec<ActBox>, nodes: Vec<NodeBox>) -> bool {
+    if lifelines.lookup(actor) is .Some(lx) {
+        if std.f64.abs(lx - x) <= 0.7 { return true }
+    }
+    for a in acts {
+        if a.actor != actor { continue }
+        if std.f64.abs(a.rect.x - x) <= 0.7 || std.f64.abs(a.rect.right() - x) <= 0.7 {
+            if self_msg || (y >= a.rect.y - 1.0 && y <= a.rect.bottom() + 1.0) { return true }
+        }
+    }
+    for n in nodes {
+        if n.actor != actor { continue }
+        if y >= n.rect.y - 1.0 && y <= n.rect.bottom() + 1.0 {
+            if x >= n.rect.x - 1.5 && x <= n.rect.right() + 1.5 { return true }
+        }
+    }
+    false
+}
+
+/// Test-only check: arrows meet the right lifeline or activation bar, and message texts do not overlap.
+priv fn message_faults(s: scene.Scene) -> Vec<str> {
+    let faults: Vec<str> = []
+    let lifelines: Map<str, f64> = Map.new()
+    let acts: Vec<ActBox> = []
+    let nodes: Vec<NodeBox> = []
+    let labels: Vec<LabelBox> = []
+    let eps: Vec<Endpoint> = []
+    let classes: Vec<str> = []
+    let ids: Vec<str> = []
+    let froms: Vec<str> = []
+    let tos: Vec<str> = []
+    for item in s.items {
+        match item {
+            .Open(g) => {
+                classes.push(g.class.clone())
+                ids.push(g.id.clone())
+                froms.push(g.from.clone())
+                tos.push(g.to.clone())
+                if g.class == "activation" && g.bounds is .Some(b) {
+                    acts.push(ActBox { actor: g.id.clone(), rect: b })
+                }
+                if g.class.starts_with("node actor") && g.bounds is .Some(b) {
+                    nodes.push(NodeBox { actor: g.id.clone(), rect: b })
+                }
+            }
+            .Close => {
+                if !classes.is_empty() {
+                    classes.truncate(classes.len() - 1)
+                    ids.truncate(ids.len() - 1)
+                    froms.truncate(froms.len() - 1)
+                    tos.truncate(tos.len() - 1)
+                }
+            }
+            .Shape(shape) => {
+                if classes.len() > 0 {
+                    let top = classes[classes.len() - 1].clone()
+                    if top == "lifeline" {
+                        match shape.geom {
+                            .Path { segs } => {
+                                let (sx, _, _, _) = path_ends(segs)
+                                lifelines.insert(ids[ids.len() - 1].clone(), sx)
+                            }
+                            _ => {}
+                        }
+                    }
+                    if top == "message-line" {
+                        match shape.geom {
+                            .Path { segs } => {
+                                let (sx, sy, ex, ey) = path_ends(segs)
+                                let k = classes.len()
+                                let from = ""
+                                let to = ""
+                                let idx = 0
+                                while idx < k {
+                                    if classes[idx] == "message" {
+                                        from = froms[idx].clone()
+                                        to = tos[idx].clone()
+                                    }
+                                    idx += 1
+                                }
+                                if !from.is_empty() {
+                                    eps.push(Endpoint { from: from.clone(), to: to.clone(), self_msg: from == to, sx, sy, ex, ey })
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            .Text(t) => {
+                if classes.len() > 0 && classes[classes.len() - 1] == "edge-label" {
+                    labels.push(LabelBox { id: ids[ids.len() - 1].clone(), box: text_bounds(t) })
+                }
+            }
+        }
+    }
+    for ep in eps {
+        if !actor_has_x(ep.from, ep.sx, ep.sy, ep.self_msg, lifelines, acts, nodes) {
+            faults.push("message from ${ep.from} does not start on its lifeline")
+        }
+        if !actor_has_x(ep.to, ep.ex, ep.ey, ep.self_msg, lifelines, acts, nodes) {
+            faults.push("message to ${ep.to} does not end on its lifeline")
+        }
+    }
+    let li: u64 = 0
+    while li < labels.len() {
+        let lj = li + 1
+        while lj < labels.len() {
+            if labels[li].id != labels[lj].id && labels[li].box.overlaps(labels[lj].box) {
+                faults.push("message labels ${labels[li].id} and ${labels[lj].id} overlap")
+            }
+            lj += 1
+        }
+        li += 1
+    }
+    faults
+}
+
+priv fn assert_scene_ok(text: str, options: scene.Options = scene.Options {}) {
+    let s = drawn(text, options) catch {
+        e => { dbg("could not draw: ${e.message()} for ${text}"); assert false; return }
+    }
+    let faults = scene.check(s)
+    for f in faults { dbg("checker: $f") }
+    assert faults.is_empty()
+    let mfaults = message_faults(s)
+    for f in mfaults { dbg("messages: $f") }
+    assert mfaults.is_empty()
+}
+
+test "parses participants, actors, aliases and participant configs" {
+    let m = model_of("sequenceDiagram\n  actor Customer\n  participant Web as Web app\n  participant API@{ \"type\": \"boundary\" } as API gateway\n  participant DB@{ \"type\": \"database\", \"alias\": \"Store\" }\n  actor Control@{ type: control, alias: \"Tasker\" }")?
+    assert m.actors.len() == 5
+    assert m.actors[0].label == "Customer"
+    assert m.actors[0].kind == "actor"
+    assert m.actors[1].label == "Web app"
+    assert m.actors[2].kind == "boundary"
+    assert m.actors[2].label == "API gateway"
+    assert m.actors[3].kind == "database"
+    assert m.actors[3].label == "Store"
+    assert m.actors[4].kind == "control"
+    assert m.actors[4].label == "Tasker"
+    let s = drawn("sequenceDiagram\n  actor Customer\n  participant Web as Web app\n  participant API@{ \"type\": \"boundary\" } as API gateway\n  participant DB@{ \"type\": \"database\" }\n  actor Control@{ type: control }\n  participant Q@{ \"type\": \"queue\" }\n  participant C@{ \"type\": \"collections\" }\n  participant E@{ \"type\": \"entity\" }\n  Customer->>Web: Place order\n  Web->>API: POST /orders\n  API->>DB: Query\n  DB-->>API: Row\n  Control->>Q: Push\n  Q->>C: Batch\n  C->>E: Save")?
+    assert scene.check(s).is_empty()
+    assert message_faults(s).is_empty()
+    for kind in ["actor", "boundary", "control", "entity", "database", "collections", "queue", "participant"] {
+        assert count_class_prefix(s, "node actor actor-$kind") >= 1
+    }
+}
+
+test "all arrow types parse and draw" {
+    let arrows = [
+        "->>", "-->>", "->", "-->", "-x", "--x", "-)", "--)", "<<->>", "<<-->>",
+        "-|\\", "-|/", "-\\\\", "-//", "--|\\", "--|/", "--\\\\", "--//",
+        "/|-", "\\|-", "//-", "\\\\-", "/|--", "\\|--", "//--", "\\\\--",
+    ]
+    for arrow in arrows {
+        let text = "sequenceDiagram\n  A${arrow}B: x"
+        let m = model_of(text) catch {
+            e => { dbg("arrow $arrow failed: ${e.message()}"); assert false; continue }
+        }
+        assert m.entries.len() == 1
+        assert_scene_ok(text)
+    }
+}
+
+test "two-headed arrows draw two heads" {
+    let s = drawn("sequenceDiagram\n  A<<->>B: both\n  A<<-->>B: both dotted")?
+    assert count_shapes_in_class(s, "message") == 6
+    assert scene.check(s).is_empty()
+    assert message_faults(s).is_empty()
+    let m = model_of("sequenceDiagram\n  A<<->>B: both")?
+    match m.entries[0] {
+        .Message { sig, .. } => assert sig == .BidirSolid,
+        _ => assert false,
+    }
+}
+
+test "activation bars, plus and minus" {
+    let src = "sequenceDiagram\n  Alice->>+John: Hello\n  Alice->>+John: Again\n  John-->>-Alice: Hi\n  John-->>-Alice: Bye"
+    let s = drawn(src)?
+    assert scene.check(s).is_empty()
+    assert message_faults(s).is_empty()
+    assert count_class(s, "activation") == 2
+    let m = model_of("sequenceDiagram\n  Alice->>John: go\n  activate John\n  John-->>Alice: done\n  deactivate John")?
+    assert m.entries.len() == 4
+    assert_syntax_err("sequenceDiagram\n  A->>B: go\n  deactivate B", 3)
+    assert_syntax_err("sequenceDiagram\n  A->>B: go\n  deactivate", 3)
+    assert_syntax_err("sequenceDiagram\n  A->>B: go\n  activate", 3)
+}
+
+test "notes left, right and over one or two participants" {
+    let src = "sequenceDiagram\n  participant A\n  participant B\n  Note left of A: L\n  Note right of B: R\n  Note over A: O\n  Note over A,B: AB"
+    let s = drawn(src)?
+    assert scene.check(s).is_empty()
+    assert message_faults(s).is_empty()
+    assert count_class(s, "node note") == 4
+    let m = model_of(src)?
+    assert m.entries[0] is .Note { .. }
+    assert m.entries[1] is .Note { .. }
+    assert m.entries[2] is .Note { .. }
+    assert m.entries[3] is .Note { .. }
+    // Check left, right and over placement against lifelines.
+    let lifelines: Map<str, f64> = Map.new()
+    let notes: Vec<scene.Rect> = []
+    let classes: Vec<str> = []
+    let ids: Vec<str> = []
+    for item in s.items {
+        match item {
+            .Open(g) => {
+                classes.push(g.class.clone())
+                ids.push(g.id.clone())
+                if g.class == "node note" && g.bounds is .Some(b) { notes.push(b) }
+            }
+            .Close => {
+                if !classes.is_empty() {
+                    classes.truncate(classes.len() - 1)
+                    ids.truncate(ids.len() - 1)
+                }
+            }
+            .Shape(shape) => {
+                if classes.len() > 0 && classes[classes.len() - 1] == "lifeline" {
+                    match shape.geom {
+                        .Path { segs } => {
+                            let (sx, _, _, _) = path_ends(segs)
+                            lifelines.insert(ids[ids.len() - 1].clone(), sx)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let ax = lifelines.get("A") catch { NotFound => 0.0 }
+    let bx = lifelines.get("B") catch { NotFound => 0.0 }
+    assert notes[0].right() < ax
+    assert notes[1].x > bx
+    assert std.f64.abs((notes[2].x + notes[2].right()) / 2.0 - ax) < 1.0
+    assert notes[3].x < ax && notes[3].right() > bx
+}
+
+test "stacked blocks with sections and nested frames" {
+    let src = "sequenceDiagram\n  loop Every minute\n    A->>B: a\n    alt is sick\n      A->>B: b\n    else is well\n      A->>B: c\n    end\n  end\n  opt maybe\n    A->>B: d\n  end\n  par one\n    A->>B: e\n  and two\n    A->>B: f\n  end\n  critical must\n    A->>B: g\n  option fail\n    A->>B: h\n  end\n  break stop\n    A->>B: i\n  end"
+    let s = drawn(src)?
+    assert scene.check(s).is_empty()
+    assert message_faults(s).is_empty()
+    for kind in ["loop", "alt", "opt", "par", "critical", "break"] {
+        assert count_class(s, "cluster frame frame-$kind") >= 1
+    }
+    // Sections show their labels inside brackets.
+    let svg = scene.to_svg(s)
+    for label in ["[Every minute]", "[is sick]", "[is well]", "[maybe]", "[one]", "[two]", "[must]", "[fail]", "[stop]"] {
+        assert svg.contains(label)
+    }
+    assert_syntax_err("sequenceDiagram\n  loop x\n    A->>B: a", 2)
+    assert_syntax_err("sequenceDiagram\n  else x\n    A->>B: a\n  end", 2)
+    assert_syntax_err("sequenceDiagram\n  par x\n    A->>B: a\n  else y\n    A->>B: b\n  end", 4)
+    assert_syntax_err("sequenceDiagram\n  critical x\n    A->>B: a\n  and y\n    A->>B: b\n  end", 4)
+    assert_syntax_err("sequenceDiagram\n  end", 2)
+}
+
+test "rect blocks take a colour and nest" {
+    let src = "sequenceDiagram\n  rect rgb(191, 223, 255)\n    A->>B: x\n    rect rgba(0, 0, 255, .1)\n      B->>A: y\n    end\n  end\n  rect\n    A->>B: z\n  end"
+    let s = drawn(src)?
+    assert scene.check(s).is_empty()
+    assert message_faults(s).is_empty()
+    assert count_class(s, "cluster rect") == 3
+    let svg = scene.to_svg(s)
+    assert svg.contains("#bfdfff") || svg.contains("rgb(191")
+    assert_syntax_err("sequenceDiagram\n  rect rgb(0, 0, 0)\n    A->>B: x", 2)
+}
+
+test "box groups participants, colour and title" {
+    let src = "sequenceDiagram\n  box Purple Alice & John\n    participant A\n    participant J\n  end\n  box Another Group\n    participant B\n    participant C\n  end\n  A->>J: hi\n  J->>A: yo\n  A->>B: cross\n  B->>C: more"
+    let s = drawn(src)?
+    assert scene.check(s).is_empty()
+    assert message_faults(s).is_empty()
+    assert count_class(s, "cluster box") == 2
+    let m = model_of(src)?
+    assert m.boxes.len() == 2
+    assert m.boxes[0].name == "Alice & John"
+    assert m.boxes[0].fill == "Purple"
+    assert m.boxes[1].name == "Another Group"
+    assert m.boxes[1].fill == "transparent"
+    assert_syntax_err("sequenceDiagram\n  box One\n    participant A\n  end\n  box Two\n    participant A\n  end", 6)
+    assert_syntax_err("sequenceDiagram\n  box One\n    participant A", 2)
+    assert_syntax_err("sequenceDiagram\n  box One\n    A->>B: x\n  end", 3)
+}
+
+test "autonumber start, step and off, and its numbers stay visible" {
+    let src = "sequenceDiagram\n  autonumber 10 5\n  A->>B: one\n  B-->>A: two\n  A->>A: three"
+    let s = drawn(src)?
+    assert scene.check(s).is_empty()
+    assert message_faults(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert count_class(s, "sequence-number") == 3
+    assert svg.contains(">10</text>")
+    assert svg.contains(">15</text>")
+    assert svg.contains(">20</text>")
+    let off = "sequenceDiagram\n  autonumber\n  A->>B: one\n  autonumber off\n  B-->>A: two\n  autonumber\n  A->>B: three"
+    let s2 = drawn(off)?
+    let svg2 = scene.to_svg(s2)
+    assert svg2.contains(">1</text>")
+    assert svg2.contains(">3</text>")
+    assert count_class(s2, "sequence-number") == 2
+    let cfg = "%%{init: {\"sequence\": {\"showSequenceNumbers\": true}}}%%\nsequenceDiagram\n  A->>B: one\n  B-->>A: two"
+    let s3 = drawn(cfg)?
+    assert count_class(s3, "sequence-number") == 2
+    assert_syntax_err("sequenceDiagram\n  autonumber 10.001\n  A->>B: one", 2)
+    assert_syntax_err("sequenceDiagram\n  autonumber abc\n  A->>B: one", 2)
+}
+
+test "messageFontSize is honoured (issue 166)" {
+    let plain = drawn("sequenceDiagram\n  A->>B: hi")?
+    let bigger = drawn("%%{init: {\"sequence\": {\"messageFontSize\": 24}}}%%\nsequenceDiagram\n  A->>B: hi")?
+    let psvg = scene.to_svg(plain)
+    let bsvg = scene.to_svg(bigger)
+    assert bsvg.contains("font-size=\"24\"")
+    assert !psvg.contains("font-size=\"24\"")
+    assert bigger.height > plain.height
+    assert scene.check(bigger).is_empty()
+    assert message_faults(bigger).is_empty()
+}
+
+test "long text fits its box and emoji do not overflow (issue 124)" {
+    let src = "sequenceDiagram\n  participant A as A very long participant label that has to fit inside its box ✅✅✅✅\n  actor B as ✅✅✅✅\n  A->>B: ✅ message with emojis ✅ and more words\n  Note over A,B: A note with emojis ✅✅ and a long line of text"
+    let widths: [Option<f64>; 2] = [.None, .Some(240.0)]
+    for width in widths {
+        let s = drawn(src, scene.Options { max_width: width })?
+        let faults = scene.check(s)
+        for f in faults { dbg("fit fault: $f") }
+        assert faults.is_empty()
+        assert message_faults(s).is_empty()
+        if width is .Some(w) { assert s.width <= w + 0.5 }
+    }
+}
+
+test "line breaks in text" {
+    let src = "sequenceDiagram\n  participant Alice as Alice<br/>Johnson\n  Alice->John: Hello John,<br/>how are you?\n  Note over Alice,John: A typical interaction<br/>But now in two lines"
+    let s = drawn(src)?
+    assert scene.check(s).is_empty()
+    assert message_faults(s).is_empty()
+    let msg_lines = text_lines_in_class(s, "edge-label")
+    assert msg_lines.len() == 2
+    let note_lines = text_lines_in_class(s, "node note")
+    assert note_lines.len() == 2
+    let svg = scene.to_svg(s)
+    assert svg.contains(">Alice</text>")
+    assert svg.contains(">Johnson</text>")
+    let backslash = drawn("sequenceDiagram\n  A->>B: one\\ntwo")?
+    assert text_lines_in_class(backslash, "edge-label").len() == 2
+}
+
+test "decodes entity codes and escapes text" {
+    let svg = scene.to_svg(drawn("sequenceDiagram\n  A->>B: I #9829; you #lt;3 & <more>\n  Note over A: a \"quoted\" note")?)
+    assert svg.contains("I ♥ you &lt;3 &amp; ")
+    assert svg.contains("quoted") && svg.contains("note")
+}
+
+test "create and destroy participants" {
+    let src = "sequenceDiagram\n  A->>B: hi\n  create participant C\n  A->>C: make\n  destroy C\n  A-xC: end\n  B->>A: bye"
+    let s = drawn(src)?
+    assert scene.check(s).is_empty()
+    assert message_faults(s).is_empty()
+    assert count_class(s, "destroy") == 1
+    let m = model_of(src)?
+    assert m.actors.len() == 3
+    assert m.actors[2].created_at is .Some(_)
+    assert m.actors[2].destroyed_at is .Some(_)
+    let created = "sequenceDiagram\n  A->>B: hi\n  create actor D as Donald\n  A->>D: yo"
+    let sd = drawn(created)?
+    assert scene.check(sd).is_empty()
+    assert message_faults(sd).is_empty()
+}
+
+test "title and accessibility text" {
+    let m = model_of("sequenceDiagram\n  title My title\n  accTitle: A title\n  accDescr: A description\n  A->>B: x")?
+    assert m.title == .Some("My title")
+    assert m.acc_title == .Some("A title")
+    assert m.acc_descr == .Some("A description")
+    let s = drawn("sequenceDiagram\n  title My title\n  accTitle: A title\n  accDescr: A description\n  A->>B: x")?
+    let svg = scene.to_svg(s)
+    assert svg.contains("<title>A title</title>")
+    assert svg.contains("<desc>A description</desc>")
+    assert svg.contains("My title")
+    let multi = model_of("sequenceDiagram\n  accDescr {\n    Two\n    lines\n  }\n  A->>B: x")?
+    assert multi.acc_descr == .Some("Two\nlines")
+    let front = model_of("---\ntitle: From front matter\n---\nsequenceDiagram\n  A->>B: x")?
+    assert front.title == .Some("From front matter")
+    let legacy = model_of("sequenceDiagram\n  title: Legacy title\n  A->>B: x")?
+    assert legacy.title == .Some("Legacy title")
+    assert_syntax_err("sequenceDiagram\n  accTitle A title", 2)
+    assert_syntax_err("sequenceDiagram\n  accDescr {\n    Two", 2)
+}
+
+test "participant links, properties and details are accepted and inert" {
+    let src = "sequenceDiagram\n  participant A\n  participant B\n  links A: {\"Repo\": \"https://example.com/repo\", \"Docs\": \"https://example.com/docs\"}\n  link A: Tests @ https://example.com/?a=1&b=2@x\n  properties B: {\"class\": \"external svc\", \"icon\": \"@clock\"}\n  details B: some-element\n  A->>B: hi"
+    let m = model_of(src)?
+    assert m.actors[0].links.len() == 3
+    assert m.actors[0].links[0].title == "Repo"
+    assert m.actors[1].class_name == "external svc"
+    assert m.actors[1].details == "some-element"
+    let s = drawn(src)?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<a")
+    assert !svg.contains("javascript")
+    let bad = drawn("sequenceDiagram\n  participant A\n  link A: x @ javascript:alert(1)\n  A->>B: hi")?
+    assert !scene.to_svg(bad).contains("javascript")
+    assert_syntax_err("sequenceDiagram\n  participant A\n  links A no colon\n  A->>B: hi", 3)
+    assert_syntax_err("sequenceDiagram\n  participant A\n  link A no colon\n  A->>B: hi", 3)
+    assert_syntax_err("sequenceDiagram\n  participant A\n  properties A no colon\n  A->>B: hi", 3)
+    assert_syntax_err("sequenceDiagram\n  participant A\n  details A no colon\n  A->>B: hi", 3)
+}
+
+test "config keys change layout and behaviour" {
+    let plain = drawn("sequenceDiagram\n  participant A\n  participant Unused\n  participant B\n  A->>B: a message that sets the width\n  A->>B: hi")?
+    let no_mirror = drawn("%%{init: {\"sequence\": {\"mirrorActors\": false}}}%%\nsequenceDiagram\n  A->>B: hi")?
+    assert count_class_prefix(no_mirror, "node actor") == 2
+    assert count_class_prefix(plain, "node actor") == 6
+    let hidden = drawn("%%{init: {\"sequence\": {\"hideUnusedParticipants\": true}}}%%\nsequenceDiagram\n  participant A\n  participant Unused\n  participant B\n  A->>B: x")?
+    assert count_class_prefix(hidden, "node actor") == 4
+    let tight_actor = drawn("sequenceDiagram\n  participant A\n  participant B")?
+    let wide_actor = drawn("%%{init: {\"sequence\": {\"actorMargin\": 200}}}%%\nsequenceDiagram\n  participant A\n  participant B")?
+    assert wide_actor.width > tight_actor.width + 100.0
+    let base_margin = drawn("sequenceDiagram\n  A->>B: one\n  A->>B: two\n  A->>B: three")?
+    let loose_margin = drawn("%%{init: {\"sequence\": {\"messageMargin\": 75}}}%%\nsequenceDiagram\n  A->>B: one\n  A->>B: two\n  A->>B: three")?
+    assert loose_margin.height > base_margin.height + 80.0
+    let cornered = drawn("%%{init: {\"sequence\": {\"rightAngles\": true}}}%%\nsequenceDiagram\n  A->>A: think")?
+    let svg = scene.to_svg(cornered)
+    assert !svg.contains("A6,6")
+    let aligned_l = drawn("%%{init: {\"sequence\": {\"messageAlign\": \"left\"}}}%%\nsequenceDiagram\n  A->>B: a message that sets the width\n  A->>B: hi")?
+    let aligned_r = drawn("%%{init: {\"sequence\": {\"messageAlign\": \"right\"}}}%%\nsequenceDiagram\n  A->>B: a message that sets the width\n  A->>B: hi")?
+    let lp = text_lines_in_class(aligned_l, "edge-label")
+    let rp = text_lines_in_class(aligned_r, "edge-label")
+    assert lp.len() == 2 && rp.len() == 2
+    let note_small = drawn("%%{init: {\"sequence\": {\"noteMargin\": 5}}}%%\nsequenceDiagram\n  Note over A: note text")?
+    let note_big = drawn("%%{init: {\"sequence\": {\"noteMargin\": 30}}}%%\nsequenceDiagram\n  Note over A: note text")?
+    assert note_big.height > note_small.height
+    let boxed = drawn("%%{init: {\"sequence\": {\"boxMargin\": 20}}}%%\nsequenceDiagram\n  box Group\n    participant A\n  end\n  A->>B: hi")?
+    assert scene.check(boxed).is_empty()
+    let sized = drawn("%%{init: {\"sequence\": {\"width\": 120, \"height\": 80}}}%%\nsequenceDiagram\n  participant A\n  participant B\n  A->>B: long message text for width")?
+    assert scene.check(sized).is_empty()
+}
+
+test "wrap settings and maxWidth wrap long text" {
+    let long = "a message long enough that wrapping should split it onto several lines for the reader"
+    let plain = drawn("sequenceDiagram\n  A->>B: $long")?
+    assert text_lines_in_class(plain, "edge-label").len() == 1
+    let wrapped = drawn("sequenceDiagram\n  A->>B: wrap: $long")?
+    assert text_lines_in_class(wrapped, "edge-label").len() > 1
+    let all = drawn("%%{init: {\"sequence\": {\"wrap\": true}}}%%\nsequenceDiagram\n  A->>B: $long")?
+    assert text_lines_in_class(all, "edge-label").len() > 1
+    let nowrapped = drawn("%%{init: {\"sequence\": {\"wrap\": true}}}%%\nsequenceDiagram\n  A->>B: nowrap: $long")?
+    assert text_lines_in_class(nowrapped, "edge-label").len() == 1
+    let direct_src = scene.read("%%{wrap}%%\nsequenceDiagram\n  A->>B: $long")?
+    if direct_src.flag("wrap") is .Some(true) {
+        let directive = draw(parse(direct_src)?, direct_src, scene.Options {}, scene.TableMeasure {})
+        assert text_lines_in_class(directive, "edge-label").len() > 1
+    }
+    let front = drawn("---\nconfig:\n  wrap: true\n---\nsequenceDiagram\n  A->>B: $long")?
+    assert text_lines_in_class(front, "edge-label").len() > 1
+    let narrow = drawn("sequenceDiagram\n  participant A\n  participant B\n  A->>B: A considerably longer message than the width allows\n  Note over A,B: A note that also has a great many words in it", scene.Options { max_width: .Some(220.0) })?
+    assert narrow.width <= 220.5
+    assert scene.check(narrow).is_empty()
+    assert message_faults(narrow).is_empty()
+}
+
+test "issue 147: autonumber numbers are drawn as visible text" {
+    let s = drawn("sequenceDiagram\n  autonumber\n  A->>B: hi\n  B->>A: yo")?
+    let svg = scene.to_svg(s)
+    assert svg.contains("pele-sequence-number")
+    assert svg.contains(">1</text>")
+    assert svg.contains(">2</text>")
+    assert scene.check(s).is_empty()
+}
+
+test "malformed input for each statement type names its line" {
+    assert_syntax_err("sequenceDiagram\n  participant", 2)
+    assert_syntax_err("sequenceDiagram\n  actor", 2)
+    assert_syntax_err("sequenceDiagram\n  participant @{ \"type\": \"database\" }", 2)
+    assert_syntax_err("sequenceDiagram\n  participant C@{ \"type\" \"control\" }", 2)
+    assert_syntax_err("sequenceDiagram\n  create\n  A->>B: x", 2)
+    assert_syntax_err("sequenceDiagram\n  create participant\n  A->>B: x", 2)
+    assert_syntax_err("sequenceDiagram\n  A->>B: hi\n  create participant A\n  B->>A: x", 3)
+    assert_syntax_err("sequenceDiagram\n  create participant C\n  A->>B: x", 3)
+    assert_syntax_err("sequenceDiagram\n  destroy\n  A->>B: x", 2)
+    assert_syntax_err("sequenceDiagram\n  A->>B: hi\n  destroy B\n  A->>C: x", 4)
+    assert_syntax_err("sequenceDiagram\n  A B: x", 2)
+    assert_syntax_err("sequenceDiagram\n  A->>B", 2)
+    assert_syntax_err("sequenceDiagram\n  ->>B: x", 2)
+    assert_syntax_err("sequenceDiagram\n  A->>: x", 2)
+    assert_syntax_err("sequenceDiagram\n  A=>B: x", 2)
+    assert_syntax_err("sequenceDiagram\n  Note A: x", 2)
+    assert_syntax_err("sequenceDiagram\n  Note left of A", 2)
+    assert_syntax_err("sequenceDiagram\n  Note over : x", 2)
+    assert_syntax_err("sequenceDiagram\n  Note over A, : x", 2)
+    assert_syntax_err("sequenceDiagram\n  activate", 2)
+    assert_syntax_err("sequenceDiagram\n  deactivate A", 2)
+    assert_syntax_err("sequenceDiagram\n  box\n    A->>B: x\n  end", 3)
+    assert_syntax_err("sequenceDiagram\n  box A\n    participant B", 2)
+    assert_syntax_err("sequenceDiagram\n  loop x\n    A->>B: x", 2)
+    assert_syntax_err("sequenceDiagram\n  opt x\n    A->>B: x", 2)
+    assert_syntax_err("sequenceDiagram\n  par_over x\n    A->>B: x", 2)
+    assert_syntax_err("sequenceDiagram\n  critical x\n    A->>B: x", 2)
+    assert_syntax_err("sequenceDiagram\n  break x\n    A->>B: x", 2)
+    assert_syntax_err("sequenceDiagram\n  rect x\n    A->>B: x", 2)
+    assert_syntax_err("sequenceDiagram\n  else x\n    A->>B: x\n  end", 2)
+    assert_syntax_err("sequenceDiagram\n  and x\n    A->>B: x\n  end", 2)
+    assert_syntax_err("sequenceDiagram\n  option x\n    A->>B: x\n  end", 2)
+    assert_syntax_err("sequenceDiagram\n  end", 2)
+    assert_syntax_err("sequenceDiagram\n  title", 0)
+    assert_syntax_err("sequenceDiagram\n  accTitle A", 2)
+    assert_syntax_err("sequenceDiagram\n  accDescr {\n    x", 2)
+}
+
+
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    let svg = scene.to_svg(s)
+    !svg.is_empty()
+}
+
+test "random valid diagrams pass the checker" (seed: u64, mut random: std.Tape) {
+    let names = ["Alice", "Bob", "Carol", "Dev", "Eve", "Frank"]
+    let arrows = ["->>", "-->>", "->", "-->", "-x", "-)", "<<->>", "<<-->>", "-//", "/|-", "--|/"]
+    let words = ["hello", "world", "long", "message", "✅", "note", "again", "data", "flow", "ok"]
+    let colors = ["Purple", "Aqua", "rgb(200, 220, 255)", "transparent", "Beige"]
+    let n_actors = random.pick(4) + 2
+    let actors: Vec<str> = []
+    let i: u64 = 0
+    while i < n_actors {
+        actors.push(names[i].clone())
+        i += 1
+    }
+    let text = "sequenceDiagram\n"
+    if random.pick(3) == 0 { text.push("  title Random diagram $seed\n") }
+    if random.pick(5) == 0 { text.push("  %%{init: {\"sequence\": {\"messageFontSize\": 18}}}%%\n") }
+    let boxes = random.pick(3) == 0
+    let split = if boxes { random.pick(n_actors - 1) + 1 } else { n_actors }
+    let ai: u64 = 0
+    while ai < n_actors {
+        if boxes && ai == 0 { text.push("  box ${colors[random.pick(5)]} Group One\n") }
+        if boxes && ai == split { text.push("  end\n  box ${colors[random.pick(5)]} Group Two\n") }
+        let kind = if random.pick(4) == 0 { "actor" } else { "participant" }
+        if random.pick(2) == 0 {
+            text.push("  $kind ${actors[ai]} as Label ${random.pick(9)} ${words[random.pick(10)]}\n")
+        } else {
+            text.push("  $kind ${actors[ai]}\n")
+        }
+        ai += 1
+    }
+    if boxes { text.push("  end\n") }
+    let active: Map<str, u64> = Map.new()
+    let events = random.pick(8) + 1
+    let ev: u64 = 0
+    while ev < events {
+        let kind = random.pick(12)
+        if kind <= 5 {
+            let from = actors[random.pick(n_actors)].clone()
+            let to = actors[random.pick(n_actors)].clone()
+            let arrow = arrows[random.pick(11)].clone()
+            let mark = ""
+            let plus = random.pick(5) == 0
+            let minus = !plus && random.pick(5) == 0 && (active.lookup(from) ?? 0) > 0
+            if plus {
+                if (active.lookup(to) ?? 0) < 2 {
+                    mark = "+"
+                    active.insert(to.clone(), (active.lookup(to) ?? 0) + 1)
+                }
+            } else if minus {
+                mark = "-"
+                active.insert(from.clone(), (active.lookup(from) ?? 0) - 1)
+            }
+            let msg = ""
+            let wi = random.pick(3) + 1
+            let w: u64 = 0
+            while w < wi {
+                if w > 0 { msg.push(" ") }
+                msg.push(words[random.pick(10)].clone())
+                w += 1
+            }
+            if random.pick(4) == 0 { msg.push("<br/>"); msg.push(words[random.pick(10)]) }
+            let prefix = if random.pick(4) == 0 { "wrap: " } else { "" }
+            text.push("  $from$arrow$mark$to: $prefix$msg\n")
+        } else if kind == 6 {
+            let place = random.pick(4)
+            let a = actors[random.pick(n_actors)].clone()
+            let note = "note ${words[random.pick(10)]} ${words[random.pick(10)]}"
+            if place == 0 {
+                text.push("  Note left of $a: $note\n")
+            } else if place == 1 {
+                text.push("  Note right of $a: $note\n")
+            } else if place == 2 {
+                text.push("  Note over $a: $note\n")
+            } else {
+                let b = actors[random.pick(n_actors)].clone()
+                text.push("  Note over $a,$b: $note\n")
+            }
+        } else if kind == 7 {
+            let block = random.pick(7)
+            if block == 0 {
+                text.push("  loop again\n")
+                text.push("    ${actors[random.pick(n_actors)]}->>${actors[random.pick(n_actors)]}: inner\n")
+                text.push("  end\n")
+            } else if block == 1 {
+                text.push("  alt yes\n")
+                text.push("    ${actors[random.pick(n_actors)]}->>${actors[random.pick(n_actors)]}: a\n")
+                text.push("  else no\n")
+                text.push("    ${actors[random.pick(n_actors)]}->>${actors[random.pick(n_actors)]}: b\n")
+                text.push("  end\n")
+            } else if block == 2 {
+                text.push("  par one\n")
+                text.push("    ${actors[random.pick(n_actors)]}->>${actors[random.pick(n_actors)]}: p\n")
+                text.push("  and two\n")
+                text.push("    ${actors[random.pick(n_actors)]}->>${actors[random.pick(n_actors)]}: q\n")
+                text.push("  end\n")
+            } else if block == 3 {
+                text.push("  critical must\n")
+                text.push("    ${actors[random.pick(n_actors)]}->>${actors[random.pick(n_actors)]}: c\n")
+                text.push("  option fail\n")
+                text.push("    ${actors[random.pick(n_actors)]}->>${actors[random.pick(n_actors)]}: d\n")
+                text.push("  end\n")
+            } else if block == 4 {
+                text.push("  opt maybe\n")
+                text.push("    ${actors[random.pick(n_actors)]}->>${actors[random.pick(n_actors)]}: o\n")
+                text.push("  end\n")
+            } else if block == 5 {
+                text.push("  break stop\n")
+                text.push("    ${actors[random.pick(n_actors)]}->>${actors[random.pick(n_actors)]}: br\n")
+                text.push("  end\n")
+            } else {
+                text.push("  rect ${colors[random.pick(5)]}\n")
+                text.push("    ${actors[random.pick(n_actors)]}->>${actors[random.pick(n_actors)]}: r\n")
+                text.push("  end\n")
+            }
+        } else if kind == 8 {
+            let a = actors[random.pick(n_actors)].clone()
+            if (active.lookup(a) ?? 0) > 0 && random.pick(2) == 0 {
+                text.push("  deactivate $a\n")
+                active.insert(a.clone(), (active.lookup(a) ?? 0) - 1)
+            } else {
+                text.push("  activate $a\n")
+                active.insert(a.clone(), (active.lookup(a) ?? 0) + 1)
+            }
+        } else if kind == 9 {
+            if random.pick(2) == 0 {
+                text.push("  autonumber ${random.pick(9) + 1} ${random.pick(3) + 1}\n")
+            } else {
+                text.push("  autonumber off\n")
+            }
+        } else if kind == 10 {
+            let a = actors[random.pick(n_actors)].clone()
+            let b = actors[random.pick(n_actors)].clone()
+            text.push("  $a->>$a: self ${words[random.pick(10)]}\n")
+            text.push("  $b-->>$a: back\n")
+        } else {
+            let a = actors[random.pick(n_actors)].clone()
+            let b = actors[random.pick(n_actors)].clone()
+            text.push("  $a->>+$b: touch ${words[random.pick(10)]}\n")
+            active.insert(b.clone(), (active.lookup(b) ?? 0) + 1)
+            if (active.lookup(b) ?? 0) > 0 {
+                text.push("  $b-->>-$a: done\n")
+                active.insert(b.clone(), (active.lookup(b) ?? 0) - 1)
+            }
+        }
+        ev += 1
+    }
+    let width_opt: Option<f64> = if random.pick(3) == 0 { .Some(170.0 + random.pick(300).to_f64()) } else { .None }
+    let options = scene.Options { max_width: width_opt }
+    let s = drawn(text, options) catch {
+        e => { dbg("random draw failed: ${e.message()} for ${text}"); assert false; return }
+    }
+    let faults = scene.check(s)
+    for f in faults { dbg("random checker: $f for ${text}") }
+    assert faults.is_empty()
+    let mfaults = message_faults(s)
+    for f in mfaults { dbg("random messages: $f for ${text}") }
+    assert mfaults.is_empty()
+}
+
+test "mutated text always draws or reports an error" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_inputs()
+    let fragments = ["->>", "-->>", "<<->>", ":", "\n", "end\n", "loop ", "alt ", "else ", "box ", "rect ", "note over A,B: ", "autonumber ", "activate ", "deactivate ", "#9829;", "<br/>", "wrap: ", "@{ \"type\": \"database\" }", "\"", ";", "()", "--", "|\\"]
+    let rounds: u64 = 80
+    let iter: u64 = 0
+    while iter < rounds {
+        let base_index = random.pick(bases.len())
+        let original = bases[base_index]
+        let text = original.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            if kind == 0 {
+                let frag = fragments[random.pick(fragments.len())]
+                let next = ""
+                let a = text[0..cut].clone()
+                next.push(a)
+                next.push(frag)
+                let b = text[cut..len].clone()
+                next.push(b)
+                text = next
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(6)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let next = ""
+                let a = text[0..cut].clone()
+                next.push(a)
+                let b = text[endpos..len].clone()
+                next.push(b)
+                text = next
+            } else {
+                let frag = fragments[random.pick(fragments.len())]
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let next = ""
+                let a = text[0..cut].clone()
+                next.push(a)
+                next.push(frag)
+                let b = text[endpos..len].clone()
+                next.push(b)
+                text = next
+            }
+            e += 1
+        }
+        let ok = mutated_ok(text)
+        if !ok { dbg("mutation produced an invalid drawing or trapped: ${text}") }
+        assert ok
+        iter += 1
+    }
+}
+
+test "semicolons separate statements but not entities" {
+    let p = parse(scene.read("sequenceDiagram; participant A;participant B\nA->>B: one #9829; two; B->>A: three;")?)?
+    assert p.actors.len() == 2
+    assert p.entries.len() == 2
+}

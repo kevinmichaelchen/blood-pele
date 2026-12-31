@@ -101,7 +101,9 @@ pub fn read(input: str, options: Options = Options {}) -> Source fails { Error }
                 body.push(raw[i])
             }
             let stop = body.find("}%%") catch { NotFound => body.len() - 1 }
-            read_directive(body[0..stop + 1], mut config)
+            let directive = body[0..stop + 1].clone()
+            // Shorthand that is a bare word, not a mapping.
+            if directive.trim() == "{wrap}" { config.insert("wrap", "true") } else { read_directive(directive, mut config) }
         } else if !text.is_empty() && !text.starts_with("%%") {
             let indent = raw[i].len() - raw[i].trim_start().len()
             lines.push(Line { at: i + 1, text: text.clone(), indent })

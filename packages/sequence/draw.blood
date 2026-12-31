@@ -1,0 +1,1718 @@
+/// Sequence diagram drawing and layout.
+namespace sequence
+
+priv const ACT_W: f64 = 10.0
+priv const ACT_STEP: f64 = 4.0
+priv const ACT_MIN: f64 = 14.0
+priv const SELF_W: f64 = 28.0
+priv const SELF_H: f64 = 22.0
+priv const NOTE_GAP: f64 = 10.0
+priv const FRAME_PAD: f64 = 20.0
+priv const FRAME_NEST: f64 = 10.0
+priv const TAB_H: f64 = 20.0
+priv const BADGE_H: f64 = 16.0
+priv const CENTRAL_R: f64 = 4.0
+priv const GLYPH: f64 = 34.0
+priv const GLYPH_GAP: f64 = 4.0
+priv const ARROW: f64 = 8.0
+priv const PAD_X: f64 = 16.0
+priv const PAD_Y: f64 = 10.0
+
+priv struct Conf {
+    pad: f64,
+    base: f64,
+    small: f64,
+    msg: f64,
+    tiny: f64,
+    actor_margin: f64,
+    min_w: f64,
+    min_h: f64,
+    wrap_w: f64,
+    msg_gap: f64,
+    note_pad: f64,
+    box_pad: f64,
+    msg_pad: f64,
+    note_over: f64,
+    frame_pad: f64,
+    frame_nest: f64,
+    mirror: bool,
+    right_angles: bool,
+    hide_unused: bool,
+    show_nums: bool,
+    align: f64,
+    tight: bool,
+}
+
+priv struct Label {
+    lines: Vec<str> = []
+    widths: Vec<f64> = []
+    width: f64 = 0.0
+    height: f64 = 0.0
+    line_h: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct ActorSize { w: f64, h: f64 }
+
+priv struct Column {
+    actor: u64,
+    id: str,
+    kind: str,
+    label: Label,
+    w: f64,
+    h: f64,
+    x: f64 = 0.0,
+    top: f64 = 0.0,
+    life_start: f64 = 0.0,
+    life_end: f64 = 0.0,
+    has_life_end: bool = false,
+    create_at: i64 = -1,
+    destroy_at: i64 = -1,
+    box_id: Option<u64> = .None,
+    class_name: str,
+    activations: Vec<f64> = [],
+}
+
+priv struct EntryView {
+    valid: bool = false,
+    is_note: bool = false,
+    is_self: bool = false,
+    a: u64 = 0,
+    b: u64 = 0,
+    label: Label = Label {},
+    placement: Placement = .Over,
+}
+
+priv struct BoxRun {
+    box_id: u64 = 0,
+    first: u64 = 0,
+    last: u64 = 0,
+    title: Label = Label {},
+    grow: f64 = 0.0,
+    x0: f64 = 0.0,
+    x1: f64 = 0.0,
+    fill_color: Option<u32> = .None,
+}
+
+priv struct FrameGeom {
+    valid: bool = false,
+    kind: FrameKind = .Loop,
+    x0: f64 = 0.0,
+    x1: f64 = 0.0,
+    fill_color: Option<u32> = .None,
+    title: Label = Label {},
+    dividers: Vec<Label> = [],
+    tab_w: f64 = 0.0,
+    raws: Vec<(str, bool)> = [],
+}
+
+priv struct FrameRun {
+    id: u64 = 0,
+    top: f64 = 0.0,
+    divider_count: u64 = 0,
+    divider_y: Vec<f64> = [],
+}
+
+priv struct PendingAct { actor: str, x: f64, y: f64, w: f64, h: f64 }
+
+@derive(Copy)
+priv struct PendingRect {
+    kind: FrameKind,
+    x0: f64,
+    x1: f64,
+    top: f64,
+    bottom: f64,
+    fill_color: Option<u32>,
+}
+
+@derive(Copy)
+priv struct Span { lo: u64, hi: u64, width: f64 }
+
+@derive(Copy)
+priv struct HeadStyle {
+    dotted: bool,
+    head: u64,
+    at_start: bool,
+    at_end: bool,
+    bottom: bool,
+}
+
+priv fn base_font(c: Conf) -> scene.Font { scene.Font { size: c.base } }
+priv fn small_font(c: Conf) -> scene.Font { scene.Font { size: c.small } }
+priv fn msg_font(c: Conf) -> scene.Font { scene.Font { size: c.msg } }
+priv fn tiny_font(c: Conf) -> scene.Font { scene.Font { size: c.tiny } }
+priv fn tiny_bold_font(c: Conf) -> scene.Font { scene.Font { size: c.tiny, bold: true } }
+
+priv fn cfg_num(src: scene.Source, key: str, fallback: f64) -> f64 {
+    if src.number("sequence.$key") is .Some(v) {
+        if std.f64.is_finite(v) && v >= 0.0 && v <= 2000.0 { return v }
+    }
+    fallback
+}
+
+priv fn cfg_opt_num(src: scene.Source, key: str) -> Option<f64> {
+    if src.number("sequence.$key") is .Some(v) {
+        if std.f64.is_finite(v) && v >= 0.0 && v <= 2000.0 { return .Some(v) }
+    }
+    .None
+}
+
+priv fn make_conf(src: scene.Source, options: scene.Options) -> Conf {
+    let base = options.font_size
+    let small = std.f64.round(base * 0.875)
+    let tiny = std.f64.round(base * 0.75)
+    let raw_msg_size = cfg_num(src, "messageFontSize", small)
+    let msg_size = if raw_msg_size >= 1.0 { raw_msg_size } else { small }
+    let configured_width = cfg_opt_num(src, "width")
+    let min_w = configured_width ?? 64.0
+    let wrap_w = configured_width ?? 160.0
+    let min_h = cfg_num(src, "height", std.f64.round(base * 1.5) + 20.0)
+    let actor_margin = cfg_num(src, "actorMargin", 40.0)
+    let msg_gap = std.f64.max(4.0, 14.0 + cfg_num(src, "messageMargin", 35.0) - 35.0)
+    let mirror = match src.flag("sequence.mirrorActors") { .Some(false) => false, _ => true }
+    let right_angles = src.flag("sequence.rightAngles") ?? false
+    let hide_unused = src.flag("sequence.hideUnusedParticipants") ?? false
+    let show_nums = src.flag("sequence.showSequenceNumbers") ?? false
+    let align_text = src.text("sequence.messageAlign") ?? "center"
+    let align: f64 = if align_text == "left" { -1.0 } else if align_text == "right" { 1.0 } else { 0.0 }
+    Conf {
+        pad: options.padding,
+        base,
+        small,
+        msg: msg_size,
+        tiny,
+        actor_margin,
+        min_w,
+        min_h,
+        wrap_w,
+        msg_gap,
+        note_pad: cfg_num(src, "noteMargin", 10.0),
+        box_pad: cfg_num(src, "boxMargin", 10.0),
+        msg_pad: 12.0,
+        note_over: 16.0,
+        frame_pad: FRAME_PAD,
+        frame_nest: FRAME_NEST,
+        mirror,
+        right_angles,
+        hide_unused,
+        show_nums,
+        align,
+        tight: false,
+    }
+}
+
+priv fn tight_conf(base: Conf, cap: f64) -> Conf {
+    Conf {
+        pad: base.pad,
+        base: base.base,
+        small: base.small,
+        msg: base.msg,
+        tiny: base.tiny,
+        actor_margin: std.f64.min(base.actor_margin, 8.0),
+        min_w: std.f64.min(base.min_w, 48.0),
+        min_h: base.min_h,
+        wrap_w: cap,
+        msg_gap: base.msg_gap,
+        note_pad: std.f64.min(base.note_pad, 6.0),
+        box_pad: std.f64.min(base.box_pad, 6.0),
+        msg_pad: 6.0,
+        note_over: 8.0,
+        frame_pad: 12.0,
+        frame_nest: 6.0,
+        mirror: base.mirror,
+        right_angles: base.right_angles,
+        hide_unused: base.hide_unused,
+        show_nums: base.show_nums,
+        align: base.align,
+        tight: true,
+    }
+}
+
+priv fn copy_label(l: Label) -> Label {
+    let lines: Vec<str> = []
+    for s in l.lines { lines.push(s.clone()) }
+    let widths: Vec<f64> = []
+    for w in l.widths { widths.push(w) }
+    Label { lines, widths, width: l.width, height: l.height, line_h: l.line_h }
+}
+
+priv fn split_breaks(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    if n == 0 { return out }
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        let b = text.byte(at)
+        if b == 92 && at + 1 < n && text.byte(at + 1) == 110 {
+            out.push(text[start..at].clone())
+            at += 2
+            start = at
+            continue
+        }
+        if b == 10 {
+            out.push(text[start..at].clone())
+            at += 1
+            start = at
+            continue
+        }
+        if b == 60 {
+            let skip: u64 = 0
+            if at + 3 < n && std.text.ascii_lower(text.byte(at + 1)) == 98 && std.text.ascii_lower(text.byte(at + 2)) == 114 && text.byte(at + 3) == 62 {
+                skip = 4
+            } else if at + 4 < n && std.text.ascii_lower(text.byte(at + 1)) == 98 && std.text.ascii_lower(text.byte(at + 2)) == 114 && text.byte(at + 3) == 47 && text.byte(at + 4) == 62 {
+                skip = 5
+            } else if at + 5 < n && std.text.ascii_lower(text.byte(at + 1)) == 98 && std.text.ascii_lower(text.byte(at + 2)) == 114 && text.byte(at + 3) == 32 && text.byte(at + 4) == 47 && text.byte(at + 5) == 62 {
+                skip = 6
+            }
+            if skip > 0 {
+                out.push(text[start..at].clone())
+                at += skip
+                start = at
+                continue
+            }
+        }
+        at += 1
+    }
+    out.push(text[start..n].clone())
+    out
+}
+
+priv fn break_word<M: scene.Measure>(word: str, font: scene.Font, max_w: f64, m: M) -> Vec<str> {
+    let out: Vec<str> = []
+    if m.width(word, font) <= max_w { out.push(word.clone()); return out }
+    let n = word.len()
+    let at: u64 = 0
+    let start: u64 = 0
+    let cur_w: f64 = 0.0
+    while at < n {
+        let c = std.text.cluster_at(word, at)
+        let next = if c.end > at && c.end <= n { c.end } else { n }
+        let piece = word[at..next].clone()
+        let cw = m.width(piece, font)
+        if at > start && cur_w + cw > max_w {
+            out.push(word[start..at].clone())
+            start = at
+            cur_w = 0.0
+        }
+        cur_w += cw
+        at = next
+    }
+    if start < n { out.push(word[start..n].clone()) }
+    if out.is_empty() { out.push("") }
+    out
+}
+
+priv fn wrap_paragraph<M: scene.Measure>(text: str, font: scene.Font, max_w: f64, m: M) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() { out.push(""); return out }
+    if m.width(text, font) <= max_w { out.push(text.clone()); return out }
+    let words: Vec<str> = []
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        while at < n && is_space_byte(text.byte(at)) { at += 1 }
+        if at >= n { break }
+        let start = at
+        while at < n && !is_space_byte(text.byte(at)) { at += 1 }
+        words.push(text[start..at].clone())
+    }
+    if words.is_empty() { out.push(""); return out }
+    let cur = ""
+    for word in words {
+        if cur.is_empty() {
+            if m.width(word, font) <= max_w {
+                cur = word.clone()
+            } else {
+                let pieces = break_word(word, font, max_w, m)
+                let k = pieces.len()
+                let j: u64 = 0
+                while j < k {
+                    if j + 1 < k { out.push(pieces[j].clone()) } else { cur = pieces[j].clone() }
+                    j += 1
+                }
+            }
+        } else {
+            let cand = "$cur $word"
+            if m.width(cand, font) <= max_w {
+                cur = cand
+            } else {
+                out.push(cur.clone())
+                if m.width(word, font) <= max_w {
+                    cur = word.clone()
+                } else {
+                    let pieces = break_word(word, font, max_w, m)
+                    let k = pieces.len()
+                    let j: u64 = 0
+                    while j < k {
+                        if j + 1 < k { out.push(pieces[j].clone()) } else { cur = pieces[j].clone() }
+                        j += 1
+                    }
+                }
+            }
+        }
+    }
+    out.push(cur)
+    out
+}
+
+priv fn layout_label<M: scene.Measure>(raw: str, font: scene.Font, wrap: bool, max_w: f64, m: M) -> Label {
+    let lh = font.line_height()
+    if raw.is_empty() {
+        return Label { lines: [], widths: [], width: 0.0, height: 0.0, line_h: lh }
+    }
+    let segs = split_breaks(raw)
+    let lines: Vec<str> = []
+    for seg in segs {
+        if wrap && max_w > 0.0 && std.f64.is_finite(max_w) {
+            let wrapped = wrap_paragraph(seg, font, max_w, m)
+            for line in wrapped { lines.push(line.clone()) }
+        } else {
+            lines.push(seg.clone())
+        }
+    }
+    let widths: Vec<f64> = []
+    let width = 0.0
+    for line in lines {
+        let w = m.width(line, font)
+        widths.push(w)
+        width = std.f64.max(width, w)
+    }
+    let height = lh * lines.len().to_f64()
+    Label { lines, widths, width, height, line_h: lh }
+}
+
+priv fn put_label<M: scene.Measure>(mut sc: scene.Scene, l: Label, cx: f64, cy: f64, font: scene.Font, anchor: scene.Anchor, paint: scene.Paint, m: M) {
+    let n = l.lines.len()
+    let i: u64 = 0
+    while i < n {
+        if l.widths[i] > 0.0 {
+            let slot = cy - l.height / 2.0 + (i.to_f64() + 0.5) * l.line_h
+            let line = l.lines[i]
+            sc.text(scene.Text {
+                text: line.clone(),
+                x: cx,
+                y: font.baseline(slot),
+                width: l.widths[i],
+                font,
+                anchor,
+                paint,
+            })
+        }
+        i += 1
+    }
+}
+
+priv fn add_box_shape(mut sc: scene.Scene, x: f64, y: f64, w: f64, h: f64, r: f64, fill: scene.Paint, stroke: scene.Paint) {
+    sc.shape(scene.Shape {
+        geom: .Box { rect: scene.Rect { x, y, w, h }, radius: r },
+        fill,
+        stroke,
+    })
+}
+
+priv fn add_line_path(mut sc: scene.Scene, segs: Vec<scene.Seg>, stroke: scene.Paint, width: f64, dash: scene.Dash) {
+    sc.shape(scene.Shape { geom: .Path { segs: segs.clone() }, fill: .None, stroke, width, dash })
+}
+
+priv fn actor_kind(raw: str) -> str {
+    match raw {
+        "participant" => "participant", "actor" => "actor", "boundary" => "boundary", "control" => "control",
+        "entity" => "entity", "database" => "database", "collections" => "collections", "queue" => "queue",
+        _ => "participant",
+    }
+}
+
+priv fn is_figure(kind: str) -> bool {
+    kind == "actor" || kind == "boundary" || kind == "control" || kind == "entity" || kind == "database"
+}
+
+priv fn actor_size(kind: str, label: Label, min_w: f64, min_h: f64, pad_x: f64) -> ActorSize {
+    if is_figure(kind) {
+        return ActorSize { w: std.f64.max(40.0, label.width + 8.0), h: GLYPH + if label.height > 0.0 { GLYPH_GAP + label.height } else { 0.0 } }
+    }
+    let extra_w = if kind == "collections" { 5.0 } else { 0.0 }
+    let extra_h = if kind == "collections" { 5.0 } else { 0.0 }
+    ActorSize {
+        w: std.f64.max(min_w, label.width + 2.0 * pad_x) + extra_w,
+        h: std.f64.max(min_h, label.height + 2.0 * PAD_Y) + extra_h,
+    }
+}
+
+priv fn format_number(v: f64) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, v, 2)
+    s
+}
+
+priv fn badge_width<M: scene.Measure>(idx: f64, shown: bool, tiny: scene.Font, m: M) -> f64 {
+    if !shown { return 0.0 }
+    std.f64.max(BADGE_H, m.width(format_number(idx), tiny) + 8.0)
+}
+
+priv fn compute_numbering(model: Sequence, show_always: bool) -> (Vec<f64>, Vec<bool>) {
+    let n = model.entries.len()
+    let index: Vec<f64> = Vec.filled(n, 0.0)
+    let shown: Vec<bool> = Vec.filled(n, false)
+    let current = 1.0
+    let step = 1.0
+    let visible = false
+    let i: u64 = 0
+    while i < n {
+        match model.entries[i] {
+            .Autonumber { start, step: st, visible: vis } => {
+                if start is .Some(s) { if s != 0.0 { current = s } }
+                if st is .Some(s) { if s != 0.0 { step = s } }
+                visible = vis
+            }
+            .Message { .. } => {
+                index[i] = current
+                shown[i] = visible || show_always
+                current = std.f64.round((current + step) * 100.0) / 100.0
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    (index, shown)
+}
+
+priv fn style_for(sig: Signal) -> HeadStyle {
+    match sig {
+        .Solid => HeadStyle { dotted: false, head: 1, at_start: false, at_end: true, bottom: false },
+        .Dotted => HeadStyle { dotted: true, head: 1, at_start: false, at_end: true, bottom: false },
+        .SolidCross => HeadStyle { dotted: false, head: 2, at_start: false, at_end: true, bottom: false },
+        .DottedCross => HeadStyle { dotted: true, head: 2, at_start: false, at_end: true, bottom: false },
+        .SolidOpen => HeadStyle { dotted: false, head: 0, at_start: false, at_end: true, bottom: false },
+        .DottedOpen => HeadStyle { dotted: true, head: 0, at_start: false, at_end: true, bottom: false },
+        .SolidPoint => HeadStyle { dotted: false, head: 3, at_start: false, at_end: true, bottom: false },
+        .DottedPoint => HeadStyle { dotted: true, head: 3, at_start: false, at_end: true, bottom: false },
+        .BidirSolid => HeadStyle { dotted: false, head: 1, at_start: true, at_end: true, bottom: false },
+        .BidirDotted => HeadStyle { dotted: true, head: 1, at_start: true, at_end: true, bottom: false },
+        .SolidTop => HeadStyle { dotted: false, head: 4, at_start: false, at_end: true, bottom: false },
+        .SolidBottom => HeadStyle { dotted: false, head: 4, at_start: false, at_end: true, bottom: true },
+        .StickTop => HeadStyle { dotted: false, head: 5, at_start: false, at_end: true, bottom: false },
+        .StickBottom => HeadStyle { dotted: false, head: 5, at_start: false, at_end: true, bottom: true },
+        .SolidTopDotted => HeadStyle { dotted: true, head: 4, at_start: false, at_end: true, bottom: false },
+        .SolidBottomDotted => HeadStyle { dotted: true, head: 4, at_start: false, at_end: true, bottom: true },
+        .StickTopDotted => HeadStyle { dotted: true, head: 5, at_start: false, at_end: true, bottom: false },
+        .StickBottomDotted => HeadStyle { dotted: true, head: 5, at_start: false, at_end: true, bottom: true },
+        .SolidTopRev => HeadStyle { dotted: false, head: 4, at_start: true, at_end: false, bottom: false },
+        .SolidBottomRev => HeadStyle { dotted: false, head: 4, at_start: true, at_end: false, bottom: true },
+        .StickTopRev => HeadStyle { dotted: false, head: 5, at_start: true, at_end: false, bottom: false },
+        .StickBottomRev => HeadStyle { dotted: false, head: 5, at_start: true, at_end: false, bottom: true },
+        .SolidTopRevDotted => HeadStyle { dotted: true, head: 4, at_start: true, at_end: false, bottom: false },
+        .SolidBottomRevDotted => HeadStyle { dotted: true, head: 4, at_start: true, at_end: false, bottom: true },
+        .StickTopRevDotted => HeadStyle { dotted: true, head: 5, at_start: true, at_end: false, bottom: false },
+        .StickBottomRevDotted => HeadStyle { dotted: true, head: 5, at_start: true, at_end: false, bottom: true },
+    }
+}
+
+priv fn right_edge(col: Column, extra: u64) -> f64 {
+    let depth = col.activations.len() + extra
+    if depth > 0 { col.x + ACT_W / 2.0 + (depth - 1).to_f64() * ACT_STEP } else { col.x }
+}
+
+priv fn left_edge(col: Column, extra: u64) -> f64 {
+    if col.activations.len() + extra > 0 { col.x - ACT_W / 2.0 } else { col.x }
+}
+
+priv fn block_boxed(l: Option<u64>, r: Option<u64>) -> bool {
+    match (l, r) {
+        (.Some(a), .Some(b)) => a != b,
+        (.Some(_), .None) => true,
+        (.None, .Some(_)) => true,
+        (.None, .None) => false,
+    }
+}
+
+priv fn push_open(mut sc: scene.Scene, role: scene.Role, class: str, id: str, bounds: Option<scene.Rect>, from: str, to: str) {
+    sc.open(scene.Group {
+        role,
+        class: class.clone(),
+        id: id.clone(),
+        bounds,
+        from: from.clone(),
+        to: to.clone(),
+    })
+}
+
+priv fn crosses_lifeline(cols: Vec<Column>, l: f64, r: f64) -> bool {
+    for col in cols {
+        if col.x > l && col.x < r { return true }
+    }
+    false
+}
+
+priv fn add_head(mut layer: scene.Scene, style: u64, x: f64, y: f64, dir: f64, up: f64, paint: scene.Paint) {
+    if style == 0 { return }
+    if style == 1 {
+        let bx = x - dir * ARROW
+        let half = ARROW * 0.42
+        let segs: Vec<scene.Seg> = [
+            .Move { x, y },
+            .Line { x: bx, y: y - half },
+            .Line { x: bx, y: y + half },
+            .Close,
+        ]
+        layer.shape(scene.Shape { geom: .Path { segs }, fill: paint, stroke: .None })
+    } else if style == 2 {
+        let cx = x - dir * 4.0
+        let a = 3.5
+        let nx = -up * dir
+        let ny = dir * dir
+        let ux = (dir + nx) * a
+        let uy = (up + ny) * a
+        let vx = (dir - nx) * a
+        let vy = (up - ny) * a
+        let segs: Vec<scene.Seg> = [
+            .Move { x: cx - ux, y: y - uy },
+            .Line { x: cx + ux, y: y + uy },
+            .Move { x: cx - vx, y: y - vy },
+            .Line { x: cx + vx, y: y + vy },
+        ]
+        layer.shape(scene.Shape { geom: .Path { segs }, fill: .None, stroke: paint })
+    } else if style == 3 {
+        let bx = x - dir * ARROW
+        let segs: Vec<scene.Seg> = [
+            .Move { x: bx, y: y - 4.5 },
+            .Line { x, y },
+            .Line { x: bx, y: y + 4.5 },
+        ]
+        layer.shape(scene.Shape { geom: .Path { segs }, fill: .None, stroke: paint })
+    } else if style == 4 || style == 5 {
+        let bx = x - dir * ARROW
+        if style == 5 {
+            let segs: Vec<scene.Seg> = [
+                .Move { x, y },
+                .Line { x: bx, y: y + up * 5.0 },
+            ]
+            layer.shape(scene.Shape { geom: .Path { segs }, fill: .None, stroke: paint })
+        } else {
+            let segs: Vec<scene.Seg> = [
+                .Move { x, y },
+                .Line { x: bx, y: y + up * 4.5 },
+                .Line { x: bx, y },
+                .Close,
+            ]
+            layer.shape(scene.Shape { geom: .Path { segs }, fill: paint, stroke: .None })
+        }
+    }
+}
+
+priv fn add_badge<M: scene.Measure>(mut layer: scene.Scene, cx: f64, cy: f64, w: f64, text: str, tiny: scene.Font, m: M) {
+    push_open(mut layer, .Plain, "sequence-number", "", .None, "", "")
+    layer.shape(scene.Shape {
+        geom: .Box { rect: scene.Rect { x: cx - w / 2.0, y: cy - BADGE_H / 2.0, w, h: BADGE_H }, radius: BADGE_H / 2.0 },
+        fill: .Line,
+        stroke: .None,
+    })
+    let tw = m.width(text, tiny)
+    layer.text(scene.Text {
+        text: text.clone(),
+        x: cx,
+        y: tiny.baseline(cy),
+        width: tw,
+        font: tiny,
+        anchor: .Middle,
+        paint: .Background,
+    })
+    layer.close()
+}
+
+priv fn add_message_label<M: scene.Measure>(mut labels: scene.Scene, label: Label, i: u64, cx: f64, cy: f64, lw: f64, lh: f64, crossing: bool, paint: scene.Paint, small: scene.Font, m: M) {
+    push_open(mut labels, .Plain, "edge-label", "i$i", .None, "", "")
+    if crossing {
+        add_box_shape(mut labels, cx - lw / 2.0 - 3.0, cy - lh / 2.0 + 2.0, lw + 6.0, lh - 4.0, 3.0, .Background, .None)
+    }
+    put_label(mut labels, label, cx, cy, small, .Middle, paint, m)
+    labels.close()
+}
+
+priv fn fill_under(run_stack: Vec<FrameRun>, frame_at: Vec<FrameGeom>, runs: Vec<BoxRun>, l: f64, r: f64) -> Option<u32> {
+    let k = run_stack.len()
+    while k > 0 {
+        k -= 1
+        let fg = frame_at[run_stack[k].id]
+        if fg.kind == .Rect { return fg.fill_color }
+    }
+    for run in runs {
+        if l >= run.x0 && r <= run.x1 { return run.fill_color }
+    }
+    .None
+}
+
+priv fn starting_activations(entries: Vec<Entry>, i: u64, to: str) -> u64 {
+    let count: u64 = 0
+    let k = i + 1
+    while k < entries.len() {
+        match entries[k] {
+            .ActiveStart { actor } => { if actor == to { count += 1 } }
+            .ActiveEnd { .. } => {}
+            _ => break,
+        }
+        k += 1
+    }
+    count
+}
+
+priv fn layer() -> scene.Scene {
+    scene.Scene { kind: "sequence", width: 1.0, height: 1.0 }
+}
+
+priv fn shifted_seg(s: scene.Seg, dx: f64, dy: f64) -> scene.Seg {
+    match s {
+        .Move { x, y } => .Move { x: x + dx, y: y + dy },
+        .Line { x, y } => .Line { x: x + dx, y: y + dy },
+        .Quad { cx, cy, x, y } => .Quad { cx: cx + dx, cy: cy + dy, x: x + dx, y: y + dy },
+        .Cubic { ax, ay, bx, by, x, y } => .Cubic { ax: ax + dx, ay: ay + dy, bx: bx + dx, by: by + dy, x: x + dx, y: y + dy },
+        .Arc { rx, ry, large, sweep, x, y } => .Arc { rx, ry, large, sweep, x: x + dx, y: y + dy },
+        .Close => .Close,
+    }
+}
+
+priv fn shifted_geom(g: scene.Geom, dx: f64, dy: f64) -> scene.Geom {
+    match g {
+        .Box { rect, radius } => .Box { rect: scene.Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h }, radius },
+        .Ellipse { cx, cy, rx, ry } => .Ellipse { cx: cx + dx, cy: cy + dy, rx, ry },
+        .Path { segs } => {
+            let out: Vec<scene.Seg> = []
+            for s in segs { out.push(shifted_seg(s, dx, dy)) }
+            .Path { segs: out }
+        }
+    }
+}
+
+priv fn shifted_item(item: scene.Item, dx: f64, dy: f64) -> scene.Item {
+    match item {
+        .Open(g) => {
+            let nb: Option<scene.Rect> = match g.bounds {
+                .Some(b) => .Some(scene.Rect { x: b.x + dx, y: b.y + dy, w: b.w, h: b.h }),
+                .None => .None,
+            }
+            .Open(scene.Group { role: g.role, class: g.class.clone(), id: g.id.clone(), bounds: nb, from: g.from.clone(), to: g.to.clone(), href: g.href.clone() })
+        }
+        .Close => .Close,
+        .Shape(s) => .Shape(scene.Shape { geom: shifted_geom(s.geom, dx, dy), fill: s.fill, stroke: s.stroke, width: s.width, dash: s.dash }),
+        .Text(t) => .Text(scene.Text { text: t.text.clone(), x: t.x + dx, y: t.y + dy, width: t.width, font: t.font, anchor: t.anchor, paint: t.paint }),
+    }
+}
+
+priv fn append_shifted(mut dst: scene.Scene, move src_layer: scene.Scene, dx: f64, dy: f64) {
+    for item in move src_layer.items {
+        dst.items.push(shifted_item(item, dx, dy))
+    }
+}
+
+priv fn draw_actor<M: scene.Measure>(mut layer: scene.Scene, col: Column, top: f64, footer: bool, font: scene.Font, m: M) {
+    let kind = col.kind.clone()
+    let cx = col.x
+    let x = cx - col.w / 2.0
+    let bounds = scene.Rect { x, y: top, w: col.w, h: col.h }
+    let class = if footer {
+        if col.class_name.is_empty() { "node actor actor-$kind actor-footer" } else { "node actor actor-$kind actor-footer ${col.class_name}" }
+    } else {
+        if col.class_name.is_empty() { "node actor actor-$kind" } else { "node actor actor-$kind ${col.class_name}" }
+    }
+    push_open(mut layer, .Node, class, col.id, .Some(bounds), "", "")
+    if is_figure(kind) {
+        if kind == "actor" {
+            layer.shape(scene.Shape {
+                geom: .Ellipse { cx, cy: top + 7.0, rx: 6.0, ry: 6.0 },
+                fill: .Surface,
+                stroke: .Border,
+            })
+            let segs: Vec<scene.Seg> = [
+                .Move { x: cx, y: top + 13.0 }, .Line { x: cx, y: top + 24.0 },
+                .Move { x: cx - 10.0, y: top + 17.0 }, .Line { x: cx + 10.0, y: top + 17.0 },
+                .Move { x: cx - 8.0, y: top + 34.0 }, .Line { x: cx, y: top + 24.0 }, .Line { x: cx + 8.0, y: top + 34.0 },
+            ]
+            add_line_path(mut layer, segs, .Border, 1.0, .Solid)
+        } else if kind == "boundary" {
+            let segs: Vec<scene.Seg> = [
+                .Move { x: cx - 19.0, y: top + 6.0 }, .Line { x: cx - 19.0, y: top + 28.0 },
+                .Move { x: cx - 19.0, y: top + 17.0 }, .Line { x: cx - 8.0, y: top + 17.0 },
+            ]
+            add_line_path(mut layer, segs, .Border, 1.0, .Solid)
+            layer.shape(scene.Shape { geom: .Ellipse { cx: cx + 3.0, cy: top + 17.0, rx: 11.0, ry: 11.0 }, fill: .Surface, stroke: .Border })
+        } else if kind == "control" {
+            layer.shape(scene.Shape { geom: .Ellipse { cx, cy: top + 21.0, rx: 11.0, ry: 11.0 }, fill: .Surface, stroke: .Border })
+            let segs: Vec<scene.Seg> = [
+                .Move { x: cx + 5.0, y: top + 5.0 }, .Line { x: cx - 1.0, y: top + 10.0 }, .Line { x: cx + 5.0, y: top + 15.0 },
+            ]
+            add_line_path(mut layer, segs, .Border, 1.0, .Solid)
+        } else if kind == "entity" {
+            layer.shape(scene.Shape { geom: .Ellipse { cx, cy: top + 15.0, rx: 11.0, ry: 11.0 }, fill: .Surface, stroke: .Border })
+            let segs: Vec<scene.Seg> = [.Move { x: cx - 11.0, y: top + 30.0 }, .Line { x: cx + 11.0, y: top + 30.0 }]
+            add_line_path(mut layer, segs, .Border, 1.0, .Solid)
+        } else {
+            let l = cx - 14.0
+            let r = cx + 14.0
+            let segs: Vec<scene.Seg> = [
+                .Move { x: l, y: top + 7.0 }, .Line { x: l, y: top + 27.0 },
+                .Arc { rx: 14.0, ry: 5.0, large: false, sweep: false, x: r, y: top + 27.0 },
+                .Line { x: r, y: top + 7.0 },
+                .Arc { rx: 14.0, ry: 5.0, large: false, sweep: false, x: l, y: top + 7.0 },
+                .Close,
+            ]
+            layer.shape(scene.Shape { geom: .Path { segs }, fill: .Surface, stroke: .Border })
+            let top_segs: Vec<scene.Seg> = [
+                .Move { x: l, y: top + 7.0 },
+                .Arc { rx: 14.0, ry: 5.0, large: false, sweep: false, x: r, y: top + 7.0 },
+            ]
+            add_line_path(mut layer, top_segs, .Border, 1.0, .Solid)
+        }
+        let label_top = top + GLYPH + GLYPH_GAP
+        put_label(mut layer, copy_label(col.label), cx, label_top + col.label.height / 2.0, font, .Middle, .Ink, m)
+    } else {
+        let left = cx - col.w / 2.0
+        if kind == "collections" {
+            let bw = col.w - 5.0
+            let bh = col.h - 5.0
+            add_box_shape(mut layer, left + 5.0, top, bw, bh, 4.0, .Surface, .Border)
+            add_box_shape(mut layer, left, top + 5.0, bw, bh, 4.0, .Surface, .Border)
+            put_label(mut layer, copy_label(col.label), left + bw / 2.0, top + 5.0 + bh / 2.0, font, .Middle, .Ink, m)
+        } else if kind == "queue" {
+            let l = left + 6.0
+            let r = left + col.w - 6.0
+            let b = top + col.h
+            let ry = col.h / 2.0
+            let segs: Vec<scene.Seg> = [
+                .Move { x: l, y: top }, .Line { x: r, y: top },
+                .Arc { rx: 6.0, ry, large: false, sweep: true, x: r, y: b },
+                .Line { x: l, y: b },
+                .Arc { rx: 6.0, ry, large: false, sweep: true, x: l, y: top },
+                .Close,
+            ]
+            layer.shape(scene.Shape { geom: .Path { segs }, fill: .Surface, stroke: .Border })
+            put_label(mut layer, copy_label(col.label), cx - 3.0, top + col.h / 2.0, font, .Middle, .Ink, m)
+        } else {
+            add_box_shape(mut layer, left, top, col.w, col.h, 4.0, .Surface, .Border)
+            put_label(mut layer, copy_label(col.label), cx, top + col.h / 2.0, font, .Middle, .Ink, m)
+        }
+    }
+    layer.close()
+}
+
+priv fn next_line_index(entries: Vec<Entry>, from: u64) -> i64 {
+    let n = entries.len()
+    let start = if from < n { from } else { n }
+    let i = start
+    while i < n {
+        match entries[i] {
+            .Message { .. } => return i.to_i64(),
+            _ => {}
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn draw_once<M: scene.Measure>(model: Sequence, options: scene.Options, conf: Conf, m: M) -> scene.Scene {
+    let base = base_font(conf)
+    let small = small_font(conf)
+    let tiny = tiny_font(conf)
+    let (numbering, shown) = compute_numbering(model, conf.show_nums)
+
+    let cols: Vec<Column> = []
+    let col_at: Map<str, u64> = Map.new()
+    for actor in model.actors {
+        if conf.hide_unused && !actor.used { continue }
+        let kind = actor_kind(actor.kind)
+        let label = layout_label(actor.label, base, actor.wrap || conf.tight, conf.wrap_w, m)
+        let sz = actor_size(kind, label, conf.min_w, conf.min_h, if conf.tight { 8.0 } else { PAD_X })
+        let create_at: i64 = -1
+        let destroy_at: i64 = -1
+        if actor.created_at is .Some(k) {
+            let li = next_line_index(model.entries, k)
+            if li >= 0 {
+                match model.entries[li.to_u64()] {
+                    .Message { to, .. } => { if to == actor.id { create_at = li } }
+                    _ => {}
+                }
+            }
+        }
+        if actor.destroyed_at is .Some(k) {
+            let li = next_line_index(model.entries, k)
+            if li >= 0 {
+                match model.entries[li.to_u64()] {
+                    .Message { from, to, .. } => { if to == actor.id || from == actor.id { destroy_at = li } }
+                    _ => {}
+                }
+            }
+        }
+        let ci = cols.len()
+        col_at.insert(actor.id.clone(), ci)
+        cols.push(Column {
+            actor: ci,
+            id: actor.id.clone(),
+            kind,
+            label,
+            w: sz.w,
+            h: sz.h,
+            create_at,
+            destroy_at,
+            box_id: actor.box_id,
+            class_name: actor.class_name.clone(),
+        })
+    }
+    let ncols = cols.len()
+
+    let views: Vec<EntryView> = []
+    let vn: u64 = 0
+    while vn < model.entries.len() {
+        views.push(EntryView {})
+        vn += 1
+    }
+    let vi: u64 = 0
+    while vi < model.entries.len() {
+        match model.entries[vi] {
+            .Note { left, right, placement, text, wrap, .. } => {
+                if col_at.lookup(left) is .Some(a) && col_at.lookup(right) is .Some(b) {
+                    let lab = layout_label(text, msg_font(conf), wrap || conf.tight, conf.wrap_w, m)
+                    views[vi] = EntryView { valid: true, is_note: true, is_self: false, a, b, label: lab, placement }
+                }
+            }
+            .Message { from, to, text, wrap, .. } => {
+                if col_at.lookup(from) is .Some(a) && col_at.lookup(to) is .Some(b) {
+                    let lab = layout_label(text, msg_font(conf), wrap || conf.tight, conf.wrap_w, m)
+                    views[vi] = EntryView { valid: true, is_note: false, is_self: a == b, a, b, label: lab, placement: .Over }
+                }
+            }
+            _ => {}
+        }
+        vi += 1
+    }
+
+    let needs: Map<u64, f64> = Map.new()
+    let ei: u64 = 0
+    while ei < model.entries.len() {
+        if views[ei].valid && ncols > 0 {
+            let a = views[ei].a
+            let b = views[ei].b
+            let lw = views[ei].label.width
+            if views[ei].is_note {
+                let w = lw + 2.0 * conf.note_pad
+                let place = views[ei].placement
+                let ai = a.to_i64()
+                if place == .Left {
+                    need_width(mut needs, ncols, ai - 1, ai, w + 2.0 * NOTE_GAP + ACT_W)
+                } else if place == .Right {
+                    need_width(mut needs, ncols, ai, ai + 1, w + 2.0 * NOTE_GAP + ACT_W)
+                } else if a == b {
+                    need_width(mut needs, ncols, ai - 1, ai, w / 2.0 + NOTE_GAP)
+                    need_width(mut needs, ncols, ai, ai + 1, w / 2.0 + NOTE_GAP)
+                } else {
+                    let lo = if a < b { a.to_i64() } else { b.to_i64() }
+                    let hi = if a > b { a.to_i64() } else { b.to_i64() }
+                    need_width(mut needs, ncols, lo, hi, w - 2.0 * conf.note_over)
+                }
+            } else {
+                let bw = badge_width(numbering[ei], shown[ei], tiny, m)
+                match model.entries[ei] {
+                    .Message { central_from, central_to, .. } => {
+                        if a == b {
+                            need_width(mut needs, ncols, a.to_i64(), a.to_i64() + 1, SELF_W + 8.0 + lw + 16.0 + ACT_W + bw)
+                        } else {
+                            let created = if cols[b].create_at == ei.to_i64() { cols[b].w / 2.0 } else { 0.0 }
+                            let central = if central_from || central_to { 4.0 * CENTRAL_R } else { 0.0 }
+                            let lo = if a < b { a.to_i64() } else { b.to_i64() }
+                            let hi = if a > b { a.to_i64() } else { b.to_i64() }
+                            need_width(mut needs, ncols, lo, hi, lw + 2.0 * conf.msg_pad + ACT_W + bw + created + central)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ei += 1
+    }
+
+    let runs: Vec<BoxRun> = []
+    if ncols > 0 {
+        let ci: u64 = 0
+        while ci < ncols {
+            if cols[ci].box_id is .Some(bid) {
+                if runs.len() > 0 && runs[runs.len() - 1].box_id == bid && runs[runs.len() - 1].last + 1 == ci {
+                    runs[runs.len() - 1].last = ci
+                } else {
+                    let title = layout_label(model.boxes[bid].name, small, model.boxes[bid].wrap || conf.tight, conf.wrap_w, m)
+                    let fill_color = parse_color(model.boxes[bid].fill)
+                    runs.push(BoxRun { box_id: bid, first: ci, last: ci, title, fill_color })
+                }
+            }
+            ci += 1
+        }
+    }
+
+    let gap_count = if ncols > 0 { ncols - 1 } else { 0 }
+    let gaps: Vec<f64> = Vec.filled(gap_count, 0.0)
+    let g: u64 = 0
+    while g < gap_count {
+        let lbox = cols[g].box_id
+        let rbox = cols[g + 1].box_id
+        let boxed = 0.0
+        if block_boxed(lbox, rbox) {
+            if lbox is .Some(_) { boxed += conf.box_pad }
+            if rbox is .Some(_) { boxed += conf.box_pad }
+        }
+        let adj = needs.lookup(g * ncols + g + 1) ?? 0.0
+        gaps[g] = std.f64.max(cols[g].w / 2.0 + cols[g + 1].w / 2.0 + conf.actor_margin + boxed, adj)
+        g += 1
+    }
+    if ncols > 0 {
+        let spans: Vec<Span> = []
+        for (key, width) in needs.entries() {
+            let lo = key / ncols
+            let hi = key % ncols
+            if hi > lo + 1 { spans.push(Span { lo, hi, width }) }
+        }
+        let si: u64 = 1
+        while si < spans.len() {
+            let cur = spans[si]
+            let j = si
+            while j > 0 {
+                let prev = spans[j - 1]
+                let plen = prev.hi - prev.lo
+                let clen = cur.hi - cur.lo
+                if plen > clen || (plen == clen && prev.lo > cur.lo) {
+                    spans[j] = prev
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            spans[j] = cur
+            si += 1
+        }
+        for sp in spans {
+            let total = 0.0
+            let k = sp.lo
+            while k < sp.hi { total += gaps[k]; k += 1 }
+            if total < sp.width && sp.hi > sp.lo {
+                let share = (sp.width - total) / (sp.hi - sp.lo).to_f64()
+                let k2 = sp.lo
+                while k2 < sp.hi { gaps[k2] += share; k2 += 1 }
+            }
+        }
+        cols[0].x = 0.0
+        let ci: u64 = 1
+        while ci < ncols {
+            cols[ci].x = cols[ci - 1].x + gaps[ci - 1]
+            ci += 1
+        }
+        let ri: u64 = 0
+        while ri < runs.len() {
+            let inner = cols[runs[ri].last].x + cols[runs[ri].last].w / 2.0 - (cols[runs[ri].first].x - cols[runs[ri].first].w / 2.0)
+            let grow = std.f64.max(0.0, (runs[ri].title.width - inner) / 2.0)
+            runs[ri].grow = grow
+            if grow > 0.0 {
+                if runs[ri].first > 0 { gaps[runs[ri].first - 1] += grow }
+                if runs[ri].last + 1 < ncols { gaps[runs[ri].last] += grow }
+            }
+            ri += 1
+        }
+        cols[0].x = 0.0
+        let ci2: u64 = 1
+        while ci2 < ncols {
+            cols[ci2].x = cols[ci2 - 1].x + gaps[ci2 - 1]
+            ci2 += 1
+        }
+        let ri2: u64 = 0
+        while ri2 < runs.len() {
+            runs[ri2].x0 = cols[runs[ri2].first].x - cols[runs[ri2].first].w / 2.0 - conf.box_pad - runs[ri2].grow
+            runs[ri2].x1 = cols[runs[ri2].last].x + cols[runs[ri2].last].w / 2.0 + conf.box_pad + runs[ri2].grow
+            ri2 += 1
+        }
+    }
+
+    let min_x = 1e30
+    let max_x = -1e30
+    for col in cols {
+        min_x = std.f64.min(min_x, col.x - col.w / 2.0)
+        max_x = std.f64.max(max_x, col.x + col.w / 2.0)
+    }
+    for run in runs {
+        min_x = std.f64.min(min_x, run.x0)
+        max_x = std.f64.max(max_x, run.x1)
+    }
+
+    let frame_count = model.entries.len()
+    let frame_at: Vec<FrameGeom> = []
+    for _ in 0..frame_count { frame_at.push(FrameGeom {}) }
+    let open_frames: Vec<FrameGeom> = []
+    let hi: u64 = 0
+    while hi < model.entries.len() {
+        match model.entries[hi] {
+            .FrameStart { kind, text, wrap, .. } => {
+                let fg = FrameGeom { valid: true, kind, x0: 1e30, x1: -1e30 }
+                if kind == .Rect { fg.fill_color = parse_color(text) }
+                fg.raws.push((text.clone(), wrap))
+                open_frames.push(fg)
+            }
+            .Divider { text, wrap, .. } => {
+                if open_frames.len() > 0 {
+                    let k = open_frames.len() - 1
+                    open_frames[k].raws.push((text.clone(), wrap))
+                }
+            }
+            .FrameEnd { frame, .. } => {
+                let fg = open_frames.pop() catch { NotFound => FrameGeom {} }
+                let fx0 = fg.x0
+                let fx1 = fg.x1
+                if fx0 > fx1 {
+                    if ncols > 0 {
+                        fg.x0 = cols[0].x - conf.frame_pad
+                        fg.x1 = cols[ncols - 1].x + conf.frame_pad
+                    } else {
+                        fg.x0 = 0.0
+                        fg.x1 = 120.0
+                    }
+                }
+                if fg.kind != .Rect {
+                    fg.tab_w = m.width(frame_word(fg.kind), tiny_bold_font(conf)) + 14.0
+                    let cap = if conf.tight { std.f64.min(240.0, conf.wrap_w) } else { 240.0 }
+                    let k: u64 = 0
+                    while k < fg.raws.len() {
+                        let raw_text = fg.raws[k].0.clone()
+                        let tab = if k == 0 { fg.tab_w + 8.0 } else { 0.0 }
+                        let room = fg.x1 - fg.x0 - 16.0 - tab
+                        let label = if raw_text.is_empty() {
+                            Label {}
+                        } else {
+                            layout_label("[$raw_text]", small, true, std.f64.max(room, cap), m)
+                        }
+                        if label.width > room { fg.x1 += label.width - room }
+                        if k == 0 {
+                            fg.title = label
+                        } else {
+                            fg.dividers.push(label)
+                        }
+                        k += 1
+                    }
+                }
+                let final_x0 = fg.x0
+                let final_x1 = fg.x1
+                frame_at[frame] = fg
+                if open_frames.len() > 0 {
+                    let pk = open_frames.len() - 1
+                    open_frames[pk].x0 = std.f64.min(open_frames[pk].x0, final_x0 - conf.frame_nest)
+                    open_frames[pk].x1 = std.f64.max(open_frames[pk].x1, final_x1 + conf.frame_nest)
+                }
+                min_x = std.f64.min(min_x, final_x0)
+                max_x = std.f64.max(max_x, final_x1)
+            }
+            _ => {
+                if views[hi].valid {
+                    let lw = views[hi].label.width
+                    let a = views[hi].a
+                    let b = views[hi].b
+                    let x0v = 0.0
+                    let x1v = 0.0
+                    if views[hi].is_note {
+                        let w = lw + 2.0 * conf.note_pad
+                        let place = views[hi].placement
+                        if place == .Left {
+                            x0v = cols[a].x - NOTE_GAP - w
+                            x1v = x0v + w
+                        } else if place == .Right {
+                            x0v = cols[a].x + NOTE_GAP
+                            x1v = x0v + w
+                        } else if a == b {
+                            x0v = cols[a].x - w / 2.0
+                            x1v = cols[a].x + w / 2.0
+                        } else {
+                            let lo = std.f64.min(cols[a].x, cols[b].x) - conf.note_over
+                            let hi2 = std.f64.max(cols[a].x, cols[b].x) + conf.note_over
+                            let ww = std.f64.max(hi2 - lo, w)
+                            x0v = (lo + hi2 - ww) / 2.0
+                            x1v = x0v + ww
+                        }
+                    } else if views[hi].is_self {
+                        let bw = badge_width(numbering[hi], shown[hi], tiny, m)
+                        x0v = cols[a].x
+                        x1v = cols[a].x + ACT_W + SELF_W + 8.0 + lw + bw
+                    } else {
+                        x0v = std.f64.min(cols[a].x, cols[b].x)
+                        x1v = std.f64.max(cols[a].x, cols[b].x)
+                        if cols[b].create_at == hi.to_i64() {
+                            if cols[b].x > cols[a].x { x1v += cols[b].w / 2.0 } else { x0v -= cols[b].w / 2.0 }
+                        }
+                    }
+                    min_x = std.f64.min(min_x, x0v)
+                    max_x = std.f64.max(max_x, x1v)
+                    if open_frames.len() > 0 {
+                        let pk = open_frames.len() - 1
+                        open_frames[pk].x0 = std.f64.min(open_frames[pk].x0, x0v - conf.frame_pad)
+                        open_frames[pk].x1 = std.f64.max(open_frames[pk].x1, x1v + conf.frame_pad)
+                    }
+                }
+            }
+        }
+        hi += 1
+    }
+
+    // Vertical placement and drawing.
+    let title_layer = layer()
+    let boxes_layer = layer()
+    let rects_layer = layer()
+    let lifelines_layer = layer()
+    let activations_layer = layer()
+    let frames_layer = layer()
+    let messages_layer = layer()
+    let destroys_layer = layer()
+    let labels_layer = layer()
+    let notes_layer = layer()
+    let actors_layer = layer()
+    let pending_acts: Vec<PendingAct> = []
+    let pending_rects: Vec<PendingRect> = []
+
+    let box_title_h = 0.0
+    for run in runs { box_title_h = std.f64.max(box_title_h, run.title.height) }
+    let box_top = if runs.len() > 0 { conf.box_pad + if box_title_h > 0.0 { box_title_h + 4.0 } else { 0.0 } } else { 0.0 }
+    let row_h = 0.0
+    for col in cols {
+        if col.create_at < 0 { row_h = std.f64.max(row_h, col.h) }
+    }
+    let head_bottom = box_top + row_h
+    let ci: u64 = 0
+    while ci < ncols {
+        cols[ci].top = head_bottom - cols[ci].h
+        cols[ci].life_start = head_bottom
+        ci += 1
+    }
+    let y = head_bottom + 6.0
+    let run_stack: Vec<FrameRun> = []
+
+    let i: u64 = 0
+    while i < model.entries.len() {
+        match model.entries[i] {
+            .Autonumber { .. } => {}
+            .ActiveStart { actor } => {
+                if col_at.lookup(actor) is .Some(c) { cols[c].activations.push(y) }
+            }
+            .ActiveEnd { actor } => {
+                if col_at.lookup(actor) is .Some(c) {
+                    if cols[c].activations.len() > 0 {
+                        let start = cols[c].activations.pop() catch { NotFound => 0.0 }
+                        let depth = cols[c].activations.len()
+                        let ax = cols[c].x - ACT_W / 2.0 + depth.to_f64() * ACT_STEP
+                        let bottom = std.f64.max(y, start + ACT_MIN)
+                        pending_acts.push(PendingAct { actor: actor.clone(), x: ax, y: start, w: ACT_W, h: bottom - start })
+                        min_x = std.f64.min(min_x, ax)
+                        max_x = std.f64.max(max_x, ax + ACT_W)
+                        y = std.f64.max(y, bottom)
+                    }
+                }
+            }
+            .FrameStart { frame, .. } => {
+                let kind = frame_at[frame].kind
+                if kind == .Rect {
+                    let top = y + 8.0
+                    y = top
+                    run_stack.push(FrameRun { id: frame, top, divider_count: 0, divider_y: [] })
+                } else {
+                    let top = y + 12.0
+                    let th = frame_at[frame].title.height
+                    y = top + std.f64.max(TAB_H, th + 2.0)
+                    run_stack.push(FrameRun { id: frame, top, divider_count: 0, divider_y: [] })
+                }
+            }
+            .Divider { frame, .. } => {
+                if run_stack.len() > 0 {
+                    let k = run_stack.len() - 1
+                    let fid = run_stack[k].id
+                    let dcount = run_stack[k].divider_count
+                    let dh = if dcount < frame_at[fid].dividers.len() { frame_at[fid].dividers[dcount].height } else { 0.0 }
+                    let dy = y + 12.0
+                    run_stack[k].divider_y.push(dy)
+                    run_stack[k].divider_count = dcount + 1
+                    y += 12.0 + dh
+                }
+            }
+            .FrameEnd { frame, kind } => {
+                let rt = run_stack.pop() catch { NotFound => FrameRun {} }
+                let x0 = frame_at[frame].x0
+                let x1 = frame_at[frame].x1
+                let top = rt.top
+                let bottom_y = y + 12.0
+                if kind == .Rect {
+                    pending_rects.push(PendingRect { kind, x0, x1, top, bottom: bottom_y, fill_color: frame_at[frame].fill_color })
+                } else {
+                    let class = "cluster frame frame-${frame_word(kind)}"
+                    push_open(mut frames_layer, .Cluster, class, "frame-$frame", .Some(scene.Rect { x: x0, y: top, w: x1 - x0, h: bottom_y - top }), "", "")
+                    add_box_shape(mut frames_layer, x0, top, x1 - x0, bottom_y - top, 4.0, .None, .Border)
+                    let dk: u64 = 0
+                    while dk < frame_at[frame].dividers.len() {
+                        if dk < rt.divider_y.len() {
+                            let dy = rt.divider_y[dk]
+                            let segs: Vec<scene.Seg> = [.Move { x: x0, y: dy }, .Line { x: x1, y: dy }]
+                            add_line_path(mut frames_layer, segs, .Border, 1.0, .Dashed)
+                            let lab = copy_label(frame_at[frame].dividers[dk])
+                            let lw = lab.width
+                            let cx = x0 + 8.0 + lw / 2.0
+                            let cy = dy + 2.0 + lab.height / 2.0
+                            if lw > 0.0 {
+                                add_box_shape(mut frames_layer, cx - lw / 2.0 - 3.0, cy - lab.height / 2.0 + 2.0, lw + 6.0, lab.height - 4.0, 3.0, .Background, .None)
+                                put_label(mut frames_layer, lab, cx, cy, small, .Middle, .Muted, m)
+                            }
+                        }
+                        dk += 1
+                    }
+                    let tab_w = frame_at[frame].tab_w
+                    add_box_shape(mut frames_layer, x0, top, tab_w, TAB_H, 4.0, .Surface, .Border)
+                    let kt = frame_word(kind)
+                    let kw = m.width(kt, tiny_bold_font(conf))
+                    frames_layer.text(scene.Text {
+                        text: kt.clone(),
+                        x: x0 + tab_w / 2.0,
+                        y: tiny_bold_font(conf).baseline(top + TAB_H / 2.0),
+                        width: kw,
+                        font: tiny_bold_font(conf),
+                        anchor: .Middle,
+                        paint: .Muted,
+                    })
+                    let title = copy_label(frame_at[frame].title)
+                    if title.width > 0.0 {
+                        let th = std.f64.max(TAB_H, title.height)
+                        let cx = x0 + tab_w + 8.0 + title.width / 2.0
+                        let cy = top + th / 2.0
+                        add_box_shape(mut frames_layer, cx - title.width / 2.0 - 3.0, cy - title.height / 2.0 + 2.0, title.width + 6.0, title.height - 4.0, 3.0, .Background, .None)
+                        put_label(mut frames_layer, title, cx, cy, small, .Middle, .Muted, m)
+                    }
+                    frames_layer.close()
+                }
+                y = bottom_y
+            }
+            .Note { placement, .. } => {
+                if views[i].valid {
+                    let a = views[i].a
+                    let b = views[i].b
+                    let lw = views[i].label.width
+                    let lh = views[i].label.height
+                    let w0 = lw + 2.0 * conf.note_pad
+                    let x = 0.0
+                    let w = w0
+                    if placement == .Left {
+                        x = left_edge(cols[a], 0) - NOTE_GAP - w0
+                    } else if placement == .Right {
+                        x = right_edge(cols[a], 0) + NOTE_GAP
+                    } else if a == b {
+                        x = cols[a].x - w0 / 2.0
+                    } else {
+                        let lo = std.f64.min(cols[a].x, cols[b].x) - conf.note_over
+                        let hi2 = std.f64.max(cols[a].x, cols[b].x) + conf.note_over
+                        w = std.f64.max(hi2 - lo, w0)
+                        x = (lo + hi2 - w) / 2.0
+                    }
+                    let h = lh + 2.0 * std.f64.max(4.0, conf.note_pad - 4.0)
+                    let top = y + 10.0
+                    push_open(mut notes_layer, .Node, "node note", "i$i", .Some(scene.Rect { x, y: top, w, h }), "", "")
+                    add_box_shape(mut notes_layer, x, top, w, h, 4.0, .SurfaceAlt, .Border)
+                    put_label(mut notes_layer, copy_label(views[i].label), x + w / 2.0, top + h / 2.0, msg_font(conf), .Middle, .Ink, m)
+                    notes_layer.close()
+                    min_x = std.f64.min(min_x, x)
+                    max_x = std.f64.max(max_x, x + w)
+                    y = top + h
+                }
+            }
+            .Message { to, sig, central_from, central_to, .. } => {
+                if views[i].valid {
+                    let a = views[i].a
+                    let b = views[i].b
+                    let lw = views[i].label.width
+                    let lh = views[i].label.height
+                    let bw = badge_width(numbering[i], shown[i], tiny, m)
+                    let st = style_for(sig)
+                    let up = if st.bottom { 1.0 } else { -1.0 }
+                    let tail_at_end = st.at_start && !st.at_end
+                    let starting = starting_activations(model.entries, i, to)
+                    if views[i].is_self {
+                        let top = y + conf.msg_gap + std.f64.max(0.0, (lh - SELF_H) / 2.0)
+                        let bottom = top + SELF_H
+                        let x0 = if central_from { cols[a].x } else { right_edge(cols[a], 0) }
+                        let x1 = if central_to { cols[a].x } else { right_edge(cols[a], starting) }
+                        let out = std.f64.max(x0, x1) + SELF_W + bw / 2.0
+                        let fill = fill_under(run_stack, frame_at, runs, cols[a].x, out + 8.0 + lw)
+                        let paint_line: scene.Paint = match fill { .Some(c) => contrast_paint(c), .None => scene.Paint.Line }
+                        push_open(mut messages_layer, .Plain, "message", "i$i", .None, cols[a].id.clone(), cols[a].id.clone())
+                        push_open(mut messages_layer, .Plain, "message-line", "i$i", .None, "", "")
+                        let segs: Vec<scene.Seg> = if conf.right_angles {
+                            [
+                                .Move { x: x0, y: top },
+                                .Line { x: out, y: top },
+                                .Line { x: out, y: bottom },
+                                .Line { x: x1, y: bottom },
+                            ]
+                        } else {
+                            [
+                                .Move { x: x0, y: top },
+                                .Line { x: out - 6.0, y: top },
+                                .Arc { rx: 6.0, ry: 6.0, large: false, sweep: true, x: out, y: top + 6.0 },
+                                .Line { x: out, y: bottom - 6.0 },
+                                .Arc { rx: 6.0, ry: 6.0, large: false, sweep: true, x: out - 6.0, y: bottom },
+                                .Line { x: x1, y: bottom },
+                            ]
+                        }
+                        messages_layer.shape(scene.Shape {
+                            geom: .Path { segs },
+                            fill: .None,
+                            stroke: paint_line,
+                            dash: if st.dotted { .Dashed } else { .Solid },
+                        })
+                        messages_layer.close()
+                        if st.at_start { add_head(mut messages_layer, st.head, x0, top, -1.0, up, paint_line) }
+                        if st.at_end { add_head(mut messages_layer, st.head, x1, bottom, -1.0, -up, paint_line) }
+                        if bw > 0.0 {
+                            let bx = if tail_at_end { x1 } else { x0 }
+                            let by = if tail_at_end { bottom } else { top }
+                            add_badge(mut messages_layer, bx, by, bw, format_number(numbering[i]), tiny, m)
+                            min_x = std.f64.min(min_x, bx - bw / 2.0)
+                            max_x = std.f64.max(max_x, bx + bw / 2.0)
+                        }
+                        if central_from {
+                            messages_layer.shape(scene.Shape { geom: .Ellipse { cx: cols[a].x, cy: top, rx: CENTRAL_R, ry: CENTRAL_R }, fill: paint_line, stroke: .None })
+                        }
+                        if central_to {
+                            messages_layer.shape(scene.Shape { geom: .Ellipse { cx: cols[a].x, cy: bottom, rx: CENTRAL_R, ry: CENTRAL_R }, fill: paint_line, stroke: .None })
+                        }
+                        messages_layer.close()
+                        let line_y = std.f64.max(bottom, (top + bottom) / 2.0 + lh / 2.0)
+                        if lw > 0.0 {
+                            let cx = out + 8.0 + lw / 2.0
+                            let cy = (top + bottom) / 2.0
+                            let lx0 = cx - lw / 2.0
+                            let lx1 = cx + lw / 2.0
+                            let crossing = crosses_lifeline(cols, lx0, lx1)
+                            let text_paint: scene.Paint = if crossing {
+                                scene.Paint.Ink
+                            } else {
+                                match fill_under(run_stack, frame_at, runs, lx0, lx1) {
+                                    .Some(c) => contrast_paint(c),
+                                    .None => scene.Paint.Ink,
+                                }
+                            }
+                            add_message_label(mut labels_layer, copy_label(views[i].label), i, cx, cy, lw, lh, crossing, text_paint, msg_font(conf), m)
+                            min_x = std.f64.min(min_x, lx0)
+                            max_x = std.f64.max(max_x, lx1)
+                        }
+                        min_x = std.f64.min(min_x, cols[a].x)
+                        max_x = std.f64.max(max_x, out + 8.0 + lw)
+                        y = std.f64.max(y, line_y);
+                        if cols[a].destroy_at == i.to_i64() && !cols[a].has_life_end {
+                            let cx = cols[a].x
+                            let cy = line_y + 16.0
+                            cols[a].life_end = cy
+                            cols[a].has_life_end = true
+                            push_open(mut destroys_layer, .Plain, "destroy", cols[a].id.clone(), .None, "", "")
+                            let segs: Vec<scene.Seg> = [
+                                .Move { x: cx - 6.0, y: cy - 6.0 }, .Line { x: cx + 6.0, y: cy + 6.0 },
+                                .Move { x: cx + 6.0, y: cy - 6.0 }, .Line { x: cx - 6.0, y: cy + 6.0 },
+                            ]
+                            add_line_path(mut destroys_layer, segs, .Line, 1.5, .Solid)
+                            destroys_layer.close()
+                            min_x = std.f64.min(min_x, cx - 6.0)
+                            max_x = std.f64.max(max_x, cx + 6.0)
+                            y = std.f64.max(y, cy + 6.0)
+                        }
+                    } else {
+                        let dir = if cols[b].x > cols[a].x { 1.0 } else { -1.0 }
+                        let creating = cols[b].create_at == i.to_i64()
+                        let line_y = y + conf.msg_gap + std.f64.max(
+                            if lh > 0.0 { lh + 2.0 } else { 6.0 },
+                            if creating { cols[b].h / 2.0 - conf.msg_gap + 6.0 } else { 0.0 },
+                        )
+                        let x0 = if dir > 0.0 { right_edge(cols[a], 0) } else { left_edge(cols[a], 0) }
+                        let x1 = if dir > 0.0 { left_edge(cols[b], starting) } else { right_edge(cols[b], starting) }
+                        if creating {
+                            cols[b].top = line_y - cols[b].h / 2.0
+                            cols[b].life_start = cols[b].top + cols[b].h
+                            x1 = cols[b].x - dir * (if is_figure(cols[b].kind) { 18.0 } else { cols[b].w / 2.0 + 1.0 })
+                        }
+                        if central_from { x0 = cols[a].x }
+                        if central_to { x1 = cols[b].x }
+                        let fill = fill_under(run_stack, frame_at, runs, std.f64.min(cols[a].x, cols[b].x), std.f64.max(cols[a].x, cols[b].x))
+                        let paint_line: scene.Paint = match fill { .Some(c) => contrast_paint(c), .None => scene.Paint.Line }
+                        push_open(mut messages_layer, .Plain, "message", "i$i", .None, cols[a].id.clone(), cols[b].id.clone())
+                        push_open(mut messages_layer, .Plain, "message-line", "i$i", .None, "", "")
+                        let segs: Vec<scene.Seg> = [.Move { x: x0, y: line_y }, .Line { x: x1, y: line_y }]
+                        messages_layer.shape(scene.Shape {
+                            geom: .Path { segs },
+                            fill: .None,
+                            stroke: paint_line,
+                            dash: if st.dotted { .Dashed } else { .Solid },
+                        })
+                        messages_layer.close()
+                        if st.at_start { add_head(mut messages_layer, st.head, x0, line_y, -dir, up * dir, paint_line) }
+                        if st.at_end { add_head(mut messages_layer, st.head, x1, line_y, dir, up * dir, paint_line) }
+                        if bw > 0.0 {
+                            let bx = if tail_at_end {
+                                if central_to { x1 - dir * (CENTRAL_R + bw / 2.0 + 2.0) } else { x1 }
+                            } else {
+                                if central_from { x0 + dir * (CENTRAL_R + bw / 2.0 + 2.0) } else { x0 }
+                            }
+                            add_badge(mut messages_layer, bx, line_y, bw, format_number(numbering[i]), tiny, m)
+                            min_x = std.f64.min(min_x, bx - bw / 2.0)
+                            max_x = std.f64.max(max_x, bx + bw / 2.0)
+                        }
+                        if central_from {
+                            messages_layer.shape(scene.Shape { geom: .Ellipse { cx: cols[a].x, cy: line_y, rx: CENTRAL_R, ry: CENTRAL_R }, fill: paint_line, stroke: .None })
+                        }
+                        if central_to {
+                            messages_layer.shape(scene.Shape { geom: .Ellipse { cx: cols[b].x, cy: line_y, rx: CENTRAL_R, ry: CENTRAL_R }, fill: paint_line, stroke: .None })
+                        }
+                        messages_layer.close()
+                        if lw > 0.0 {
+                            let left_span = std.f64.min(x0, x1)
+                            let right_span = std.f64.max(x0, x1)
+                            let cx = if conf.align < 0.0 {
+                                left_span + conf.msg_pad + lw / 2.0
+                            } else if conf.align > 0.0 {
+                                right_span - conf.msg_pad - lw / 2.0
+                            } else {
+                                (left_span + right_span) / 2.0
+                            }
+                            let cy = line_y - 4.0 - lh / 2.0
+                            let lx0 = cx - lw / 2.0
+                            let lx1 = cx + lw / 2.0
+                            let crossing = crosses_lifeline(cols, lx0, lx1)
+                            let text_paint: scene.Paint = if crossing {
+                                scene.Paint.Ink
+                            } else {
+                                match fill_under(run_stack, frame_at, runs, lx0, lx1) {
+                                    .Some(c) => contrast_paint(c),
+                                    .None => scene.Paint.Ink,
+                                }
+                            }
+                            add_message_label(mut labels_layer, copy_label(views[i].label), i, cx, cy, lw, lh, crossing, text_paint, msg_font(conf), m)
+                            min_x = std.f64.min(min_x, lx0)
+                            max_x = std.f64.max(max_x, lx1)
+                        }
+                        min_x = std.f64.min(min_x, std.f64.min(cols[a].x, cols[b].x))
+                        max_x = std.f64.max(max_x, std.f64.max(cols[a].x, cols[b].x))
+                        if creating { y = line_y + cols[b].h / 2.0 - 6.0 }
+                        y = std.f64.max(y, line_y)
+                        if cols[a].destroy_at == i.to_i64() && !cols[a].has_life_end {
+                            let cx = cols[a].x
+                            let cy = line_y + 16.0
+                            cols[a].life_end = cy
+                            cols[a].has_life_end = true
+                            push_open(mut destroys_layer, .Plain, "destroy", cols[a].id.clone(), .None, "", "")
+                            let segs: Vec<scene.Seg> = [
+                                .Move { x: cx - 6.0, y: cy - 6.0 }, .Line { x: cx + 6.0, y: cy + 6.0 },
+                                .Move { x: cx + 6.0, y: cy - 6.0 }, .Line { x: cx - 6.0, y: cy + 6.0 },
+                            ]
+                            add_line_path(mut destroys_layer, segs, .Line, 1.5, .Solid)
+                            destroys_layer.close()
+                            min_x = std.f64.min(min_x, cx - 6.0)
+                            max_x = std.f64.max(max_x, cx + 6.0)
+                            y = std.f64.max(y, cy + 6.0)
+                        }
+                        if b != a && cols[b].destroy_at == i.to_i64() && !cols[b].has_life_end {
+                            let cx = cols[b].x
+                            let cy = line_y + 16.0
+                            cols[b].life_end = cy
+                            cols[b].has_life_end = true
+                            push_open(mut destroys_layer, .Plain, "destroy", cols[b].id.clone(), .None, "", "")
+                            let segs: Vec<scene.Seg> = [
+                                .Move { x: cx - 6.0, y: cy - 6.0 }, .Line { x: cx + 6.0, y: cy + 6.0 },
+                                .Move { x: cx + 6.0, y: cy - 6.0 }, .Line { x: cx - 6.0, y: cy + 6.0 },
+                            ]
+                            add_line_path(mut destroys_layer, segs, .Line, 1.5, .Solid)
+                            destroys_layer.close()
+                            min_x = std.f64.min(min_x, cx - 6.0)
+                            max_x = std.f64.max(max_x, cx + 6.0)
+                            y = std.f64.max(y, cy + 6.0)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    y += 20.0
+    let cc: u64 = 0
+    while cc < ncols {
+        while cols[cc].activations.len() > 0 {
+            let start = cols[cc].activations.pop() catch { NotFound => 0.0 }
+            let depth = cols[cc].activations.len()
+            let ax = cols[cc].x - ACT_W / 2.0 + depth.to_f64() * ACT_STEP
+            let bottom = std.f64.max(y, start + ACT_MIN)
+            pending_acts.push(PendingAct { actor: cols[cc].id.clone(), x: ax, y: start, w: ACT_W, h: bottom - start })
+            min_x = std.f64.min(min_x, ax)
+            max_x = std.f64.max(max_x, ax + ACT_W)
+        }
+        cc += 1
+    }
+
+    let foot_top = y
+    let foot_h = 0.0
+    if conf.mirror {
+        let fc: u64 = 0
+        while fc < ncols {
+            if !cols[fc].has_life_end { foot_h = std.f64.max(foot_h, cols[fc].h) }
+            fc += 1
+        }
+    }
+    let bottom_content = if conf.mirror { foot_top + foot_h } else { foot_top }
+
+    // Lifelines.
+    let lc: u64 = 0
+    while lc < ncols {
+        let end = if cols[lc].has_life_end { cols[lc].life_end } else { foot_top }
+        if end > cols[lc].life_start {
+            push_open(mut lifelines_layer, .Plain, "lifeline", cols[lc].id.clone(), .None, "", "")
+            let segs: Vec<scene.Seg> = [.Move { x: cols[lc].x, y: cols[lc].life_start }, .Line { x: cols[lc].x, y: end }]
+            add_line_path(mut lifelines_layer, segs, .Border, 1.0, .Solid)
+            lifelines_layer.close()
+        }
+        lc += 1
+    }
+
+    // Actors at the top and mirrored at the bottom.
+    let ac: u64 = 0
+    while ac < ncols {
+        draw_actor(mut actors_layer, cols[ac], cols[ac].top, false, base, m)
+        ac += 1
+    }
+    if conf.mirror {
+        let fc2: u64 = 0
+        while fc2 < ncols {
+            if !cols[fc2].has_life_end { draw_actor(mut actors_layer, cols[fc2], foot_top, true, base, m) }
+            fc2 += 1
+        }
+    }
+
+    // Box groups.
+    let box_bottom = bottom_content + if runs.len() > 0 { conf.box_pad } else { 0.0 }
+    let br: u64 = 0
+    while br < runs.len() {
+        let x0 = runs[br].x0
+        let x1 = runs[br].x1
+        let w = x1 - x0
+        let h = box_bottom
+        let bname = model.boxes[runs[br].box_id].name.clone()
+        let bid = if bname.is_empty() { "" } else { bname }
+        push_open(mut boxes_layer, .Cluster, "cluster box", bid, .Some(scene.Rect { x: x0, y: 0.0, w, h }), "", "")
+        let fill: scene.Paint = match runs[br].fill_color { .Some(c) => .Fixed(c), .None => .Surface }
+        add_box_shape(mut boxes_layer, x0, 0.0, w, h, 4.0, fill, .Border)
+        let title = copy_label(runs[br].title)
+        if title.width > 0.0 {
+            let cx = (x0 + x1) / 2.0
+            let cy = conf.box_pad / 2.0 + 2.0 + title.height / 2.0
+            let text_paint: scene.Paint = match runs[br].fill_color {
+                .Some(c) => contrast_paint(c),
+                .None => scene.Paint.Muted,
+            }
+            put_label(mut boxes_layer, title, cx, cy, small, .Middle, text_paint, m)
+        }
+        boxes_layer.close()
+        br += 1
+    }
+
+    // Rects close inside out; emit the outer ones first so inner fills sit on top.
+    let rk = pending_rects.len()
+    while rk > 0 {
+        rk -= 1
+        let pr = pending_rects[rk]
+        push_open(mut rects_layer, .Cluster, "cluster rect", "rect-$rk", .Some(scene.Rect { x: pr.x0, y: pr.top, w: pr.x1 - pr.x0, h: pr.bottom - pr.top }), "", "")
+        let fill: scene.Paint = match pr.fill_color { .Some(c) => .Fixed(c), .None => .Surface }
+        add_box_shape(mut rects_layer, pr.x0, pr.top, pr.x1 - pr.x0, pr.bottom - pr.top, 4.0, fill, .None)
+        rects_layer.close()
+    }
+
+    // Activations were collected inner first; emit outer first so nesting reads.
+    let ak = pending_acts.len()
+    while ak > 0 {
+        ak -= 1
+        let ax = pending_acts[ak].x
+        let ay = pending_acts[ak].y
+        let aw = pending_acts[ak].w
+        let ah = pending_acts[ak].h
+        push_open(mut activations_layer, .Plain, "activation", pending_acts[ak].actor.clone(), .Some(scene.Rect { x: ax, y: ay, w: aw, h: ah }), "", "")
+        add_box_shape(mut activations_layer, ax, ay, aw, ah, 2.0, .Surface, .Border)
+        activations_layer.close()
+    }
+
+    if min_x > max_x {
+        min_x = 0.0
+        max_x = 40.0
+    }
+
+    let min_y = 0.0
+    if model.title is .Some(t) && !t.is_empty() {
+        let title_font = scene.Font { size: conf.base, bold: true }
+        let room = if options.max_width is .Some(mw) && mw > 0.0 {
+            std.f64.max(80.0, mw - 2.0 * conf.pad)
+        } else {
+            4000.0
+        }
+        let tlabel = layout_label(t, title_font, conf.tight, room, m)
+        if tlabel.width > 0.0 {
+            let cx = (min_x + max_x) / 2.0
+            min_x = std.f64.min(min_x, cx - tlabel.width / 2.0)
+            max_x = std.f64.max(max_x, cx + tlabel.width / 2.0)
+            min_y = -tlabel.height - 12.0
+            put_label(mut title_layer, tlabel, cx, min_y + tlabel.height / 2.0, title_font, .Middle, .Ink, m)
+        }
+    }
+
+    let width = std.f64.ceil(max_x - min_x + 2.0 * conf.pad)
+    let height = std.f64.ceil(box_bottom - min_y + 2.0 * conf.pad)
+    let accessible_title: Option<str> = if model.acc_title is .Some(t) { .Some(t.clone()) } else { model.title.clone() }
+    let main = scene.Scene {
+        kind: "sequence",
+        width,
+        height,
+        title: accessible_title,
+        descr: model.acc_descr.clone(),
+        items: [],
+    }
+    let dx = conf.pad - min_x
+    let dy = conf.pad - min_y
+    append_shifted(mut main, move title_layer, dx, dy)
+    append_shifted(mut main, move boxes_layer, dx, dy)
+    append_shifted(mut main, move rects_layer, dx, dy)
+    append_shifted(mut main, move lifelines_layer, dx, dy)
+    append_shifted(mut main, move activations_layer, dx, dy)
+    append_shifted(mut main, move frames_layer, dx, dy)
+    append_shifted(mut main, move messages_layer, dx, dy)
+    append_shifted(mut main, move destroys_layer, dx, dy)
+    append_shifted(mut main, move labels_layer, dx, dy)
+    append_shifted(mut main, move notes_layer, dx, dy)
+    append_shifted(mut main, move actors_layer, dx, dy)
+    main
+}
+
+priv fn need_width(mut needs: Map<u64, f64>, ncols: u64, lo: i64, hi: i64, width: f64) {
+    if ncols == 0 { return }
+    let last = ncols.to_i64() - 1
+    if lo < 0 || hi < 0 || hi > last || lo >= hi { return }
+    let key = lo.to_u64() * ncols + hi.to_u64()
+    let old = needs.lookup(key) ?? 0.0
+    if width > old { needs.insert(key, width) }
+}
+
+/// Lays out and draws a parsed sequence diagram.
+pub fn draw<M: scene.Measure>(model: Sequence, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let conf = make_conf(src, options)
+    let loose = draw_once(model, options, conf, m)
+    if options.max_width is .Some(mw) && std.f64.is_finite(mw) && mw > 0.0 && loose.width > mw {
+        let actors = std.f64.max(1.0, model.actors.len().to_f64())
+        let budget = mw - 2.0 * conf.pad
+        let cap = std.f64.max(32.0, budget / actors - 8.0 - 24.0)
+        let best = loose
+        let round: u64 = 0
+        while round < 4 {
+            let tc = tight_conf(conf, cap)
+            let candidate = draw_once(model, options, tc, m)
+            if candidate.width <= mw { return candidate }
+            if candidate.width < best.width { best = candidate }
+            cap = std.f64.max(24.0, cap * 0.72)
+            round += 1
+        }
+        return best
+    }
+    loose
+}

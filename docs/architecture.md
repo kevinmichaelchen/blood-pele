@@ -67,11 +67,12 @@ Building it needs LLVM's `clang` and `wasm-ld`, because Apple's `clang` cannot t
 ## Order of work
 
 1. **Foundation.** Scene, SVG, checker, pie chart, command-line tool. *Done.*
-2. **Layered layout and sequence diagrams.** The two hardest and most used parts.
-3. **Flowchart,** then class, state and entity diagrams.
-4. **The remaining types,** simplest first, following [parity.md](parity.md).
-5. **Browser viewer,** designed around the seven zoom bugs.
-6. **PNG and extras:** folding, square corners, custom layouts.
+2. **Layered layout and sequence diagrams.** The two hardest and most used parts. *Sequence diagrams done, except styled text.*
+3. **Styled text in labels:** bold, italic, HTML tags and entities such as `&lt;`. Shared by every type.
+4. **Flowchart,** then class, state and entity diagrams.
+5. **The remaining types,** simplest first, following [parity.md](parity.md).
+6. **Browser viewer,** designed around the seven zoom bugs.
+7. **PNG and extras:** folding, square corners, custom layouts.
 
 ## Risks
 
