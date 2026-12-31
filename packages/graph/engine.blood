@@ -71,6 +71,10 @@ priv struct LevelResult {
     verts: Vec<LevelVert>
     bands: Vec<Band>
     v_home: Vec<u32>
+    /// The space labels take across each rank, in order.
+    labels: Vec<Vec<Band>>
+    /// Points of unlabelled lines that a single long bend can pass by.
+    passed: Vec<bool>
 }
 
 priv const NO_U32: u32 = 4_294_967_295
@@ -444,11 +448,16 @@ priv fn orient_edges(in_edges: [LEdgeIn], item_kinds: [u8]) -> Oriented {
     let rspan: Vec<u32> = []
     let rlw: Vec<f64> = []
     let rlh: Vec<f64> = []
+    // A label takes a rank of its own. Giving every arrow the same extra rank keeps boxes that
+    // follow the same box side by side, whether or not their arrows have labels.
+    let labelled = for e in in_edges {
+        if e.from_item != e.to_item && (e.label_w > 0.0 || e.label_h > 0.0) { break true }
+    } else { false }
     for le in 0..in_edges.len() {
         let e = in_edges[le]
         if e.from_item == e.to_item { continue }
         let sp = f64max(e.span, 1)
-        let sp2 = if e.label_w > 0.0 || e.label_h > 0.0 { umax(sp.to_u64(), 2).to_u32() } else { sp }
+        let sp2 = if labelled && sp < 1_000_000 { sp * 2 } else { sp }
         ids.push(e.edge_id)
         rfrom.push(e.from_item)
         rto.push(e.to_item)
@@ -1370,6 +1379,14 @@ priv fn run_order_opt(
         if no_improve >= 2 { break }
     }
     restore_order(mut vv, best_flat, mut pos)
+    // The best order can still hold crossings that swapping two neighbours removes.
+    for _ in 0..4 {
+        if best_count == 0 || work < nv { break }
+        work = transpose_ranks(mut vv, mut pos, out_off, out_dst, in_off, in_src, ex, scope_root, cluster_parent, work)
+        let cur = count_crossings(vv, out_off, out_dst, pos, rc, nv, pos_width(vv))
+        if cur >= best_count { break }
+        best_count = cur
+    }
     (vv, pos, best_count, work)
 }
 
@@ -1520,6 +1537,14 @@ priv fn place_level(
     // Lines may run closer together than boxes, so they take up less than nothing here.
     let spaced: Vec<f64> = []
     for v in 0..nv { spaced.push(if ex.vkind[v] == 1 { gap * -0.4 } else { ex.vcw[v] }) }
+    // A rank without boxes only makes room for labels. A line with no label crosses it on the way
+    // from one box to another, so those boxes should line up with each other, not with the line.
+    let holds_box: Vec<bool> = Vec.filled(rc, false)
+    for v in 0..nv { if ex.vkind[v] == 0 { holds_box[ex.vr[v].to_u64()] = true } }
+    let past: Vec<bool> = []
+    for v in 0..nv {
+        past.push(ex.vkind[v] == 1 && !holds_box[ex.vr[v].to_u64()] && in_off[v + 1] - in_off[v] == 1 && out_off[v + 1] - out_off[v] == 1)
+    }
     let desired: Vec<f64> = Vec.filled(nv, 0.0)
     let maxw = pos_width(vv)
     let pva_out: Vec<f64> = Vec.filled(maxw, 0.0)
@@ -1548,7 +1573,8 @@ priv fn place_level(
                         let b = in_off[v + 1]
                         let p0 = a
                         while p0 < b {
-                            let u = in_src[p0].to_u64()
+                            let u0 = in_src[p0].to_u64()
+                            let u = if past[u0] && ex.vkind[v] == 0 { in_src[in_off[u0]].to_u64() } else { u0 }
                             let same_region = if ex.vhome[v] == NO_U32 && ex.vhome[u] == NO_U32 { true } else if ex.vhome[v] == NO_U32 || ex.vhome[u] == NO_U32 { false } else { common_home(ex.vhome[v], ex.vhome[u], scope_root, cluster_parent) != NO_U32 }
                             let wt = if (ex.vkind[v] == 0) != (ex.vkind[u] == 0) { 0.000001 } else if !same_region { CROSS_PULL } else { 1.0 }
                             sum += xs[u] * wt
@@ -1559,7 +1585,8 @@ priv fn place_level(
                         let d = out_off[v + 1]
                         let p1 = c
                         while p1 < d {
-                            let w = out_dst[p1].to_u64()
+                            let w0 = out_dst[p1].to_u64()
+                            let w = if past[w0] && ex.vkind[v] == 0 { out_dst[out_off[w0]].to_u64() } else { w0 }
                             let same_region = if ex.vhome[v] == NO_U32 && ex.vhome[w] == NO_U32 { true } else if ex.vhome[v] == NO_U32 || ex.vhome[w] == NO_U32 { false } else { common_home(ex.vhome[v], ex.vhome[w], scope_root, cluster_parent) != NO_U32 }
                             let wt = if (ex.vkind[v] == 0) != (ex.vkind[w] == 0) { 0.000001 } else if !same_region { CROSS_PULL } else { 1.0 }
                             sum += xs[w] * wt
@@ -1690,6 +1717,61 @@ priv fn room_beside(ex: Expanded, xs: [f64], left: [u32], right: [u32], v: u64, 
     (lo, hi)
 }
 
+/// Finds the line points in ranks without boxes that can be left out, turning two short bends
+/// into one long one. Neither a label nor another line's bend may lie inside the long bend.
+priv fn passed_points(ex: Expanded, verts: [LevelVert], vert: bool, boxed: [bool], labels: [Vec<Band>]) -> Vec<bool> {
+    let at: Vec<f64> = []
+    for v in verts { at.push(if vert { v.x } else { v.y }) }
+    let out: Vec<bool> = Vec.filled(verts.len(), false)
+    for chain in ex.chains {
+        for i in 1..chain.len() {
+            if i + 1 == chain.len() { break }
+            let v = chain[i].to_u64()
+            let r = verts[v].rank.to_u64()
+            if verts[v].kind != 1 || boxed[r] || out[chain[i - 1].to_u64()] { continue }
+            let a = at[chain[i - 1].to_u64()]
+            let b = at[chain[i + 1].to_u64()]
+            out[v] = row_clear(labels[r], fmin(a, b) - 6.0, fmax(a, b) + 6.0)
+        }
+    }
+    // Dropping one long bend can bring back a short one inside another, hence the repeats. After
+    // the last, a few lines may still cross once more than they need to.
+    for _ in 0..4 {
+        let kept: Vec<Vec<u32>> = Vec.filled(boxed.len(), Vec.new<u32>())
+        for v in 0..verts.len() { if verts[v].kind == 1 && !out[v] { kept[verts[v].rank.to_u64()].push(v.to_u32()) } }
+        let rows: Vec<Vec<Band>> = []
+        for ids in kept {
+            let row: Vec<Band> = []
+            for v in sort_ids_by_key(copy_u32_list(ids), at) { row.push(Band { lo: at[v.to_u64()], hi: at[v.to_u64()] }) }
+            rows.push(row)
+        }
+        let changed = false
+        for chain in ex.chains {
+            for i in 1..chain.len() {
+                if i + 1 == chain.len() { break }
+                let v = chain[i].to_u64()
+                if !out[v] { continue }
+                let a = at[chain[i - 1].to_u64()]
+                let b = at[chain[i + 1].to_u64()]
+                if !row_clear(rows[verts[v].rank.to_u64()], fmin(a, b), fmax(a, b)) { out[v] = false; changed = true }
+            }
+        }
+        if !changed { break }
+    }
+    out
+}
+
+/// Whether nothing in a sorted row reaches into the space between `lo` and `hi`.
+priv fn row_clear(row: [Band], lo: f64, hi: f64) -> bool {
+    let a: u64 = 0
+    let b = row.len()
+    while a < b {
+        let mid = (a + b) / 2
+        if row[mid].hi <= lo { a = mid + 1 } else { b = mid }
+    }
+    a == row.len() || row[a].lo >= hi
+}
+
 priv fn finish_level(
     level_id: u32,
     dir: Direction,
@@ -1789,7 +1871,29 @@ priv fn finish_level(
             to_child: info.to_child
         }
     }
+    let boxed: Vec<bool> = Vec.filled(rc, false)
+    let in_rank: Vec<Vec<u32>> = Vec.filled(rc, Vec.new<u32>())
+    let starts: Vec<f64> = Vec.filled(nv, 0.0)
+    for v in 0..nv {
+        let r = ex.vr[v].to_u64()
+        if ex.vkind[v] == 0 { boxed[r] = true }
+        if ex.vkind[v] != 2 { continue }
+        in_rank[r].push(v.to_u32())
+        starts[v] = if vert { verts[v].rect.x } else { verts[v].rect.y }
+    }
+    let labels: Vec<Vec<Band>> = []
+    for r in 0..rc {
+        let row: Vec<Band> = []
+        for v in sort_ids_by_key(copy_u32_list(in_rank[r]), starts) {
+            let lo = starts[v.to_u64()]
+            row.push(Band { lo, hi: lo + ex.vcw[v.to_u64()] })
+        }
+        labels.push(row)
+    }
+    let passed = passed_points(ex, verts, vert, boxed, labels)
     LevelResult {
+        passed
+        labels
         dir
         out_w: bw
         out_h: bh
@@ -1826,6 +1930,8 @@ priv fn layout_level(
             verts: Vec.new<LevelVert>()
             bands: Vec.new<Band>()
             v_home: Vec.new<u32>()
+            labels: Vec.new<Vec<Band>>()
+            passed: Vec.new<bool>()
         }
         return (res, work0)
     }
@@ -2163,7 +2269,7 @@ priv fn build_scopes(nodes: [Node], clusters: [Cluster], edges: [Edge], options:
         results.push(LevelResult {
             dir: .Down, out_w: 0.0, out_h: 0.0,
             item_rects: Vec.new<Rect>(), verts: Vec.new<LevelVert>(),
-            bands: Vec.new<Band>(), v_home: Vec.new<u32>(),
+            bands: Vec.new<Band>(), v_home: Vec.new<u32>(), labels: Vec.new<Vec<Band>>(), passed: Vec.new<bool>(),
         })
     }
     let scope_offset: Vec<Point> = Vec.filled(c + 1, Point { x: 0.0, y: 0.0 })

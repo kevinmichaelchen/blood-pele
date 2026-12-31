@@ -298,16 +298,16 @@ priv fn shift_point(p: graph.Point, ox: f64, oy: f64) -> P {
     P { x: p.x + ox, y: p.y + oy }
 }
 
-priv const TITLE_WORK: u64 = 2_000_000
+pub const TITLE_WORK: u64 = 2_000_000
 
 /// The leftmost place in a group's title strip where no line runs through the title, or the
-/// strip's left end if there is none.
-priv fn title_place(strip: scene.Rect, width: f64, model: Flowchart, layout: graph.Layout, ox: f64, oy: f64) -> f64 {
+/// strip's left end if there is none. `hidden` may be shorter than the list of edges.
+pub fn title_place(strip: scene.Rect, width: f64, hidden: [bool], layout: graph.Layout, ox: f64, oy: f64) -> f64 {
     let taken: Vec<(f64, f64)> = []
-    let upright = model.direction is .Tb | .Bt
     for i in 0..layout.edges.len() {
-        if model.edges[i].stroke == .Invisible { continue }
         let pts = layout.edges[i].points
+        if (i < hidden.len() && hidden[i]) || pts.len() < 2 { continue }
+        let upright = std.f64.abs(pts[1].y - pts[0].y) > std.f64.abs(pts[1].x - pts[0].x)
         for k in 1..pts.len() {
             let a = shift_point(pts[k - 1], ox, oy)
             let b = shift_point(pts[k], ox, oy)
@@ -347,6 +347,8 @@ pub fn draw_clusters(mut s: scene.Scene, model: Flowchart, cviews: Vec<ClusterVi
     let points: u64 = 0
     for e in layout.edges { points += e.points.len() }
     let quick = model.clusters.len() * points <= TITLE_WORK
+    let hidden: Vec<bool> = []
+    for e in model.edges { hidden.push(e.stroke == .Invisible) }
     for i in 0..model.clusters.len() {
         let rect = shift_rect(layout.clusters[i], ox, oy)
         if rect.w <= 0.0 || rect.h <= 0.0 { continue }
@@ -362,7 +364,7 @@ pub fn draw_clusters(mut s: scene.Scene, model: Flowchart, cviews: Vec<ClusterVi
             let ink: scene.Paint = if st.color is .Some(c) { style_paint_color(c) } else { .Muted }
             let title = scene.copy_label(cviews[i].label)
             let strip = scene.Rect { x: rect.x + pad, y: rect.y + 6.0, w: rect.w - 2.0 * pad, h: title.height }
-            let at = if quick { title_place(strip, title.width, model, layout, ox, oy) } else { strip.x }
+            let at = if quick { title_place(strip, title.width, hidden, layout, ox, oy) } else { strip.x }
             scene.put(mut s, title, at, strip.y + strip.h / 2.0, .Start, ink)
         }
         s.close()

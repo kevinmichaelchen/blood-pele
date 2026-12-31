@@ -987,9 +987,20 @@ priv fn route_chain_edge(
     let exit0_c = exit0 + mdir * stub
     local_pts.push(make_point(vertical, cross_start, exit0_c))
     let last_k = ordered.len() - 1
+    let from_cross = cross_start
     for k in 1..ordered.len() {
         let vid = ordered[k].to_u64()
         let vinfo = L.verts[vid]
+        let here = if vertical { vinfo.x } else { vinfo.y }
+        if k < last_k && L.passed[vid] {
+            // Ports are not where the layout took this line's ends to be, so check the labels again.
+            let after = L.verts[ordered[k + 1].to_u64()]
+            let next = if k + 1 == last_k { if vertical { p_end_local.x } else { p_end_local.y } } else if vertical { after.x } else { after.y }
+            if row_clear(L.labels[vinfo.rank.to_u64()], fmin(from_cross, next) - 6.0, fmax(from_cross, next) + 6.0) {
+                continue
+            }
+        }
+        from_cross = here
         if k == last_k {
             let re = vinfo.rank
             let band = L.bands[re.to_u64()]

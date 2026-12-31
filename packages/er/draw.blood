@@ -547,6 +547,9 @@ priv fn draw_built(model: Model, b: Built, options: scene.Options, src: scene.So
         scene.put(mut s, scene.copy_label(b.title_label), b.width / 2.0, pad + b.title_label.height / 2.0, .Middle, .Ink)
     }
 
+    let points: u64 = 0
+    for e in b.layout.edges { points += e.points.len() }
+    let quick = b.sub_views.len() * points <= flowchart.TITLE_WORK
     // Subgraph clusters.
     for ci in 0..b.sub_views.len() {
         if ci >= b.layout.clusters.len() { continue }
@@ -557,7 +560,7 @@ priv fn draw_built(model: Model, b: Built, options: scene.Options, src: scene.So
         let r = scene.Rect { x: gr.x + ox, y: gr.y + oy, w: gr.w, h: gr.h }
         if r.w <= 0.0 || r.h <= 0.0 { continue }
         let st = v.style
-        let fill: scene.Paint = if st.fill is .Some(c) { flowchart.style_paint_color(c) } else { .SurfaceAlt }
+        let fill: scene.Paint = if st.fill is .Some(c) { flowchart.style_paint_color(c) } else { .Surface }
         let stroke: scene.Paint = if st.stroke is .Some(c) { flowchart.style_paint_color(c) } else { .Border }
         let width = st.stroke_width ?? 1.0
         let dash: scene.Dash = st.dash ?? .Solid
@@ -565,7 +568,10 @@ priv fn draw_built(model: Model, b: Built, options: scene.Options, src: scene.So
         s.shape(scene.Shape { geom: .Box { rect: r, radius: 4.0 }, fill, stroke, width, dash })
         if v.label.lines.len() > 0 {
             let label_ink: scene.Paint = if st.color is .Some(c) { flowchart.style_paint_color(c) } else { .Muted }
-            scene.put(mut s, scene.copy_label(v.label), r.x + 12.0, r.y + 8.0 + v.label.height / 2.0, .Start, label_ink)
+            let label = scene.copy_label(v.label)
+            let strip = scene.Rect { x: r.x + 12.0, y: r.y + 8.0, w: r.w - 24.0, h: label.height }
+            let at = if quick { flowchart.title_place(strip, label.width, [], b.layout, ox, oy) } else { strip.x }
+            scene.put(mut s, label, at, strip.y + strip.h / 2.0, .Start, label_ink)
         }
         s.close()
     }

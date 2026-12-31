@@ -463,3 +463,13 @@ priv fn mutated_ok(text: str) -> bool {
     if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
     !scene.to_svg(s).is_empty()
 }
+
+test "a class with many counted lines is wide enough for the counts" {
+    let few = scene.to_svg(drawn_table("classDiagram\n Hub \"1\" --> \"*\" A\n")?)
+    let s = drawn_table("classDiagram\n Hub \"0..1\" --> \"*\" A\n Hub \"0..1\" --> \"*\" B\n Hub \"0..1\" --> \"*\" C\n Hub \"0..1\" --> \"*\" D\n")?
+    assert !few.is_empty() && scene.check(s).is_empty()
+    let counts: Vec<scene.Rect> = []
+    for item in s.items { if item is .Open(g) && g.class == "cardinality" && g.bounds is .Some(r) { counts.push(r) } }
+    assert counts.len() == 8
+    for i in 0..counts.len() { for j in i + 1..counts.len() { assert !counts[i].overlaps(counts[j]) } }
+}

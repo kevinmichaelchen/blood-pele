@@ -1015,3 +1015,12 @@ test "a loop through a group still starts at the entry" {
     no_faults(nodes, clusters, edges, Options {}, l)
     assert l.nodes[0].y < l.nodes[1].y && l.nodes[1].y < l.clusters[0].y && l.clusters[0].y < l.nodes[3].y
 }
+
+test "boxes after the same box share a level whether or not their arrows have labels" {
+    let nodes: Vec<Node> = []
+    for _ in 0..4 { nodes.push(Node { width: 50.0, height: 40.0 }) }
+    let edges = [edge(.Node(0), .Node(1)), Edge { from: .Node(0), to: .Node(2), label_width: 30.0, label_height: 14.0 }, edge(.Node(0), .Node(3))]
+    let l = layout(nodes, [], edges, Options {})?
+    no_faults(nodes, [], edges, Options {}, l)
+    assert l.nodes[1].y == l.nodes[2].y && l.nodes[2].y == l.nodes[3].y
+}

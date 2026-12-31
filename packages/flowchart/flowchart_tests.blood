@@ -581,15 +581,14 @@ test "a self-loop stays inside the drawing" {
 
 test "a group's title keeps clear of lines entering it" {
     let strip = scene.Rect { x: 10.0, y: 20.0, w: 200.0, h: 14.0 }
-    let model = model_of("flowchart TD\n A --> B\n A --> C\n")?
     let none = graph.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     let down = graph.EdgeLayout { points: [graph.Point { x: 40.0, y: 0.0 }, graph.Point { x: 40.0, y: 80.0 }], label: none, curved: false }
     let far = graph.EdgeLayout { points: [graph.Point { x: 190.0, y: 0.0 }, graph.Point { x: 190.0, y: 80.0 }], label: none, curved: false }
     let lay = graph.Layout { nodes: [], clusters: [], edges: [down, far], width: 210.0, height: 80.0 }
-    assert title_place(strip, 20.0, model, lay, 0.0, 0.0) == 10.0
-    assert title_place(strip, 60.0, model, lay, 0.0, 0.0) == 45.0
+    assert title_place(strip, 20.0, [], lay, 0.0, 0.0) == 10.0
+    assert title_place(strip, 60.0, [], lay, 0.0, 0.0) == 45.0
     // Nowhere fits: stay at the left.
-    assert title_place(strip, 180.0, model, lay, 0.0, 0.0) == 10.0
+    assert title_place(strip, 180.0, [], lay, 0.0, 0.0) == 10.0
 }
 
 test "icon codes are left out of labels" {
