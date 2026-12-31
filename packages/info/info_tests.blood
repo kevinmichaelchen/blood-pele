@@ -53,9 +53,9 @@ test "draws the version line and no title without one" {
     let s = drawn("info")?
     assert s.kind == "info"
     let svg = scene.to_svg(s)
-    assert svg.contains("Pele v1.13.0")
+    assert svg.contains("blood-pele v0.1.0")
     assert !svg.contains("pele-title")
-    assert s.width == 105.0 && s.height == 40.0
+    assert s.width == 139.0 && s.height == 40.0
 }
 
 test "showInfo and title/acc lines parse and draw" {

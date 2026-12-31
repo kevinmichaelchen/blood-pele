@@ -7,7 +7,7 @@ pub struct Info {
     pub acc_descr: Option<str> = .None
 }
 
-const VERSION: str = "Pele v1.13.0"
+const VERSION: str = "blood-pele v0.1.0"
 
 /// Pele collapses runs of spaces and tabs in title and accTitle lines.
 priv fn single(raw: str) -> str {
