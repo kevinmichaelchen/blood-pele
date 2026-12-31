@@ -1,0 +1,1396 @@
+/// Venn diagrams: overlapping sets, overlaps, texts and styles.
+namespace venn
+
+pub struct Subset {
+    pub sets: Vec<str>,
+    pub size: f64,
+    pub label: Option<str>,
+}
+
+pub struct TextNode {
+    pub sets: Vec<str>,
+    pub id: str,
+    pub label: Option<str>,
+}
+
+pub struct StyleDecl {
+    pub targets: Vec<str>,
+    pub props: Vec<(str, str)>,
+}
+
+pub struct Model {
+    pub title: Option<str> = .None,
+    pub subsets: Vec<Subset> = [],
+    pub text_nodes: Vec<TextNode> = [],
+    pub styles: Vec<StyleDecl> = [],
+}
+
+priv const RADIUS: f64 = 100.0
+priv const MAX_GROWTH: f64 = 1.6
+priv const SERIES: [u32; 8] = [
+    0x5b7bd5ff, 0xe08a3cff, 0x4fa36cff, 0xc9557aff, 0x8c6bc8ff, 0x3aa0a8ff, 0xb8952fff, 0x7d8896ff,
+]
+
+priv fn normalize_text(text: str) -> str {
+    let t = text.trim().clone()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") { return t[1..t.len() - 1].clone() }
+    t
+}
+
+priv fn is_word(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+priv fn starts_kw(text: str, kw: str) -> Option<str> {
+    let n = text.len()
+    let m = kw.len()
+    if n < m { return .None }
+    if std.text.ascii_lower_str(text[0..m].clone()) != std.text.ascii_lower_str(kw) { return .None }
+    if n > m {
+        let b = text.byte(m)
+        if b == 45 || is_word(b) { return .None }
+    }
+    .Some(text[m..n].trim().clone())
+}
+
+struct Cur {
+    text: str,
+    pos: u64,
+    line: u64,
+}
+
+priv fn skip_ws(mut c: Cur) {
+    while c.pos < c.text.len() {
+        let b = c.text.byte(c.pos)
+        if b == 32 || b == 9 { c.pos += 1 } else { break }
+    }
+}
+
+priv fn at_end(mut c: Cur) -> bool {
+    skip_ws(mut c)
+    c.pos >= c.text.len()
+}
+
+priv fn peek(mut c: Cur) -> u8 {
+    skip_ws(mut c)
+    if c.pos >= c.text.len() { 0 } else { c.text.byte(c.pos) }
+}
+
+priv fn eat(mut c: Cur) -> u8 {
+    skip_ws(mut c)
+    if c.pos >= c.text.len() { return 0 }
+    let b = c.text.byte(c.pos)
+    c.pos += 1
+    b
+}
+
+priv fn read_quoted(mut c: Cur) -> str fails { scene.Error } {
+    c.pos += 1
+    let start = c.pos
+    let n = c.text.len()
+    while c.pos < n && c.text.byte(c.pos) != 34 { c.pos += 1 }
+    if c.pos >= n { fail .Syntax { line: c.line, message: "A quoted string has no closing quote." } }
+    let s = c.text[start..c.pos].clone()
+    c.pos += 1
+    s
+}
+
+/// Reads an identifier: a word of letters, digits, underscores and hyphens, or a quoted string.
+priv fn read_identifier(mut c: Cur) -> str fails { scene.Error } {
+    skip_ws(mut c)
+    if c.pos >= c.text.len() { fail .Syntax { line: c.line, message: "Expected an identifier." } }
+    let b = c.text.byte(c.pos)
+    if b == 34 { return normalize_text(read_quoted(mut c)?) }
+    if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95) {
+        fail .Syntax { line: c.line, message: "Expected an identifier." }
+    }
+    let start = c.pos
+    while c.pos < c.text.len() {
+        let x = c.text.byte(c.pos)
+        if is_word(x) || x == 45 { c.pos += 1 } else { break }
+    }
+    c.text[start..c.pos].clone()
+}
+
+/// Reads a numeric token, allowing decimal points, signs and exponents.
+priv fn read_number(mut c: Cur) -> f64 fails { scene.Error } {
+    skip_ws(mut c)
+    let start = c.pos
+    let n = c.text.len()
+    if c.pos < n && (c.text.byte(c.pos) == 43 || c.text.byte(c.pos) == 45) { c.pos += 1 }
+    let digits_start = c.pos
+    while c.pos < n && c.text.byte(c.pos) >= 48 && c.text.byte(c.pos) <= 57 { c.pos += 1 }
+    let digits = c.pos > digits_start
+    if c.pos < n && c.text.byte(c.pos) == 46 {
+        c.pos += 1
+        let fs = c.pos
+        while c.pos < n && c.text.byte(c.pos) >= 48 && c.text.byte(c.pos) <= 57 { c.pos += 1 }
+        if c.pos > fs { digits = true }
+    }
+    if !digits { fail .Syntax { line: c.line, message: "Expected a number." } }
+    if c.pos < n && (c.text.byte(c.pos) == 101 || c.text.byte(c.pos) == 69) {
+        let save = c.pos
+        c.pos += 1
+        if c.pos < n && (c.text.byte(c.pos) == 43 || c.text.byte(c.pos) == 45) { c.pos += 1 }
+        let es = c.pos
+        while c.pos < n && c.text.byte(c.pos) >= 48 && c.text.byte(c.pos) <= 57 { c.pos += 1 }
+        if c.pos == es { c.pos = save }
+    }
+    let tok = c.text[start..c.pos].clone()
+    let v = std.num.parse_f64(tok) catch { std.Malformed { .. } => fail .Syntax { line: c.line, message: "Expected a number." } }
+    if !std.f64.is_finite(v) { fail .Syntax { line: c.line, message: "The number must be finite." } }
+    v
+}
+
+priv fn read_bracket(mut c: Cur) -> str fails { scene.Error } {
+    skip_ws(mut c)
+    if c.pos >= c.text.len() || c.text.byte(c.pos) != 91 { fail .Syntax { line: c.line, message: "Expected a label in square brackets." } }
+    c.pos += 1
+    skip_ws(mut c)
+    if c.pos < c.text.len() && c.text.byte(c.pos) == 34 {
+        let s = read_quoted(mut c)?
+        skip_ws(mut c)
+        if c.pos >= c.text.len() || c.text.byte(c.pos) != 93 { fail .Syntax { line: c.line, message: "The label has no closing ]." } }
+        c.pos += 1
+        return normalize_text(s)
+    }
+    let start = c.pos
+    let n = c.text.len()
+    while c.pos < n && c.text.byte(c.pos) != 93 && c.text.byte(c.pos) != 34 { c.pos += 1 }
+    if c.pos >= n || c.text.byte(c.pos) != 93 { fail .Syntax { line: c.line, message: "The label has no closing ]." } }
+    let s = c.text[start..c.pos].trim().clone()
+    if s.is_empty() { fail .Syntax { line: c.line, message: "The label in brackets is empty." } }
+    c.pos += 1
+    normalize_text(s)
+}
+
+priv fn key_of(ids: Vec<str>) -> str {
+    if ids.len() == 1 { return "S${ids[0]}" }
+    let out = "M"
+    for id in ids {
+        out.push("|")
+        out.push("${id.len()}")
+        out.push(":")
+        out.push(id)
+    }
+    out
+}
+
+struct Tok {
+    kind: u8, // 0 word/string/number/color, 1 comma, 2 colon
+    text: str,
+}
+
+priv fn tokenize_style(rest: str, line: u64) -> Vec<Tok> fails { scene.Error } {
+    let out: Vec<Tok> = []
+    let c = Cur { text: rest.clone(), pos: 0, line }
+    let n = rest.len()
+    while true {
+        skip_ws(mut c)
+        if c.pos >= n { break }
+        let b = c.text.byte(c.pos)
+        if b == 44 {
+            out.push(Tok { kind: 1, text: "," })
+            c.pos += 1
+            continue
+        }
+        if b == 58 {
+            out.push(Tok { kind: 2, text: ":" })
+            c.pos += 1
+            continue
+        }
+        if b == 34 {
+            let s = read_quoted(mut c)?
+            out.push(Tok { kind: 0, text: s })
+            continue
+        }
+        if b == 35 {
+            let start = c.pos
+            c.pos += 1
+            let hs = c.pos
+            while c.pos < n {
+                let x = c.text.byte(c.pos)
+                let ok = (x >= 48 && x <= 57) || (x >= 97 && x <= 102) || (x >= 65 && x <= 70)
+                if ok && c.pos - hs < 8 { c.pos += 1 } else { break }
+            }
+            if c.pos - hs < 3 { fail .Syntax { line, message: "A hex colour needs at least three digits." } }
+            out.push(Tok { kind: 0, text: c.text[start..c.pos].clone() })
+            continue
+        }
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 {
+            let start = c.pos
+            while c.pos < n && (is_word(c.text.byte(c.pos)) || c.text.byte(c.pos) == 45) { c.pos += 1 }
+            let w = c.text[start..c.pos].clone()
+            if c.pos < n && c.text.byte(c.pos) == 40 {
+                let depth: i64 = 0
+                while c.pos < n {
+                    let x = c.text.byte(c.pos)
+                    if x == 40 { depth += 1 }
+                    else if x == 41 { depth -= 1; if depth == 0 { c.pos += 1; break } }
+                    c.pos += 1
+                }
+                if depth != 0 { fail .Syntax { line, message: "The colour function has no closing parenthesis." } }
+                out.push(Tok { kind: 0, text: c.text[start..c.pos].clone() })
+            } else {
+                out.push(Tok { kind: 0, text: w })
+            }
+            continue
+        }
+        if b == 46 || (b >= 48 && b <= 57) || b == 43 || b == 45 {
+            let start = c.pos
+            c.pos += 1
+            while c.pos < n {
+                let x = c.text.byte(c.pos)
+                if (x >= 48 && x <= 57) || x == 46 { c.pos += 1 } else { break }
+            }
+            out.push(Tok { kind: 0, text: c.text[start..c.pos].clone() })
+            continue
+        }
+        fail .Syntax { line, message: "Unexpected character in style statement." }
+    }
+    out
+}
+
+priv fn require_end(mut c: Cur, what: str) fails { scene.Error } {
+    if !at_end(mut c) { fail .Syntax { line: c.line, message: "Unexpected text after $what." } }
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let head_line = src.lines[0]
+    let low_head = std.text.ascii_lower_str(head_line.text)
+    if !(low_head == "venn-beta" || low_head.starts_with("venn-beta ") || low_head.starts_with("venn-beta\t")) {
+        fail .Syntax { line: head_line.at, message: "Expected venn-beta on the first line." }
+    }
+    let tail = head_line.text["venn-beta".len()..head_line.text.len()].trim().clone()
+    if !tail.is_empty() { fail .Syntax { line: head_line.at, message: "Unexpected text after venn-beta." } }
+    let m = Model { title: src.title.clone() }
+    let known: Vec<str> = []
+    let current_sets: Vec<str> = []
+    let has_current = false
+    let indent_ok = false
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        i += 1
+        let line_no = line.at
+        let text = line.text.clone()
+        let indented = line.indent > 0
+        // A title line has no colon: the lexer only treats `title ` followed by text (or nothing) as a title.
+        let low = std.text.ascii_lower_str(text)
+        let starts_title = low.starts_with("title") && (low.len() == 5 || low.byte(5) == 32 || low.byte(5) == 9)
+        if starts_title {
+            indent_ok = false
+            let rest = if text.len() > 5 { text[5..text.len()].trim().clone() } else { "" }
+            if !rest.is_empty() {
+                let end = rest.len()
+                for stop in ["#", ";"] {
+                    let at = rest.find(stop) ?? std.u64.MAX
+                    if at < end { end = at }
+                }
+                m.title = .Some(rest[0..end].trim().clone())
+            }
+            continue
+        }
+        if starts_kw(text, "set") is .Some(rest) {
+            indent_ok = false
+            let c = Cur { text: rest.clone(), pos: 0, line: line_no }
+            let id = read_identifier(mut c)?
+            skip_ws(mut c)
+            if c.pos < c.text.len() && c.text.byte(c.pos) == 44 { fail .Syntax { line: line_no, message: "set requires a single identifier." } }
+            let label: Option<str> = if peek(mut c) == 91 { .Some(read_bracket(mut c)?) } else { .None }
+            let size = if peek(mut c) == 58 {
+                let _ = eat(mut c)
+                read_number(mut c)?
+            } else { 10.0 }
+            require_end(mut c, "set")?
+            let sets: Vec<str> = [id.clone()]
+            if !known.contains(id.clone()) { known.push(id.clone()) }
+            current_sets = sets.clone()
+            has_current = true
+            m.subsets.push(Subset { sets, size, label })
+            if m.subsets.len() > options.max_nodes { fail .Limit { what: "venn subsets", max: options.max_nodes } }
+            indent_ok = true
+            continue
+        }
+        if starts_kw(text, "union") is .Some(rest) {
+            indent_ok = false
+            let c = Cur { text: rest.clone(), pos: 0, line: line_no }
+            let ids: Vec<str> = []
+            let first = read_identifier(mut c)?
+            ids.push(first)
+            while peek(mut c) == 44 {
+                let _ = eat(mut c)
+                ids.push(read_identifier(mut c)?)
+            }
+            if ids.len() < 2 { fail .Syntax { line: line_no, message: "union requires multiple identifiers" } }
+            let label: Option<str> = if peek(mut c) == 91 { .Some(read_bracket(mut c)?) } else { .None }
+            let n_sets = ids.len()
+            let size = if peek(mut c) == 58 {
+                let _ = eat(mut c)
+                read_number(mut c)?
+            } else { 10.0 / (n_sets.to_f64() * n_sets.to_f64()) }
+            require_end(mut c, "union")?
+            let missing: Vec<str> = []
+            for id in ids {
+                if !known.contains(id.clone()) && !missing.contains(id.clone()) { missing.push(id.clone()) }
+            }
+            if !missing.is_empty() {
+                fail .Syntax { line: line_no, message: "unknown set identifier: ${std.text.join(missing, ", ")}" }
+            }
+            let sorted = sort_strings(ids)
+            current_sets = sorted.clone()
+            has_current = true
+            m.subsets.push(Subset { sets: sorted, size, label })
+            if m.subsets.len() > options.max_nodes { fail .Limit { what: "venn subsets", max: options.max_nodes } }
+            indent_ok = true
+            continue
+        }
+        // Indented text lines belong to the previous set or union.
+        if indented && starts_kw(text, "text") is .Some(rest) && indent_ok {
+            let c = Cur { text: rest.clone(), pos: 0, line: line_no }
+            let id_tok = read_text_id(mut c)?
+            let label: Option<str> = if peek(mut c) == 91 { .Some(read_bracket(mut c)?) } else { .None }
+            require_end(mut c, "text")?
+            if !has_current { fail .Syntax { line: line_no, message: "text requires set" } }
+            m.text_nodes.push(TextNode { sets: current_sets.clone(), id: id_tok, label })
+            if m.text_nodes.len() > options.max_nodes { fail .Limit { what: "venn texts", max: options.max_nodes } }
+            continue
+        }
+        indent_ok = false
+        if starts_kw(text, "text") is .Some(rest) {
+            let c = Cur { text: rest.clone(), pos: 0, line: line_no }
+            let ids: Vec<str> = []
+            ids.push(read_identifier(mut c)?)
+            while peek(mut c) == 44 {
+                let _ = eat(mut c)
+                ids.push(read_identifier(mut c)?)
+            }
+            if at_end(mut c) { fail .Syntax { line: line_no, message: "A text statement needs an id after its set ids." } }
+            let id_tok = read_text_id(mut c)?
+            let label: Option<str> = if peek(mut c) == 91 { .Some(read_bracket(mut c)?) } else { .None }
+            require_end(mut c, "text")?
+            let sets = sort_strings(ids)
+            m.text_nodes.push(TextNode { sets, id: id_tok, label })
+            if m.text_nodes.len() > options.max_nodes { fail .Limit { what: "venn texts", max: options.max_nodes } }
+            continue
+        }
+        if starts_kw(text, "style") is .Some(rest) {
+            let toks = tokenize_style(rest, line_no)?
+            if toks.is_empty() { fail .Syntax { line: line_no, message: "style needs a target and a property." } }
+            let pos: u64 = 0
+            let targets: Vec<str> = []
+            if toks[0].kind != 0 { fail .Syntax { line: line_no, message: "style needs an identifier." } }
+            targets.push(normalize_text(toks[0].text.clone()))
+            pos = 1
+            while pos + 1 < toks.len() && toks[pos].kind == 1 && toks[pos + 1].kind == 0 {
+                targets.push(normalize_text(toks[pos + 1].text.clone()))
+                pos += 2
+            }
+            let props: Vec<(str, str)> = []
+            while pos < toks.len() {
+                if toks[pos].kind != 0 { fail .Syntax { line: line_no, message: "Expected a style property." } }
+                let key = std.text.ascii_lower_str(toks[pos].text.clone())
+                pos += 1
+                if pos >= toks.len() || toks[pos].kind != 2 { fail .Syntax { line: line_no, message: "Expected a colon after a style property." } }
+                pos += 1
+                let parts: Vec<str> = []
+                while pos < toks.len() && toks[pos].kind == 0 { parts.push(toks[pos].text.clone()); pos += 1 }
+                if parts.is_empty() { fail .Syntax { line: line_no, message: "Expected a value for style property $key." } }
+                let val = std.text.join(parts, " ")
+                props.push((key, normalize_text(val)))
+                if pos < toks.len() {
+                    if toks[pos].kind != 1 { fail .Syntax { line: line_no, message: "Expected a comma between style properties." } }
+                    pos += 1
+                    if pos >= toks.len() { fail .Syntax { line: line_no, message: "Expected a style property after the comma." } }
+                }
+            }
+            let sorted = sort_strings(targets)
+            m.styles.push(StyleDecl { targets: sorted, props })
+            if m.styles.len() > options.max_nodes { fail .Limit { what: "venn styles", max: options.max_nodes } }
+            continue
+        }
+        fail .Syntax { line: line_no, message: "Expected set, union, text, style or title." }
+    }
+    m
+}
+
+priv fn read_text_id(mut c: Cur) -> str fails { scene.Error } {
+    skip_ws(mut c)
+    if c.pos >= c.text.len() { fail .Syntax { line: c.line, message: "Expected a text id." } }
+    let b = c.text.byte(c.pos)
+    if b == 34 { return normalize_text(read_quoted(mut c)?) }
+    if (b >= 48 && b <= 57) || b == 46 || b == 43 || b == 45 {
+        let start = c.pos
+        while c.pos < c.text.len() {
+            let x = c.text.byte(c.pos)
+            if (x >= 48 && x <= 57) || x == 46 || x == 43 || x == 45 { c.pos += 1 } else { break }
+        }
+        return c.text[start..c.pos].clone()
+    }
+    read_identifier(mut c)?
+}
+
+priv fn sort_strings(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let idx: u64 = 0
+    while idx < items.len() {
+        let item = items[idx].clone()
+        let pos = out.len()
+        let at = pos
+        while at > 0 {
+            if string_gt(out[at - 1], item) { at -= 1 } else { break }
+        }
+        out.push(item.clone())
+        let k = pos
+        while k > at {
+            out[k] = out[k - 1].clone()
+            k -= 1
+        }
+        out[at] = item
+        idx += 1
+    }
+    out
+}
+
+priv fn string_gt(a: str, b: str) -> bool {
+    let n = std.f64.min(a.len().to_f64(), b.len().to_f64()).to_u64()
+    let i: u64 = 0
+    while i < n {
+        if a.byte(i) != b.byte(i) { return a.byte(i) > b.byte(i) }
+        i += 1
+    }
+    a.len() > b.len()
+}
+
+// ---- style resolution ----
+
+priv struct Style {
+    fill: Option<u32> = .None,
+    fill_opacity: Option<f64> = .None,
+    stroke: Option<u32> = .None,
+    stroke_width: Option<f64> = .None,
+    color: Option<u32> = .None,
+    font_size: Option<f64> = .None,
+    bold: bool = false,
+    italic: bool = false,
+}
+
+priv fn hex_digit(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { b.to_i64() - 48 }
+    else if b >= 97 && b <= 102 { b.to_i64() - 87 }
+    else if b >= 65 && b <= 70 { b.to_i64() - 55 }
+    else { -1 }
+}
+
+priv fn named_color(name: str) -> Option<u32> {
+    match name {
+        "black" => .Some(0x000000ff),
+        "silver" => .Some(0xc0c0c0ff),
+        "gray" | "grey" => .Some(0x808080ff),
+        "white" => .Some(0xffffffff),
+        "maroon" => .Some(0x800000ff),
+        "red" => .Some(0xff0000ff),
+        "purple" => .Some(0x800080ff),
+        "fuchsia" | "magenta" => .Some(0xff00ffff),
+        "green" => .Some(0x008000ff),
+        "lime" => .Some(0x00ff00ff),
+        "olive" => .Some(0x808000ff),
+        "yellow" => .Some(0xffff00ff),
+        "navy" => .Some(0x000080ff),
+        "blue" => .Some(0x0000ffff),
+        "teal" => .Some(0x008080ff),
+        "aqua" | "cyan" => .Some(0x00ffffff),
+        "orange" => .Some(0xffa500ff),
+        "gold" => .Some(0xffd700ff),
+        "pink" => .Some(0xffc0cbff),
+        "brown" => .Some(0xa52a2aff),
+        "coral" => .Some(0xff7f50ff),
+        "tomato" => .Some(0xff6347ff),
+        "salmon" => .Some(0xfa8072ff),
+        "steelblue" => .Some(0x4682b4ff),
+        "transparent" => .Some(0x00000000),
+        _ => .None,
+    }
+}
+
+priv fn parse_color(raw: str) -> Option<u32> {
+    let t = raw.trim().clone()
+    let low = std.text.ascii_lower_str(t)
+    if low.starts_with("#") {
+        let n = t.len() - 1
+        if n != 3 && n != 4 && n != 6 && n != 8 { return .None }
+        let out: u64 = 0
+        let i: u64 = 1
+        while i < t.len() {
+            let d = hex_digit(t.byte(i))
+            if d < 0 { return .None }
+            out = out * 16 + d.to_u64()
+            i += 1
+        }
+        if n == 3 || n == 4 {
+            let r = (out >> (if n == 3 { 8 } else { 12 })) & 15
+            let g = (out >> (if n == 3 { 4 } else { 8 })) & 15
+            let b = (out >> (if n == 3 { 0 } else { 4 })) & 15
+            let a: u64 = if n == 4 { (out & 15) * 17 } else { 255 }
+            return .Some((((r * 17) << 24) | ((g * 17) << 16) | ((b * 17) << 8) | a).to_u32())
+        }
+        return .Some(((out << 8) | 255).to_u32())
+    }
+    if low.starts_with("rgb(") || low.starts_with("rgba(") {
+        let open = low.find("(") catch { NotFound => return .None }
+        let close = low.find(")") catch { NotFound => return .None }
+        let inner = t[open + 1..close].trim().clone()
+        let parts: Vec<str> = inner.split(",")
+        if parts.len() != 3 && parts.len() != 4 { return .None }
+        let vals: Vec<f64> = []
+        for p in parts {
+            let s = p.trim().clone()
+            let pct = s.ends_with("%")
+            let body = if pct { s[0..s.len() - 1].trim().clone() } else { s.clone() }
+            let v = std.num.parse_f64(body) catch { std.Malformed { .. } => return .None }
+            if !std.f64.is_finite(v) { return .None }
+            vals.push(if pct { v / 100.0 } else { v })
+        }
+        let r = std.f64.clamp(if parts[0].trim().clone().ends_with("%") { vals[0] * 255.0 } else { vals[0] }, 0.0, 255.0)
+        let g = std.f64.clamp(if parts[1].trim().clone().ends_with("%") { vals[1] * 255.0 } else { vals[1] }, 0.0, 255.0)
+        let b = std.f64.clamp(if parts[2].trim().clone().ends_with("%") { vals[2] * 255.0 } else { vals[2] }, 0.0, 255.0)
+        let a = if parts.len() == 4 { vals[3] } else { 1.0 }
+        return .Some(((r.to_u64() << 24) | (g.to_u64() << 16) | (b.to_u64() << 8) | std.f64.round(std.f64.clamp(a, 0.0, 1.0) * 255.0).to_u64()).to_u32())
+    }
+    named_color(low)
+}
+
+priv fn clean_value(raw: str) -> str {
+    let v = raw.trim().clone()
+    let low = std.text.ascii_lower_str(v)
+    if low.contains("url(") || low.contains("expression(") || low.contains("javascript:") || low.contains("@import") || low.contains("image-set") || low.contains("/*") {
+        return ""
+    }
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if b == 60 || b == 62 || b == 123 || b == 125 || b == 92 || b == 59 { return "" }
+    }
+    v
+}
+
+priv fn apply_prop(mut st: Style, key: str, raw: str) {
+    let v = clean_value(raw)
+    if v.is_empty() { return }
+    let low = std.text.ascii_lower_str(v)
+    if key == "fill" {
+        if low == "none" { st.fill = .Some(0) } else if parse_color(v) is .Some(c) { st.fill = .Some(c) }
+    } else if key == "stroke" {
+        if low == "none" { st.stroke = .Some(0) } else if parse_color(v) is .Some(c) { st.stroke = .Some(c) }
+    } else if key == "color" {
+        if parse_color(v) is .Some(c) { st.color = .Some(c) }
+    } else if key == "fill-opacity" || key == "opacity" {
+        let x = std.num.parse_f64(v) catch { std.Malformed { .. } => return }
+        if std.f64.is_finite(x) { st.fill_opacity = .Some(std.f64.clamp(x, 0.0, 1.0)) }
+    } else if key == "stroke-width" {
+        let s = v.trim().clone()
+        let d = s.len()
+        let j: u64 = 0
+        while j < s.len() {
+            let b = s.byte(j)
+            if !((b >= 48 && b <= 57) || b == 46) { d = j; break }
+            j += 1
+        }
+        if d > 0 {
+            let x = std.num.parse_f64(s[0..d].clone()) catch { std.Malformed { .. } => return }
+            if std.f64.is_finite(x) { st.stroke_width = .Some(std.f64.clamp(x, 0.0, 100.0)) }
+        }
+    } else if key == "font-size" {
+        let s = v.trim().clone()
+        let d = s.len()
+        let j: u64 = 0
+        while j < s.len() {
+            let b = s.byte(j)
+            if !((b >= 48 && b <= 57) || b == 46) { d = j; break }
+            j += 1
+        }
+        if d > 0 {
+            let x = std.num.parse_f64(s[0..d].clone()) catch { std.Malformed { .. } => return }
+            if std.f64.is_finite(x) && x > 0.0 && x <= 200.0 { st.font_size = .Some(x) }
+        }
+    } else if key == "font-weight" {
+        if low == "bold" || low == "bolder" { st.bold = true }
+        else if low == "normal" || low == "lighter" { st.bold = false }
+        else {
+            let w = std.num.parse_f64(v) catch { std.Malformed { .. } => 0.0 }
+            if w >= 600.0 { st.bold = true }
+        }
+    } else if key == "font-style" {
+        if low == "italic" || low == "oblique" { st.italic = true }
+        else if low == "normal" { st.italic = false }
+    }
+}
+
+priv fn same_targets(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn style_for(model: Model, targets: Vec<str>) -> Style {
+    let st = Style {}
+    for decl in model.styles {
+        if !same_targets(decl.targets, targets) { continue }
+        for p in decl.props {
+            apply_prop(mut st, p.0, p.1)
+        }
+    }
+    st
+}
+
+priv fn palette_list(src: scene.Source) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..8 {
+        let k = i + 1
+        if src.text("themeVariables.venn${k}") is .Some(v) {
+            if parse_color(v) is .Some(c) { out.push(c) }
+        }
+    }
+    out
+}
+
+priv fn series_rgba(pal: Vec<u32>, idx: u64) -> u32 {
+    if !pal.is_empty() { return pal[idx % pal.len()] }
+    SERIES[idx % 8]
+}
+
+priv fn series_paint(pal: Vec<u32>, idx: u64) -> scene.Paint {
+    if !pal.is_empty() { return .Fixed(pal[idx % pal.len()]) }
+    .Series((idx % 8).to_u32())
+}
+
+priv fn with_alpha(rgba: u32, factor: f64) -> u32 {
+    let a = (rgba & 0xff).to_f64()
+    let na = std.f64.clamp(std.f64.round(a * factor), 0.0, 255.0).to_u64()
+    ((rgba & 0xffffff00).to_u64() | na).to_u32()
+}
+
+priv fn ink_on(rgba: u32) -> scene.Paint {
+    let r = ((rgba >> 24) & 0xff).to_f64()
+    let g = ((rgba >> 16) & 0xff).to_f64()
+    let b = ((rgba >> 8) & 0xff).to_f64()
+    if 0.299 * r + 0.587 * g + 0.114 * b > 140.0 { .Fixed(0x1f1f1fff) } else { .Fixed(0xffffffff) }
+}
+
+// ---- circle layout ----
+
+struct Circle {
+    id: str,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    r: f64 = 0.0,
+}
+
+@derive(Copy)
+struct Spot { x: f64, y: f64, margin: f64 }
+
+priv fn lens_area(r1: f64, r2: f64, d: f64) -> f64 {
+    if d >= r1 + r2 { return 0.0 }
+    let small = std.f64.min(r1, r2)
+    if d <= std.f64.abs(r1 - r2) { return std.f64.PI * small * small }
+    if d <= 0.0 { return std.f64.PI * small * small }
+    let x1 = std.f64.clamp((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1), -1.0, 1.0)
+    let x2 = std.f64.clamp((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2), -1.0, 1.0)
+    let a1 = r1 * r1 * std.f64.acos(x1)
+    let a2 = r2 * r2 * std.f64.acos(x2)
+    let prod = (-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)
+    let a3 = 0.5 * std.f64.sqrt(std.f64.max(prod, 0.0))
+    a1 + a2 - a3
+}
+
+priv fn distance_for_overlap(r1: f64, r2: f64, area: f64) -> f64 {
+    let low0 = std.f64.abs(r1 - r2)
+    let high0 = r1 + r2
+    if !(area > 0.0) { return high0 }
+    let sm = std.f64.min(r1, r2)
+    if area >= std.f64.PI * sm * sm { return low0 }
+    let low = low0
+    let high = high0
+    let it: u64 = 0
+    while it < 48 {
+        let mid = (low + high) / 2.0
+        if lens_area(r1, r2, mid) > area { low = mid } else { high = mid }
+        it += 1
+    }
+    (low + high) / 2.0
+}
+
+priv fn findSpot(circles: Vec<Circle>, inside: Vec<u64>, outside: Vec<u64>) -> Spot {
+    let cx = 0.0
+    let cy = 0.0
+    if inside.is_empty() { return Spot { x: 0.0, y: 0.0, margin: 0.0 } }
+    let smallest = circles[inside[0]]
+    for i in inside {
+        cx += circles[i].x / inside.len().to_f64()
+        cy += circles[i].y / inside.len().to_f64()
+        if circles[i].r < smallest.r { smallest = circles[i] }
+    }
+    let r = smallest.r
+    let x = cx
+    let y = cy
+    let best = margin_at(circles, inside, outside, x, y, -1e300)
+    let off = 0.0
+    let grid: i64 = if circles.len() > 80 { 5 } else { 10 }
+    // Grid sampling around the smallest circle.
+    let gy: i64 = -grid
+    while gy <= grid {
+        let gx: i64 = -grid
+        while gx <= grid {
+            if gx * gx + gy * gy <= grid * grid {
+                let px = smallest.x + (gx.to_f64() * r) / grid.to_f64()
+                let py = smallest.y + (gy.to_f64() * r) / grid.to_f64()
+                let m = margin_at(circles, inside, outside, px, py, best - r * 1e-9)
+                if m > best - r * 1e-9 {
+                    let dist = std.f64.hypot(px - cx, py - cy)
+                    if m > best + r * 1e-9 || dist < off - r * 1e-9 {
+                        best = m; off = dist; x = px; y = py
+                    }
+                }
+            }
+            gx += 1
+        }
+        gy += 1
+    }
+    let step = r / grid.to_f64()
+    let round: u64 = 0
+    while round < 40 && step > r * 0.000001 {
+        let moved = false
+        let k: u64 = 0
+        while k < 8 {
+            let (sn, cs) = std.f64.sin_cos(k.to_f64() * std.f64.TAU / 8.0)
+            let px = x + cs * step
+            let py = y + sn * step
+            let m = margin_at(circles, inside, outside, px, py, best - r * 1e-9)
+            if m > best - r * 1e-9 {
+                let dist = std.f64.hypot(px - cx, py - cy)
+                if m > best + r * 1e-9 || dist < off - r * 1e-9 {
+                    best = m; off = dist; x = px; y = py; moved = true
+                }
+            }
+            k += 1
+        }
+        if !moved { step /= 2.0 }
+        round += 1
+    }
+    Spot { x, y, margin: best }
+}
+
+priv fn margin_at(circles: Vec<Circle>, inside: Vec<u64>, outside: Vec<u64>, x: f64, y: f64, floor: f64) -> f64 {
+    let best = 1e300
+    for i in inside {
+        let c = circles[i]
+        let room = c.r - std.f64.hypot(x - c.x, y - c.y)
+        if room < best {
+            if room < floor { return room }
+            best = room
+        }
+    }
+    for i in outside {
+        let c = circles[i]
+        let room = std.f64.hypot(x - c.x, y - c.y) - c.r
+        if room < best {
+            if room < floor { return room }
+            best = room
+        }
+    }
+    best
+}
+
+struct LayoutSubset {
+    sets: Vec<str>,
+    size: f64,
+}
+
+priv fn ensure_pairwise(subsets: Vec<Subset>) -> Vec<LayoutSubset> {
+    let out: Vec<LayoutSubset> = []
+    let present: Vec<Vec<str>> = []
+    let sizes: Vec<(str, f64)> = []
+    for s in subsets {
+        let sorted = sort_strings(s.sets)
+        if sorted.len() == 1 {
+            let found = false
+            for i in 0..sizes.len() {
+                if sizes[i].0 == sorted[0] { sizes[i].1 = s.size; found = true }
+            }
+            if !found { sizes.push((sorted[0].clone(), s.size)) }
+        }
+        if sorted.len() >= 2 {
+            let seen = for p in present { if same_targets(p, sorted) { break true } } else { false }
+            if !seen { present.push(sorted.clone()) }
+        }
+        out.push(LayoutSubset { sets: sorted, size: s.size })
+    }
+    let added: Vec<LayoutSubset> = []
+    let out_n = out.len()
+    let oi: u64 = 0
+    while oi < out_n {
+        let members_src = out[oi].sets.clone()
+        let oi_size = out[oi].size
+        let _ = oi_size
+        oi += 1
+        if members_src.len() < 3 { continue }
+        let members = sort_strings(members_src)
+        let i: u64 = 0
+        while i + 1 < members.len() {
+            let j = i + 1
+            while j < members.len() {
+                let pair: Vec<str> = [members[i].clone(), members[j].clone()]
+                let seen = for p in present { if same_targets(p, pair) { break true } } else { false }
+                if !seen {
+                    present.push(pair.clone())
+                    let a: Option<f64> = .None
+                    let b: Option<f64> = .None
+                    for sz in sizes {
+                        if sz.0 == pair[0] { a = .Some(sz.1) }
+                        if sz.0 == pair[1] { b = .Some(sz.1) }
+                    }
+                    let size = if a is .Some(x) && b is .Some(y) { std.f64.min(x, y) / 4.0 } else { 2.5 }
+                    added.push(LayoutSubset { sets: pair, size })
+                }
+                j += 1
+            }
+            i += 1
+        }
+    }
+    if added.is_empty() { out } else { for a in added { out.push(a.clone()) }; out }
+}
+
+priv fn distance_between(circles: Vec<Circle>, wanted: Vec<(u64, u64, f64)>, gap: f64, a: u64, b: u64) -> f64 {
+    for w in wanted {
+        if (w.0 == a && w.1 == b) || (w.0 == b && w.1 == a) { return w.2 }
+    }
+    circles[a].r + circles[b].r + gap
+}
+
+priv fn layout_circles(subsets: Vec<Subset>) -> Vec<Circle> {
+    let sizes: Vec<(str, f64)> = []
+    for sub in subsets {
+        for id in sub.sets {
+            let has = false
+            for s in sizes { if s.0 == id { has = true } }
+            if !has { sizes.push((id.clone(), 10.0)) }
+        }
+    }
+    for sub in subsets {
+        if sub.sets.len() == 1 {
+            for i in 0..sizes.len() { if sizes[i].0 == sub.sets[0] { sizes[i].1 = sub.size } }
+        }
+    }
+    let largest = 0.0
+    for s in sizes {
+        if std.f64.is_finite(s.1) && s.1 > largest { largest = s.1 }
+    }
+    if largest == 0.0 { largest = 10.0 }
+    let widest = std.f64.sqrt(largest / std.f64.PI)
+    let circles: Vec<Circle> = []
+    for s in sizes {
+        let r0 = if std.f64.is_finite(s.1) && s.1 > 0.0 { std.f64.sqrt(s.1 / std.f64.PI) } else { 0.0 }
+        circles.push(Circle { id: s.0.clone(), x: 0.0, y: 0.0, r: std.f64.max(r0, widest * 0.3) })
+    }
+    let n = circles.len()
+    if n < 2 { return circles }
+    let index: Vec<(str, u64)> = []
+    for i in 0..n { index.push((circles[i].id.clone(), i)) }
+    let pairs = ensure_pairwise(subsets)
+    let overlaps: Vec<(u64, u64, f64)> = []
+    for sub in pairs {
+        if sub.sets.len() != 2 { continue }
+        let ia: u64 = find_index(index, sub.sets[0].clone())
+        let ib: u64 = find_index(index, sub.sets[1].clone())
+        if ia == std.u64.MAX || ib == std.u64.MAX || ia == ib { continue }
+        let key = if ia < ib { ia.to_f64() * n.to_f64() + ib.to_f64() } else { ib.to_f64() * n.to_f64() + ia.to_f64() }
+        let found = false
+        for k in 0..overlaps.len() {
+            let ok = std.f64.min(overlaps[k].0.to_f64(), overlaps[k].1.to_f64()) * n.to_f64() + std.f64.max(overlaps[k].0.to_f64(), overlaps[k].1.to_f64())
+            if ok == key { overlaps[k].2 = sub.size; found = true }
+        }
+        if !found { let lo = if ia < ib { ia } else { ib }; let hi = if ia < ib { ib } else { ia }; overlaps.push((lo, hi, sub.size)) }
+    }
+    let wanted: Vec<(u64, u64, f64)> = []
+    for o in overlaps {
+        let d = distance_for_overlap(circles[o.0].r, circles[o.1].r, o.2)
+        wanted.push((o.0, o.1, d))
+    }
+    let gap = widest * 0.15
+    if n == 2 {
+        circles[1].x = distance_between(circles, wanted, gap, 0, 1)
+        return circles
+    }
+    if n == 3 {
+        let ab = distance_between(circles, wanted, gap, 0, 1)
+        let ac = distance_between(circles, wanted, gap, 0, 2)
+        let bc = distance_between(circles, wanted, gap, 1, 2)
+        let triple = false
+        for sub in subsets { if sub.sets.len() == 3 { triple = true } }
+        let attempt: u64 = 0
+        while attempt < 40 {
+            let x = if ab > 0.0 { (ab * ab + ac * ac - bc * bc) / (2.0 * ab) } else { 0.0 }
+            circles[1].x = ab
+            circles[2].x = std.f64.clamp(x, -ac, ac)
+            circles[2].y = std.f64.sqrt(std.f64.max(ac * ac - x * x, 0.0))
+            if !triple || findSpot(circles, [0u64, 1u64, 2u64], Vec.new()).margin > widest * 0.12 { break }
+            ab *= 0.94; ac *= 0.94; bc *= 0.94
+            attempt += 1
+        }
+        return circles
+    }
+    let total = 0.0
+    for c in circles { total += 2.0 * c.r + gap }
+    let rounds = (3000000.0 / (n.to_f64() * n.to_f64())).to_u64()
+    if rounds > 300 { rounds = 300 }
+    if n <= 64 {
+        let ring = total / std.f64.TAU
+        for i in 0..n {
+            let angle = (i.to_f64() * std.f64.TAU) / n.to_f64() - std.f64.PI / 2.0
+            let (sn, cs) = std.f64.sin_cos(angle)
+            circles[i].x = cs * ring
+            circles[i].y = sn * ring
+        }
+    } else {
+        let cols = std.f64.sqrt(n.to_f64()).to_u64()
+        while cols * cols < n { cols += 1 }
+        let cell = 2.0 * widest + gap
+        for i in 0..n {
+            circles[i].x = (i % cols).to_f64() * cell
+            circles[i].y = (i / cols).to_f64() * cell
+        }
+    }
+    let dx: Vec<f64> = Vec.filled(n, 0.0)
+    let dy: Vec<f64> = Vec.filled(n, 0.0)
+    let pulls: Vec<u64> = Vec.filled(n, 0);
+    let round: u64 = 0
+    while round < rounds {
+        for i in 0..n { dx[i] = 0.0; dy[i] = 0.0; pulls[i] = 0 }
+        let a: u64 = 0
+        while a < n {
+            let b = a + 1
+            while b < n {
+                let ov: Option<f64> = .None
+                for w in wanted {
+                    if (w.0 == a && w.1 == b) || (w.0 == b && w.1 == a) { ov = .Some(w.2) }
+                }
+                let apart = circles[a].r + circles[b].r + gap
+                let target = if ov is .Some(x) { x } else { apart }
+                let ux = circles[b].x - circles[a].x
+                let uy = circles[b].y - circles[a].y
+                let length = std.f64.hypot(ux, uy)
+                if ov is .None && length >= apart { b += 1; continue }
+                if length < 1e-9 {
+                    let (sn, cs) = std.f64.sin_cos((a + b).to_f64())
+                    ux = cs; uy = sn; length = 1.0
+                }
+                let mv = (length - target) / 2.0 / length
+                dx[a] += ux * mv; dy[a] += uy * mv
+                dx[b] -= ux * mv; dy[b] -= uy * mv
+                pulls[a] += 1; pulls[b] += 1
+                b += 1
+            }
+            a += 1
+        }
+        for i in 0..n {
+            if pulls[i] > 0 {
+                circles[i].x += dx[i] / pulls[i].to_f64()
+                circles[i].y += dy[i] / pulls[i].to_f64()
+            }
+        }
+        round += 1
+    }
+    circles
+}
+
+priv fn find_index(list: Vec<(str, u64)>, id: str) -> u64 {
+    for x in list { if x.0 == id { return x.1 } }
+    std.u64.MAX
+}
+
+// ---- region outline ----
+
+@derive(Copy)
+struct Corner {
+    x: f64,
+    y: f64,
+    a: u64,
+    b: u64,
+}
+
+priv fn whole_circle(c: Circle) -> Vec<scene.Seg> {
+    [
+        .Move { x: c.x - c.r, y: c.y },
+        .Arc { rx: c.r, ry: c.r, large: true, sweep: true, x: c.x + c.r, y: c.y },
+        .Arc { rx: c.r, ry: c.r, large: true, sweep: true, x: c.x - c.r, y: c.y },
+        .Close,
+    ]
+}
+
+priv fn region_path(all: Vec<Circle>, inside: Vec<u64>) -> Vec<scene.Seg> {
+    let cs: Vec<Circle> = []
+    for i in inside { let x = all[i]; cs.push(Circle { id: x.id.clone(), x: x.x, y: x.y, r: x.r }) }
+    if cs.len() == 1 { return whole_circle(cs[0]) }
+    if cs.is_empty() { return [] }
+    let corners: Vec<Corner> = []
+    let i: u64 = 0
+    while i < cs.len() {
+        let j = i + 1
+        while j < cs.len() {
+            let a = cs[i]
+            let b = cs[j]
+            let d = std.f64.hypot(b.x - a.x, b.y - a.y)
+            if !(d >= a.r + b.r) && !(d <= std.f64.abs(a.r - b.r)) && d != 0.0 {
+                let along = (a.r * a.r - b.r * b.r + d * d) / (2.0 * d)
+                let up = std.f64.sqrt(std.f64.max(a.r * a.r - along * along, 0.0))
+                let mx = a.x + ((b.x - a.x) * along) / d
+                let my = a.y + ((b.y - a.y) * along) / d
+                for sign in [1.0f64, -1.0f64] {
+                    let x = mx + (sign * up * (b.y - a.y)) / d
+                    let y = my - (sign * up * (b.x - a.x)) / d
+                    let ok = for k in 0..cs.len() {
+                        if k == i || k == j { continue }
+                        if std.f64.hypot(x - cs[k].x, y - cs[k].y) > cs[k].r * 1.000000001 { break false }
+                    } else { true }
+                    if ok { corners.push(Corner { x, y, a: i, b: j }) }
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if corners.len() < 2 {
+        let smallest: u64 = 0
+        for k in 0..cs.len() { if cs[k].r < cs[smallest].r { smallest = k } }
+        let contained = true
+        for k in 0..cs.len() {
+            if k == smallest { continue }
+            if std.f64.hypot(cs[k].x - cs[smallest].x, cs[k].y - cs[smallest].y) + cs[smallest].r > cs[k].r * 1.000000001 {
+                contained = false
+            }
+        }
+        if contained { return whole_circle(cs[smallest]) }
+        return []
+    }
+    let cx = 0.0
+    let cy = 0.0
+    for p in corners { cx += p.x / corners.len().to_f64(); cy += p.y / corners.len().to_f64() }
+    let sorted: Vec<Corner> = []
+    for p in corners {
+        let ang = std.f64.atan2(p.y - cy, p.x - cx)
+        let pos = sorted.len()
+        let at = pos
+        while at > 0 {
+            let prev = sorted[at - 1]
+            let pa = std.f64.atan2(prev.y - cy, prev.x - cx)
+            if pa > ang { at -= 1 } else { break }
+        }
+        sorted.push(p)
+        let k = pos
+        while k > at { sorted[k] = sorted[k - 1]; k -= 1 }
+        sorted[at] = p
+    }
+    let segs: Vec<scene.Seg> = [.Move { x: sorted[0].x, y: sorted[0].y }]
+    let ci: u64 = 0
+    while ci < sorted.len() {
+        let from = sorted[ci]
+        let to = sorted[(ci + 1) % sorted.len()]
+        let best_arc: Option<u64> = .None
+        let best_large = false
+        let narrowest = 1e300
+        for cidx in [from.a, from.b] {
+            if cidx != to.a && cidx != to.b { continue }
+            let c = cs[cidx]
+            let start = std.f64.atan2(from.y - c.y, from.x - c.x)
+            let sweep = std.f64.atan2(to.y - c.y, to.x - c.x) - start
+            if sweep <= 0.0 { sweep += std.f64.TAU }
+            let mid = start + sweep / 2.0
+            let (sn, cs_) = std.f64.sin_cos(mid)
+            let mx = c.x + c.r * cs_
+            let my = c.y + c.r * sn
+            let width = std.f64.hypot(mx - (from.x + to.x) / 2.0, my - (from.y + to.y) / 2.0)
+            if width < narrowest {
+                narrowest = width
+                best_arc = .Some(cidx)
+                best_large = sweep > std.f64.PI
+            }
+        }
+        if best_arc is .Some(cidx) {
+            let c = cs[cidx]
+            segs.push(.Arc { rx: c.r, ry: c.r, large: best_large, sweep: true, x: to.x, y: to.y })
+        } else {
+            segs.push(.Line { x: to.x, y: to.y })
+        }
+        ci += 1
+    }
+    segs.push(.Close)
+    segs
+}
+
+// ---- drawing ----
+
+struct Line {
+    id: Option<str>,
+    raw: str,
+    size: f64,
+    bold: bool,
+    italic: bool,
+    label: scene.Label,
+}
+
+struct Region {
+    sets: Vec<str>,
+    inside: Vec<u64>,
+    spot: Spot,
+    lines: Vec<Line>,
+    style: Style,
+    across: bool,
+}
+
+priv fn fit_wrapped<M: scene.Measure>(raw: str, font: scene.Font, room: f64, m: M) -> scene.Label {
+    if raw.is_empty() { return scene.Label {} }
+    let safe = std.f64.max(room, 8.0)
+    let l = scene.layout(raw, font, .Some(safe), false, m)
+    if l.width > safe { scene.shorten(l, safe, m) } else { l }
+}
+
+pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let size = options.font_size
+    let small = std.f64.round(size * 0.875)
+    let tiny = std.f64.round(size * 0.8125)
+    let pad = options.padding
+
+    let circles = layout_circles(model.subsets)
+    let index: Vec<(str, u64)> = []
+    for i in 0..circles.len() { index.push((circles[i].id.clone(), i)) }
+    let neighbors: Vec<Vec<u64>> = []
+    for _ in 0..circles.len() { neighbors.push([]) }
+    for a in 0..circles.len() {
+        let b = a + 1
+        while b < circles.len() {
+            if std.f64.hypot(circles[a].x - circles[b].x, circles[a].y - circles[b].y) < circles[a].r + circles[b].r {
+                neighbors[a].push(b)
+                neighbors[b].push(a)
+            }
+            b += 1
+        }
+    }
+    // Stated regions: a later statement about the same sets replaces an earlier one in place.
+    let stated: Vec<Subset> = []
+    for sub in model.subsets {
+        let found = for k in 0..stated.len() {
+            if same_targets(stated[k].sets, sub.sets) {
+                stated[k] = sub.clone()
+                break true
+            }
+        } else { false }
+        if !found { stated.push(sub.clone()) }
+    }
+    let regions: Vec<Region> = []
+    for sub in stated {
+        let sets = sub.sets.clone()
+        let inside: Vec<u64> = []
+        for id in sets {
+            let idx = find_index(index, id)
+            if idx != std.u64.MAX && !inside.contains(idx) { inside.push(idx) }
+        }
+        if inside.is_empty() { continue }
+        let smallest = inside[0]
+        for i in inside { if circles[i].r < circles[smallest].r { smallest = i } }
+        let style = style_for(model, sets)
+        let text: Option<str> = match sub.label {
+            .Some(l) => if l.is_empty() { .None } else { .Some(l.clone()) },
+            .None => if sets.len() == 1 { .Some(sets[0].clone()) } else { .None },
+        }
+        let others: Vec<u64> = []
+        for j in neighbors[smallest] { if !inside.contains(j) { others.push(j) } }
+        let spot = findSpot(circles, inside, others)
+        let across = false
+        if !others.is_empty() && spot.margin < circles[smallest].r * 0.2 {
+            across = true
+            spot = findSpot(circles, inside, Vec.new())
+        }
+        let lines: Vec<Line> = []
+        if text is .Some(raw) {
+            let fs = if sets.len() == 1 { size } else { small }
+            let base_font = scene.Font { size: fs, bold: style.bold, italic: style.italic }
+            let lab = scene.layout(raw.clone(), base_font, .None, false, m)
+            lines.push(Line { id: .None, raw, size: fs, bold: style.bold, italic: style.italic, label: lab })
+        }
+        regions.push(Region { sets, inside, spot, lines, style, across })
+    }
+    // Text nodes attach to the region for their sets.
+    for node in model.text_nodes {
+        let key = key_of(node.sets)
+        let raw = if node.label is .Some(l) { l.clone() } else { node.id.clone() }
+        if raw.is_empty() { continue }
+        let tstyle = style_for(model, [node.id.clone()])
+        let fs = tstyle.font_size ?? tiny
+        let font = scene.Font { size: fs, bold: tstyle.bold, italic: tstyle.italic }
+        let lab = scene.layout(raw.clone(), font, .None, false, m)
+        for k in 0..regions.len() {
+            if key_of(regions[k].sets.clone()) == key {
+                regions[k].lines.push(Line { id: .Some(node.id.clone()), raw: raw.clone(), size: fs, bold: tstyle.bold, italic: tstyle.italic, label: lab })
+                break
+            }
+        }
+    }
+    // Scale circles to the base radius and grow to make room for labels.
+    let largest = 0.0
+    for c in circles { if c.r > largest { largest = c.r } }
+    let scale = if largest > 0.0 { RADIUS / largest } else { 1.0 }
+    let growth = 1.0
+    for reg in regions {
+        if reg.spot.margin <= 0.0 { continue }
+        let width = 0.0
+        let height = 0.0
+        for ln in reg.lines {
+            width = std.f64.max(width, ln.label.width)
+            height += ln.label.height
+        }
+        let need = std.f64.hypot(width, height) / 2.0 + 4.0
+        let g = std.f64.min(need / (reg.spot.margin * scale), MAX_GROWTH)
+        if g > growth { growth = g }
+    }
+    scale *= growth
+    // Wrap lines that are wider than the room their region now has.
+    for k in 0..regions.len() {
+        let room = std.f64.max(regions[k].spot.margin * scale * 1.8, 72.0)
+        for li in 0..regions[k].lines.len() {
+            let ln = regions[k].lines[li]
+            if ln.label.width > room {
+                let font = scene.Font { size: ln.size, bold: ln.bold, italic: ln.italic }
+                let wrapped = fit_wrapped(ln.raw.clone(), font, room, m)
+                regions[k].lines[li].label = wrapped
+            }
+        }
+    }
+    let min_x = 1e300
+    let min_y = 1e300
+    let max_x = -1e300
+    let max_y = -1e300
+    for c in circles {
+        min_x = std.f64.min(min_x, (c.x - c.r) * scale)
+        min_y = std.f64.min(min_y, (c.y - c.r) * scale)
+        max_x = std.f64.max(max_x, (c.x + c.r) * scale)
+        max_y = std.f64.max(max_y, (c.y + c.r) * scale)
+    }
+    for reg in regions {
+        let wide = 0.0
+        let tall = 0.0
+        for ln in reg.lines {
+            wide = std.f64.max(wide, ln.label.width)
+            tall += ln.label.height
+        }
+        min_x = std.f64.min(min_x, reg.spot.x * scale - wide / 2.0)
+        max_x = std.f64.max(max_x, reg.spot.x * scale + wide / 2.0)
+        min_y = std.f64.min(min_y, reg.spot.y * scale - tall / 2.0)
+        max_y = std.f64.max(max_y, reg.spot.y * scale + tall / 2.0)
+    }
+    if circles.is_empty() && regions.is_empty() { min_x = 0.0; min_y = 0.0; max_x = 0.0; max_y = 0.0 }
+    if min_x > max_x { min_x = 0.0; min_y = 0.0; max_x = 0.0; max_y = 0.0 }
+    let title_raw = match model.title {
+        .Some(t) => { let n = normalize_text(t); n },
+        .None => "",
+    }
+    let title_font = scene.Font { size, bold: true }
+    let title = if title_raw.is_empty() { scene.Label {} } else { scene.layout(title_raw.clone(), title_font, .None, false, m) }
+    let title_h = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let inner = std.f64.max(max_x - min_x, title.width)
+    let ox = pad + (inner - (max_x - min_x)) / 2.0 - min_x
+    let oy = pad + title_h - min_y
+    let width = std.f64.ceil(inner + 2.0 * pad)
+    let height = std.f64.ceil(max_y - min_y + title_h + 2.0 * pad)
+    let name: Option<str> = if title.height > 0.0 { .Some(scene.decode_entities(title_raw)) } else { .None }
+    let s = scene.Scene { kind: "venn", width, height, title: name, descr: .None }
+    if title.height > 0.0 {
+        s.open(scene.Group { class: "title" })
+        scene.put(mut s, title, width / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+        s.close()
+    }
+    let pal = palette_list(src)
+    // Circles.
+    s.open(scene.Group { class: "venn-sets" })
+    for i in 0..circles.len() {
+        let c = circles[i]
+        let st = style_for(model, [c.id.clone()])
+        let cx = c.x * scale + ox
+        let cy = c.y * scale + oy
+        let r = c.r * scale
+        let base_rgba = series_rgba(pal, i)
+        let fill: scene.Paint = if st.fill is .Some(col) {
+            if col == 0 { .None } else { .Fixed(with_alpha(col, st.fill_opacity ?? 0.2)) }
+        } else if pal.is_empty() {
+            .Tint(i.to_u32())
+        } else {
+            .Fixed(with_alpha(base_rgba, st.fill_opacity ?? 0.2))
+        }
+        let stroke: scene.Paint = if st.stroke is .Some(col) {
+            if col == 0 { .None } else { .Fixed(col) }
+        } else { series_paint(pal, i) }
+        let sw = st.stroke_width ?? 1.0
+        s.open(scene.Group { class: "venn-set", id: c.id.clone() })
+        s.shape(scene.Shape { geom: .Ellipse { cx, cy, rx: r, ry: r }, fill, stroke, width: sw })
+        s.close()
+    }
+    s.close()
+    // Overlap outlines for styled overlaps.
+    s.open(scene.Group { class: "venn-overlaps" })
+    let placed: Vec<Circle> = []
+    for i in 0..circles.len() {
+        let c = circles[i]
+        placed.push(Circle { id: c.id.clone(), x: c.x * scale + ox, y: c.y * scale + oy, r: c.r * scale })
+    }
+    for reg in regions {
+        if reg.sets.len() <= 1 { continue }
+        let has_shape = reg.style.fill is .Some(_) || reg.style.stroke is .Some(_)
+        if !has_shape { continue }
+        let segs = region_path(placed, reg.inside)
+        if segs.is_empty() { continue }
+        let fill: scene.Paint = if reg.style.fill is .Some(col) {
+            if col == 0 { .None } else { .Fixed(with_alpha(col, reg.style.fill_opacity ?? 1.0)) }
+        } else { .None }
+        let stroke: scene.Paint = if reg.style.stroke is .Some(col) {
+            if col == 0 { .None } else { .Fixed(col) }
+        } else { .None }
+        if fill == .None && stroke == .None { continue }
+        s.open(scene.Group { class: "venn-overlap", id: std.text.join(reg.sets, "|") })
+        s.shape(scene.Shape { geom: .Path { segs }, fill, stroke, width: reg.style.stroke_width ?? 1.0 })
+        s.close()
+    }
+    s.close()
+    // Labels.
+    s.open(scene.Group { class: "venn-labels" })
+    for reg in regions {
+        let total = 0.0
+        let wide = 0.0
+        for ln in reg.lines {
+            total += ln.label.height
+            wide = std.f64.max(wide, ln.label.width)
+        }
+        if total <= 0.0 { continue }
+        let cx = reg.spot.x * scale + ox
+        let top = reg.spot.y * scale + oy - total / 2.0
+        let bounds = scene.Rect { x: cx - wide / 2.0 - 1.0, y: top - 1.0, w: wide + 2.0, h: total + 2.0 }
+        s.open(scene.Group { role: .Label, class: "venn-region", id: std.text.join(reg.sets, "|"), bounds: .Some(bounds) })
+        for ln in reg.lines {
+            let cy = top + ln.label.height / 2.0
+            let paint: scene.Paint = if ln.id is .Some(id) {
+                let ts = style_for(model, [id.clone()])
+                if ts.color is .Some(c) {
+                    if c == 0 { .Muted } else { .Fixed(c) }
+                } else if ts.fill is .Some(c) && c != 0 { ink_on(c) } else { .Muted }
+            } else if reg.style.color is .Some(c) {
+                if c == 0 { .Ink } else { .Fixed(c) }
+            } else if reg.style.fill is .Some(c) && c != 0 {
+                ink_on(c)
+            } else { .Ink }
+            if ln.label.height > 0.0 {
+                scene.put(mut s, ln.label, cx, cy, .Middle, paint)
+            }
+            top += ln.label.height
+        }
+        s.close()
+    }
+    s.close()
+    s
+}

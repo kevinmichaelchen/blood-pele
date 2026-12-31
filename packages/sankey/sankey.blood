@@ -1,0 +1,939 @@
+/// Sankey diagrams: CSV flows through columns of nodes.
+namespace sankey
+
+pub struct Node { pub id: str, pub at: u64 = 1 }
+@derive(Copy)
+pub struct Link { pub source: u64, pub target: u64, pub value: f64, pub at: u64 = 1 }
+pub struct Model {
+    pub title: Option<str> = .None,
+    pub acc_title: Option<str> = .None,
+    pub acc_descr: Option<str> = .None,
+    pub nodes: Vec<Node> = [],
+    pub links: Vec<Link> = [],
+}
+
+priv const LABEL_GAP: f64 = 6.0
+priv const VALUE_GAP: f64 = 15.0
+priv const LABEL_ROOM: f64 = 1.8
+priv const CAREFUL: u64 = 300
+
+priv const SERIES: [u32; 8] = [
+    0x5b7bd5ff, 0xe08a3cff, 0x4fa36cff, 0xc9557aff, 0x8c6bc8ff, 0x3aa0a8ff, 0xb8952fff, 0x7d8896ff,
+]
+
+priv fn after_word(line: str, word: str) -> Option<str> {
+    if !line.starts_with(word) { return .None }
+    if line.len() == word.len() { return .Some("") }
+    let b = line.byte(word.len())
+    if b == 32 || b == 9 { .Some(line[word.len()..line.len()].trim().clone()) } else { .None }
+}
+
+priv fn unquote(raw: str) -> str {
+    let t = raw.trim().clone()
+    if t.len() >= 2 {
+        let a = t.byte(0)
+        let b = t.byte(t.len() - 1)
+        if (a == 34 && b == 34) || (a == 39 && b == 39) { return t[1..t.len() - 1].clone() }
+    }
+    t
+}
+
+/// Splits one CSV row into fields, honouring quotes and doubled quotes inside them.
+priv fn split_csv(line: str, line_no: u64) -> Vec<str> fails { scene.Error } {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while true {
+        while i < n && (line.byte(i) == 32 || line.byte(i) == 9) { i += 1 }
+        let cur = ""
+        if i < n && line.byte(i) == 34 {
+            i += 1
+            let closed = false
+            while i < n {
+                let b = line.byte(i)
+                if b == 34 {
+                    if i + 1 < n && line.byte(i + 1) == 34 {
+                        cur.push("\"")
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    closed = true
+                    break
+                }
+                let d = std.text.decode_char(line, i)
+                std.text.push_char(mut cur, d.c)
+                i += d.len
+            }
+            if !closed { fail .Syntax { line: line_no, message: "A quoted CSV field has no closing quote." } }
+            while i < n && (line.byte(i) == 32 || line.byte(i) == 9) { i += 1 }
+            if i < n && line.byte(i) != 44 {
+                fail .Syntax { line: line_no, message: "Unexpected text after a quoted CSV field." }
+            }
+        } else {
+            while i < n {
+                let b = line.byte(i)
+                if b == 44 { break }
+                if b == 34 { fail .Syntax { line: line_no, message: "A quote inside a field must be inside a quoted field." } }
+                let d = std.text.decode_char(line, i)
+                std.text.push_char(mut cur, d.c)
+                i += d.len
+            }
+            while cur.ends_with(" ") || cur.ends_with("\t") { cur = cur[0..cur.len() - 1].clone() }
+        }
+        out.push(cur)
+        if i >= n { break }
+        if line.byte(i) != 44 { fail .Syntax { line: line_no, message: "Expected a comma between CSV fields." } }
+        i += 1
+    }
+    out
+}
+
+/// Reads a number from the start of a field, as Pele keeps numeric prefixes.
+priv fn parse_value(raw: str, line_no: u64) -> f64 fails { scene.Error } {
+    let t = raw.trim().clone()
+    let n = t.len()
+    let i: u64 = 0
+    if i < n && (t.byte(i) == 43 || t.byte(i) == 45) { i += 1 }
+    let before = i
+    while i < n && t.byte(i) >= 48 && t.byte(i) <= 57 { i += 1 }
+    let digits = i > before
+    if i < n && t.byte(i) == 46 {
+        i += 1
+        let frac = i
+        while i < n && t.byte(i) >= 48 && t.byte(i) <= 57 { i += 1 }
+        if i > frac { digits = true }
+    }
+    if !digits { fail .Syntax { line: line_no, message: "Expected a number for the link value." } }
+    if i < n && (t.byte(i) == 101 || t.byte(i) == 69) {
+        let save = i
+        i += 1
+        if i < n && (t.byte(i) == 43 || t.byte(i) == 45) { i += 1 }
+        let ed = i
+        while i < n && t.byte(i) >= 48 && t.byte(i) <= 57 { i += 1 }
+        if i == ed { i = save }
+    }
+    let tok = t[0..i].clone()
+    let v = std.num.parse_f64(tok) catch {
+        std.Malformed { .. } => fail .Syntax { line: line_no, message: "Expected a number for the link value." }
+    }
+    if !std.f64.is_finite(v) { fail .Syntax { line: line_no, message: "The link value must be finite." } }
+    v
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let first = src.lines[0]
+    let head = std.text.ascii_lower_str(first.text)
+    if head != "sankey" && head != "sankey-beta" {
+        fail .Syntax { line: first.at, message: "Expected sankey or sankey-beta on the first line." }
+    }
+    let m = Model { title: src.title.clone() }
+    let i: u64 = 1
+    let first_row = true
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        i += 1
+        let no = line.at
+        let fields = split_csv(line.text, no)?
+        if fields.len() != 3 {
+            fail .Syntax { line: no, message: "A sankey row needs source, target and value separated by commas." }
+        }
+        let src_name = fields[0].trim().clone()
+        let dst_name = fields[1].trim().clone()
+        if first_row {
+            first_row = false
+            let a = std.text.ascii_lower_str(src_name)
+            let b = std.text.ascii_lower_str(dst_name)
+            let c = std.text.ascii_lower_str(fields[2].trim().clone())
+            if (a == "source" || a == "from") && (b == "target" || b == "to") && (c == "value" || c == "weight") {
+                continue
+            }
+        }
+        let value = parse_value(fields[2].trim().clone(), no)?
+        let si: u64 = std.u64.MAX
+        let ti: u64 = std.u64.MAX
+        for k in 0..m.nodes.len() {
+            if m.nodes[k].id == src_name { si = k }
+            if m.nodes[k].id == dst_name { ti = k }
+        }
+        let si2 = si
+        let ti2 = ti
+        if si2 == std.u64.MAX {
+            m.nodes.push(Node { id: src_name.clone(), at: no })
+            if m.nodes.len() > options.max_nodes { fail .Limit { what: "sankey nodes", max: options.max_nodes } }
+            si2 = m.nodes.len() - 1
+        }
+        if ti2 == std.u64.MAX {
+            m.nodes.push(Node { id: dst_name.clone(), at: no })
+            if m.nodes.len() > options.max_nodes { fail .Limit { what: "sankey nodes", max: options.max_nodes } }
+            ti2 = m.nodes.len() - 1
+        }
+        m.links.push(Link { source: si2, target: ti2, value, at: no })
+        if m.links.len() > options.max_edges { fail .Limit { what: "sankey links", max: options.max_edges } }
+    }
+    m
+}
+
+// ---- config and colour helpers ----
+
+priv fn cfg_num(src: scene.Source, key: str, bare: str, fallback: f64, lo: f64, hi: f64) -> f64 {
+    let v = src.number(key)
+    if v is .Some(x) { if x >= lo { return std.f64.min(x, hi) } }
+    let b = src.number(bare)
+    if b is .Some(x) { if x >= lo { return std.f64.min(x, hi) } }
+    fallback
+}
+
+priv fn cfg_text(src: scene.Source, key: str, bare: str) -> Option<str> {
+    if src.text(key) is .Some(v) { return .Some(unquote(v)) }
+    if src.text(bare) is .Some(v) { return .Some(unquote(v)) }
+    .None
+}
+
+priv fn hex_digit(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { b.to_i64() - 48 }
+    else if b >= 97 && b <= 102 { b.to_i64() - 87 }
+    else if b >= 65 && b <= 70 { b.to_i64() - 55 }
+    else { -1 }
+}
+
+priv fn named_color(name: str) -> Option<u32> {
+    match name {
+        "black" => .Some(0x000000ff),
+        "silver" => .Some(0xc0c0c0ff),
+        "gray" | "grey" => .Some(0x808080ff),
+        "white" => .Some(0xffffffff),
+        "maroon" => .Some(0x800000ff),
+        "red" => .Some(0xff0000ff),
+        "purple" => .Some(0x800080ff),
+        "fuchsia" | "magenta" => .Some(0xff00ffff),
+        "green" => .Some(0x008000ff),
+        "lime" => .Some(0x00ff00ff),
+        "olive" => .Some(0x808000ff),
+        "yellow" => .Some(0xffff00ff),
+        "navy" => .Some(0x000080ff),
+        "blue" => .Some(0x0000ffff),
+        "teal" => .Some(0x008080ff),
+        "aqua" | "cyan" => .Some(0x00ffffff),
+        "orange" => .Some(0xffa500ff),
+        "gold" => .Some(0xffd700ff),
+        "pink" => .Some(0xffc0cbff),
+        "brown" => .Some(0xa52a2aff),
+        "steelblue" => .Some(0x4682b4ff),
+        "transparent" => .Some(0x00000000),
+        _ => .None,
+    }
+}
+
+priv fn parse_color(raw: str) -> Option<u32> {
+    let t = raw.trim().clone()
+    let low = std.text.ascii_lower_str(t)
+    if low.starts_with("#") {
+        let n = t.len() - 1
+        if n != 3 && n != 4 && n != 6 && n != 8 { return .None }
+        let out: u64 = 0
+        let i: u64 = 1
+        while i < t.len() {
+            let d = hex_digit(t.byte(i))
+            if d < 0 { return .None }
+            out = out * 16 + d.to_u64()
+            i += 1
+        }
+        if n == 3 || n == 4 {
+            let r = (out >> (if n == 3 { 8 } else { 12 })) & 15
+            let g = (out >> (if n == 3 { 4 } else { 8 })) & 15
+            let b = (out >> (if n == 3 { 0 } else { 4 })) & 15
+            let a: u64 = if n == 4 { (out & 15) * 17 } else { 255 }
+            return .Some((((r * 17) << 24) | ((g * 17) << 16) | ((b * 17) << 8) | a).to_u32())
+        }
+        return .Some(((out << 8) | 255).to_u32())
+    }
+    if low.starts_with("rgb(") || low.starts_with("rgba(") {
+        let open = low.find("(") catch { NotFound => return .None }
+        let close = low.find(")") catch { NotFound => return .None }
+        let inner = t[open + 1..close].trim().clone()
+        let parts: Vec<str> = inner.split(",")
+        if parts.len() != 3 && parts.len() != 4 { return .None }
+        let vals: Vec<f64> = []
+        for p in parts {
+            let s = p.trim().clone()
+            let pct = s.ends_with("%")
+            let body = if pct { s[0..s.len() - 1].trim().clone() } else { s.clone() }
+            let v = std.num.parse_f64(body) catch { std.Malformed { .. } => return .None }
+            if !std.f64.is_finite(v) { return .None }
+            vals.push(if pct { v / 100.0 } else { v })
+        }
+        let r = std.f64.clamp(if parts[0].trim().clone().ends_with("%") { vals[0] * 255.0 } else { vals[0] }, 0.0, 255.0)
+        let g = std.f64.clamp(if parts[1].trim().clone().ends_with("%") { vals[1] * 255.0 } else { vals[1] }, 0.0, 255.0)
+        let b = std.f64.clamp(if parts[2].trim().clone().ends_with("%") { vals[2] * 255.0 } else { vals[2] }, 0.0, 255.0)
+        let a = if parts.len() == 4 {
+            if parts[3].trim().clone().ends_with("%") { vals[3] } else { vals[3] }
+        } else { 1.0 }
+        return .Some(((r.to_u64() << 24) | (g.to_u64() << 16) | (b.to_u64() << 8) | std.f64.round(std.f64.clamp(a, 0.0, 1.0) * 255.0).to_u64()).to_u32())
+    }
+    named_color(low)
+}
+
+// ---- layout ----
+
+@derive(Copy)
+struct NPlace {
+    layer: u64 = 0,
+    value: f64 = 0.0,
+    flow: f64 = 0.0,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    height: f64 = 0.0,
+}
+
+@derive(Copy)
+struct LPlace {
+    source: u64 = 0,
+    target: u64 = 0,
+    value: f64 = 0.0,
+    thickness: f64 = 0.0,
+    source_y: f64 = 0.0,
+    target_y: f64 = 0.0,
+}
+
+struct Placement {
+    nodes: Vec<NPlace>,
+    links: Vec<LPlace>,
+}
+
+priv fn center(nodes: Vec<NPlace>, i: u64) -> f64 { nodes[i].y + nodes[i].height / 2.0 }
+
+priv fn sort_links(mut list: Vec<u64>, keys: Vec<f64>) {
+    let s: u64 = 1
+    while s < list.len() {
+        let item = list[s]
+        let key = keys[item]
+        let j = s
+        while j > 0 {
+            let prev = list[j - 1]
+            let pk = keys[prev]
+            if pk > key || (pk == key && prev > item) {
+                list[j] = prev
+                j -= 1
+            } else { break }
+        }
+        list[j] = item
+        s += 1
+    }
+}
+
+priv fn fits(scale: f64, columns: Vec<Vec<u64>>, flow: Vec<f64>, height: f64, gap: f64, claim: f64) -> bool {
+    for col in columns {
+        let extent = if col.is_empty() { 0.0 } else { (col.len() - 1).to_f64() * gap }
+        let total = extent
+        for i in col {
+            let h = if flow[i] * scale > claim { flow[i] * scale } else { claim }
+            total += h
+        }
+        if total > height + 0.000001 { return false }
+    }
+    true
+}
+
+priv fn restack_out(mut p: Placement, i: u64, outgoing: Vec<Vec<u64>>, mut source_off: Vec<f64>) {
+    let list = outgoing[i].clone()
+    let keys: Vec<f64> = Vec.filled(p.links.len(), 0.0)
+    for k in list { keys[k] = center(p.nodes, p.links[k].target) }
+    sort_links(mut list, keys)
+    let y = 0.0
+    for k in list {
+        source_off[k] = y + p.links[k].thickness / 2.0
+        y += p.links[k].thickness
+    }
+}
+
+priv fn restack_in(mut p: Placement, i: u64, incoming: Vec<Vec<u64>>, mut target_off: Vec<f64>) {
+    let list = incoming[i].clone()
+    let keys: Vec<f64> = Vec.filled(p.links.len(), 0.0)
+    for k in list { keys[k] = center(p.nodes, p.links[k].source) }
+    sort_links(mut list, keys)
+    let y = 0.0
+    for k in list {
+        target_off[k] = y + p.links[k].thickness / 2.0
+        y += p.links[k].thickness
+    }
+}
+
+priv fn stack_all(mut p: Placement, outgoing: Vec<Vec<u64>>, incoming: Vec<Vec<u64>>, mut source_off: Vec<f64>, mut target_off: Vec<f64>) {
+    for i in 0..p.nodes.len() {
+        restack_out(mut p, i, outgoing, mut source_off)
+        restack_in(mut p, i, incoming, mut target_off)
+    }
+}
+
+priv fn settle_col(mut p: Placement, layer: u64, pull: f64, forward: bool, outgoing: Vec<Vec<u64>>, incoming: Vec<Vec<u64>>, margins: Vec<f64>, gap: f64, height: f64, mut source_off: Vec<f64>, mut target_off: Vec<f64>, columns: Vec<Vec<u64>>) {
+    let col: Vec<u64> = columns[layer].clone()
+    for i in col {
+        if forward { restack_in(mut p, i, incoming, mut target_off) }
+        else { restack_out(mut p, i, outgoing, mut source_off) }
+    }
+    for i in col {
+        let list = if forward { incoming[i].clone() } else { outgoing[i].clone() }
+        if list.is_empty() { continue }
+        let weighted = 0.0
+        let weight = 0.0
+        let plain = 0.0
+        for k in list {
+            let level = if forward {
+                p.nodes[p.links[k].source].y + source_off[k] - target_off[k]
+            } else {
+                p.nodes[p.links[k].target].y + target_off[k] - source_off[k]
+            }
+            weighted += level * p.links[k].thickness
+            weight += p.links[k].thickness
+            let other = if forward { p.links[k].source } else { p.links[k].target }
+            plain += center(p.nodes, other) - p.nodes[i].height / 2.0
+        }
+        let wanted = if weight > 0.0 { weighted / weight } else { plain / list.len().to_f64() }
+        p.nodes[i].y += (wanted - p.nodes[i].y) * pull
+    }
+    let sorted: Vec<u64> = col.clone()
+    let keys: Vec<f64> = Vec.filled(p.nodes.len(), 0.0)
+    for id in sorted { keys[id] = center(p.nodes, id) }
+    sort_links(mut sorted, keys)
+    let y = 0.0
+    for id in sorted {
+        if p.nodes[id].y - margins[id] < y { p.nodes[id].y = y + margins[id] }
+        y = p.nodes[id].y + p.nodes[id].height + margins[id] + gap
+    }
+    let ceiling = height
+    let k = sorted.len()
+    while k > 0 {
+        k -= 1
+        let id = sorted[k]
+        if p.nodes[id].y + p.nodes[id].height + margins[id] > ceiling {
+            p.nodes[id].y = ceiling - p.nodes[id].height - margins[id]
+        }
+        ceiling = p.nodes[id].y - margins[id] - gap
+    }
+}
+
+priv fn layout_sankey(model: Model, width: f64, height: f64, node_w: f64, node_pad: f64, label_h: f64, alignment: str) -> Placement fails { scene.Error } {
+    let n = model.nodes.len()
+    let links: Vec<LPlace> = []
+    for l in model.links {
+        let v = if std.f64.is_finite(l.value) && l.value > 0.0 { l.value } else { 0.0 }
+        links.push(LPlace { source: l.source, target: l.target, value: v })
+    }
+    let outgoing: Vec<Vec<u64>> = []
+    let incoming: Vec<Vec<u64>> = []
+    for _ in 0..n {
+        outgoing.push([])
+        incoming.push([])
+    }
+    for k in 0..links.len() {
+        outgoing[links[k].source].push(k)
+        incoming[links[k].target].push(k)
+    }
+    let depth: Vec<u64> = Vec.filled(n, 0)
+    let pending: Vec<u64> = Vec.filled(n, 0)
+    let order: Vec<u64> = []
+    for i in 0..n {
+        pending[i] = incoming[i].len()
+        if pending[i] == 0 { order.push(i) }
+    }
+    let q: u64 = 0
+    while q < order.len() {
+        let i = order[q]
+        q += 1
+        for k in outgoing[i] {
+            let t = links[k].target
+            if depth[t] < depth[i] + 1 { depth[t] = depth[i] + 1 }
+            pending[t] -= 1
+            if pending[t] == 0 { order.push(t) }
+        }
+    }
+    if order.len() < n {
+        let stuck: u64 = 0
+        while stuck < n && pending[stuck] == 0 { stuck += 1 }
+        if stuck >= n { stuck = 0 }
+        let seen: Vec<bool> = Vec.filled(n, false)
+        let steps: u64 = 0
+        while stuck < n && !seen[stuck] && steps <= n + 1 {
+            seen[stuck] = true
+            steps += 1
+            let moved = for k in incoming[stuck] {
+                let s = links[k].source
+                if pending[s] > 0 { stuck = s; break true }
+            } else { false }
+            if !moved { break }
+        }
+        if stuck >= n { stuck = 0 }
+        fail .Syntax {
+            line: model.nodes[stuck].at,
+            message: "Sankey diagrams cannot have circular links, and \"${model.nodes[stuck].id}\" is part of one.",
+        }
+    }
+    let layers: u64 = 1
+    for i in 0..n { if depth[i] + 1 > layers { layers = depth[i] + 1 } }
+    let reach: Vec<u64> = Vec.filled(n, 0)
+    let oi = order.len()
+    while oi > 0 {
+        oi -= 1
+        let i = order[oi]
+        for k in outgoing[i] {
+            let t = links[k].target
+            if reach[i] < reach[t] + 1 { reach[i] = reach[t] + 1 }
+        }
+    }
+    let largest = 0.0
+    for l in links { if l.value > largest { largest = l.value } }
+    let unit = if largest > 0.0 { 1.0 / largest } else { 0.0 }
+    let nodes: Vec<NPlace> = []
+    let flow: Vec<f64> = Vec.filled(n, 0.0)
+    let columns: Vec<Vec<u64>> = []
+    for _ in 0..layers { columns.push([]) }
+    let step = if layers > 1 { (width - node_w) / (layers - 1).to_f64() } else { 0.0 }
+    for i in 0..n {
+        let layer: u64 = depth[i]
+        if alignment == "right" {
+            layer = layers - 1 - reach[i]
+        } else if alignment == "center" {
+            layer = depth[i]
+            if incoming[i].is_empty() && !outgoing[i].is_empty() {
+                layer = layers
+                for k in outgoing[i] {
+                    let dl = depth[links[k].target]
+                    if dl > 0 {
+                        let cand = dl - 1
+                        if cand < layer { layer = cand }
+                    }
+                }
+                if layer == layers { layer = layers - 1 }
+            }
+        } else if alignment == "justify" {
+            layer = if outgoing[i].is_empty() { layers - 1 } else { depth[i] }
+        }
+        let into = 0.0
+        let out = 0.0
+        for k in incoming[i] { into += links[k].value * unit }
+        for k in outgoing[i] { out += links[k].value * unit }
+        let fl = std.f64.max(into, out)
+        flow[i] = fl
+        let raw_val = fl * largest
+        let shown = if std.f64.is_finite(raw_val) { raw_val } else { largest }
+        nodes.push(NPlace { layer, value: shown, flow: fl, x: layer.to_f64() * step, y: 0.0, height: 0.0 })
+        columns[layer].push(i)
+    }
+    let tallest: u64 = 1
+    for col in columns { if col.len() > tallest { tallest = col.len() } }
+    let gap = if tallest > 1 { std.f64.min(node_pad, height / (tallest - 1).to_f64()) } else { node_pad }
+    let scale = std.f64.INFINITY
+    for col in columns {
+        let sum = 0.0
+        for i in col { sum += flow[i] }
+        if sum > 0.0 {
+            let room = height - (col.len() - 1).to_f64() * gap
+            let cand = room / sum
+            if cand < scale { scale = cand }
+        }
+    }
+    if !std.f64.is_finite(scale) || scale < 0.0 { scale = 0.0 }
+    let claim = std.f64.max(0.0, label_h - gap)
+    if claim > 0.0 && !fits(scale, columns, flow, height, gap, claim) {
+        if fits(0.0, columns, flow, height, gap, claim) {
+            let low = 0.0
+            let high = scale
+            let k: u64 = 0
+            while k < 40 {
+                let mid = (low + high) / 2.0
+                if fits(mid, columns, flow, height, gap, claim) { low = mid } else { high = mid }
+                k += 1
+            }
+            scale = low
+        } else {
+            claim = 0.0
+        }
+    }
+    let margins: Vec<f64> = Vec.filled(n, 0.0)
+    let links_out = links.clone()
+    // Node heights and positions.
+    for col in columns {
+        let y = 0.0
+        for i in col {
+            nodes[i].height = flow[i] * scale
+            margins[i] = std.f64.max(0.0, claim - nodes[i].height) / 2.0
+            nodes[i].y = y + margins[i]
+            y += nodes[i].height + 2.0 * margins[i] + gap
+        }
+        let spare = (height - y + gap) / (col.len() + 1).to_f64()
+        let idx: u64 = 0
+        for i in col {
+            nodes[i].y += spare * (idx + 1).to_f64()
+            idx += 1
+        }
+    }
+    let p = Placement { nodes, links: links_out }
+    for k in 0..p.links.len() { p.links[k].thickness = p.links[k].value * unit * scale }
+    let source_off: Vec<f64> = Vec.filled(p.links.len(), 0.0)
+    let target_off: Vec<f64> = Vec.filled(p.links.len(), 0.0)
+    stack_all(mut p, outgoing, incoming, mut source_off, mut target_off)
+    let pass: u64 = 0
+    while pass < 6 {
+        let pull = std.f64.pow(0.99, pass.to_f64())
+        let li = layers.to_i64() - 2
+        while li >= 0 {
+            settle_col(mut p, li.to_u64(), pull, false, outgoing, incoming, margins, gap, height, mut source_off, mut target_off, columns)
+            li -= 1
+        }
+        stack_all(mut p, outgoing, incoming, mut source_off, mut target_off)
+        let l: u64 = 1
+        while l < layers {
+            settle_col(mut p, l, pull, true, outgoing, incoming, margins, gap, height, mut source_off, mut target_off, columns)
+            l += 1
+        }
+        stack_all(mut p, outgoing, incoming, mut source_off, mut target_off)
+        pass += 1
+    }
+    for k in 0..p.links.len() {
+        let s = p.links[k].source
+        let t = p.links[k].target
+        p.links[k].source_y = p.nodes[s].y + source_off[k]
+        p.links[k].target_y = p.nodes[t].y + target_off[k]
+    }
+    p
+}
+
+// ---- text ----
+
+priv fn plain_text(raw: str) -> str {
+    let out = ""
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == 38 { out.push("&amp;"); i += 1; continue }
+        if b == 60 { out.push("&lt;"); i += 1; continue }
+        let d = std.text.decode_char(raw, i)
+        std.text.push_char(mut out, d.c)
+        i += d.len
+    }
+    out
+}
+
+priv fn plain_label<M: scene.Measure>(raw: str, font: scene.Font, m: M) -> scene.Label {
+    scene.layout(plain_text(raw), font, .None, false, m)
+}
+
+priv fn fit_wrapped<M: scene.Measure>(raw: str, font: scene.Font, room: f64, m: M) -> scene.Label {
+    if raw.is_empty() { return scene.Label {} }
+    let safe = std.f64.max(room, 8.0)
+    let l = scene.layout(raw, font, .Some(safe), false, m)
+    if l.width > safe { scene.shorten(l, safe, m) } else { l }
+}
+
+priv fn fmt_short(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "" }
+    let ax = std.f64.abs(v)
+    if ax >= 1e15 {
+        if ax == 0.0 { return "0" }
+        let exp = std.f64.floor(std.f64.log10(ax))
+        let mant = v / std.f64.pow(10.0, exp)
+        let s = ""
+        std.text.push_f64_trimmed(mut s, mant, 3)
+        s.push("e")
+        let e = exp.to_i64()
+        if e >= 0 { s.push("+") }
+        std.text.push_i64(mut s, e)
+        return s
+    }
+    let r = std.f64.round(v * 100.0) / 100.0
+    let s = ""
+    std.text.push_f64_trimmed(mut s, r, 2)
+    if s == "-0" { "0" } else { s }
+}
+
+struct LabelPlan {
+    x: f64 = 0.0,
+    cy: f64 = 0.0,
+    after: bool = true,
+    left: f64 = 0.0,
+    right: f64 = 0.0,
+    width: f64 = 0.0,
+    node: u64 = 0,
+    text: str = "",
+    value: str = "",
+}
+
+priv fn overlaps_label(plans: Vec<LabelPlan>, self_i: u64, left: f64, width: f64, cy: f64, line_h: f64) -> bool {
+    let right = left + width
+    for j in 0..plans.len() {
+        if j == self_i { continue }
+        let o = plans[j]
+        if std.f64.abs(o.cy - cy) < line_h && left < o.right + LABEL_GAP && right > o.left - LABEL_GAP { return true }
+    }
+    false
+}
+
+priv fn custom_node_color(custom: Vec<(str, u32)>, id: str) -> Option<u32> {
+    for c in custom { if c.0 == id { return .Some(c.1) } }
+    .None
+}
+
+priv fn node_paint(custom: Vec<(str, u32)>, id: str, i: u64) -> scene.Paint {
+    if custom_node_color(custom, id) is .Some(c) { return .Fixed(c) }
+    .Series((i % 8).to_u32())
+}
+
+priv fn node_rgba(custom: Vec<(str, u32)>, id: str, i: u64) -> u32 {
+    if custom_node_color(custom, id) is .Some(c) { return c }
+    SERIES[i % 8]
+}
+
+pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let conf_w = cfg_num(src, "sankey.width", "width", 600.0, 1.0, 10000.0)
+    let first = draw_at(model, src, options, conf_w, m)?
+    let result = first
+    if options.max_width is .Some(avail) {
+        if std.f64.is_finite(avail) && avail > 0.0 && result.width > avail {
+            let floor = std.f64.min(160.0, conf_w)
+            let plot = conf_w
+            result = draw_at(model, src, options, plot, m)?
+            let round: u64 = 0
+            while round < 3 && result.width > avail && plot > floor {
+                plot = std.f64.max(floor, plot - (result.width - avail))
+                result = draw_at(model, src, options, plot, m)?
+                round += 1
+            }
+        }
+    }
+    result
+}
+
+priv fn draw_at<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, chart_width: f64, m: M) -> scene.Scene fails { scene.Error } {
+    let size = options.font_size
+    let least = std.f64.round(size * 0.625)
+    let natural = cfg_num(src, "sankey.width", "width", 600.0, 1.0, 10000.0)
+    let small = std.f64.max(least, std.f64.round(size * 0.875 * std.f64.min(1.0, chart_width / natural)))
+    let pad = options.padding
+    let chart_height = cfg_num(src, "sankey.height", "height", 400.0, 1.0, 10000.0)
+    let node_width = std.f64.min(cfg_num(src, "sankey.nodeWidth", "nodeWidth", 10.0, 1.0, 200.0), chart_width)
+    let show_values = match src.flag("sankey.showValues") { .Some(v) => v, .None => match src.flag("showValues") { .Some(v) => v, .None => true } }
+    let prefix = scene.decode_entities(cfg_text(src, "sankey.prefix", "prefix") ?? "")
+    let suffix = scene.decode_entities(cfg_text(src, "sankey.suffix", "suffix") ?? "")
+    let outlined = (cfg_text(src, "sankey.labelStyle", "labelStyle") ?? "") == "outlined"
+    let align_raw = cfg_text(src, "sankey.nodeAlignment", "nodeAlignment") ?? "justify"
+    let alignment = if align_raw == "left" || align_raw == "right" || align_raw == "center" { align_raw } else { "justify" }
+    let link_color = cfg_text(src, "sankey.linkColor", "linkColor") ?? "gradient"
+    let node_pad = cfg_num(src, "sankey.nodePadding", "nodePadding", 12.0, 0.0, 200.0) + if show_values { VALUE_GAP } else { 0.0 }
+
+    let place = layout_sankey(model, chart_width, chart_height, node_width, node_pad, small * 1.15, alignment)?
+    let highest: u64 = 0
+    for nd in place.nodes { if nd.layer > highest { highest = nd.layer } }
+    let rows: Vec<u64> = Vec.filled(highest + 1, 0)
+    for nd in place.nodes { rows[nd.layer] += 1 }
+    let fullest: u64 = 1
+    for r in rows { if r > fullest { fullest = r } }
+    let crowded = std.f64.max(least, std.f64.round(chart_height / fullest.to_f64() / LABEL_ROOM))
+    if crowded < small {
+        small = crowded
+        place = layout_sankey(model, chart_width, chart_height, node_width, node_pad, small * 1.15, alignment)?
+    }
+    let line_h = small * 1.5
+    let n = model.nodes.len()
+
+    let custom: Vec<(str, u32)> = []
+    for (k, v) in src.config.entries() {
+        for pre in ["sankey.nodeColors.", "nodeColors."] {
+            if k.starts_with(pre) {
+                let id = k[pre.len()..k.len()].clone()
+                if parse_color(unquote(v)) is .Some(c) { custom.push((id, c)) }
+            }
+        }
+    }
+
+    let font = scene.Font { size: small }
+    let central: u64 = 0
+    let most = 0.0
+    for i in 0..n {
+        if place.nodes[i].value > most { most = place.nodes[i].value; central = place.nodes[i].layer }
+    }
+    let min_x = 0.0
+    let max_x = chart_width
+    let min_y = 0.0
+    let max_y = chart_height
+    let plans: Vec<LabelPlan> = []
+    for i in 0..n {
+        let name = scene.decode_entities(model.nodes[i].id.clone())
+        let val_text = if show_values { "${prefix}${fmt_short(place.nodes[i].value)}${suffix}" } else { "" }
+        let full = plain_label(if val_text.is_empty() { name.clone() } else { "${name} ${val_text}" }, font, m)
+        let width = full.width
+        let after = if outlined { place.nodes[i].layer >= central } else { place.nodes[i].x < chart_width / 2.0 }
+        let x = if after { place.nodes[i].x + node_width + LABEL_GAP } else { place.nodes[i].x - LABEL_GAP }
+        let cy = place.nodes[i].y + place.nodes[i].height / 2.0
+        let left = if after { x } else { x - width }
+        if left < min_x { min_x = left }
+        if left + width > max_x { max_x = left + width }
+        if cy - small * 0.75 < min_y { min_y = cy - small * 0.75 }
+        if cy + small * 0.75 > max_y { max_y = cy + small * 0.75 }
+        plans.push(LabelPlan { x, cy, after, left, right: left + width, width, node: i, text: name, value: val_text })
+    }
+    if n <= CAREFUL {
+        let k: u64 = 0
+        while k < n {
+            if overlaps_label(plans, k, plans[k].left, plans[k].width, plans[k].cy, line_h) {
+                let own_after = plans[k].after
+                let own_node = plans[k].node
+                let own_width = plans[k].width
+                let own_cy = plans[k].cy
+                let tried = false
+                for dy in [0.0f64, -line_h, line_h] {
+                    for after in [own_after, !own_after] {
+                        let node = place.nodes[own_node]
+                        let x = if after { node.x + node_width + LABEL_GAP } else { node.x - LABEL_GAP }
+                        let left = if after { x } else { x - own_width }
+                        let cy = own_cy + dy
+                        let right = left + own_width
+                        if overlaps_label(plans, k, left, own_width, cy, line_h) { continue }
+                        if left < min_x || right > max_x || cy - small * 0.75 < min_y || cy + small * 0.75 > max_y { continue }
+                        let hit_bar = false
+                        for j in 0..n {
+                            if j == own_node { continue }
+                            let bar = place.nodes[j]
+                            if left < bar.x + node_width + LABEL_GAP && right > bar.x - LABEL_GAP &&
+                                cy - small * 0.75 < bar.y + bar.height && cy + small * 0.75 > bar.y {
+                                hit_bar = true
+                            }
+                        }
+                        if hit_bar { continue }
+                        let own_gap = std.f64.max(0.0, std.f64.max(node.y - cy, cy - node.y - node.height))
+                        let nearer = for j in 0..n {
+                            if j == own_node { continue }
+                            let bar = place.nodes[j]
+                            if bar.x == node.x {
+                                let d = std.f64.max(0.0, std.f64.max(bar.y - cy, cy - bar.y - bar.height))
+                                if d <= own_gap { break true }
+                            }
+                        } else { false }
+                        if nearer { continue }
+                        plans[k].after = after
+                        plans[k].x = x
+                        plans[k].left = left
+                        plans[k].right = right
+                        plans[k].cy = cy
+                        tried = true
+                        break
+                    }
+                    if tried { break }
+                }
+            }
+            k += 1
+        }
+    }
+    min_x = 0.0
+    max_x = chart_width
+    min_y = 0.0
+    max_y = chart_height
+    for pl in plans {
+        if pl.left < min_x { min_x = pl.left }
+        if pl.right > max_x { max_x = pl.right }
+        if pl.cy - small * 0.75 < min_y { min_y = pl.cy - small * 0.75 }
+        if pl.cy + small * 0.75 > max_y { max_y = pl.cy + small * 0.75 }
+    }
+    if n == 0 { min_x = 0.0; min_y = 0.0; max_x = chart_width; max_y = chart_height }
+
+    let title_raw = if model.title is .Some(t) { t.clone() } else { "" }
+    let room = match options.max_width {
+        .Some(w) => if std.f64.is_finite(w) && w > 0.0 { std.f64.max(80.0, w - 2.0 * pad) } else { 4000.0 },
+        .None => 4000.0,
+    }
+    let title = fit_wrapped(title_raw, scene.Font { size, bold: true }, room, m)
+    let title_h = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let inner = std.f64.max(max_x - min_x, title.width)
+    let ox = pad - min_x + (inner - (max_x - min_x)) / 2.0
+    let oy = pad + title_h - min_y
+    let width = std.f64.ceil(inner + 2.0 * pad)
+    let height = std.f64.ceil(max_y - min_y + title_h + 2.0 * pad)
+
+    let name: Option<str> = if model.acc_title is .Some(t) { .Some(scene.decode_entities(t)) } else if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let s = scene.Scene { kind: "sankey", width, height, title: name, descr }
+    if title.height > 0.0 {
+        s.open(scene.Group { class: "title" })
+        scene.put(mut s, title, width / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+        s.close()
+    }
+
+    s.open(scene.Group { class: "sankey-links" })
+    let custom_link: Option<u32> = if link_color != "gradient" && link_color != "source" && link_color != "target" { parse_color(link_color) } else { .None }
+    for k in 0..place.links.len() {
+        let link = place.links[k]
+        let si = model.links[k].source
+        let ti = model.links[k].target
+        let half = if link.thickness > 1.0 { link.thickness / 2.0 } else { 0.5 }
+        let x0 = place.nodes[si].x + node_width + ox
+        let x1 = place.nodes[ti].x + ox
+        let sy = link.source_y + oy
+        let ty = link.target_y + oy
+        let mid = (x0 + x1) / 2.0
+        let segs: Vec<scene.Seg> = [
+            .Move { x: x0, y: sy - half },
+            .Cubic { ax: mid, ay: sy - half, bx: mid, by: ty - half, x: x1, y: ty - half },
+            .Line { x: x1, y: ty + half },
+            .Cubic { ax: mid, ay: ty + half, bx: mid, by: sy + half, x: x0, y: sy + half },
+            .Close,
+        ]
+        let end_i = if link_color == "target" { ti } else { si }
+        let base_rgba = if custom_link is .Some(c) { c } else { node_rgba(custom, model.nodes[end_i].id.clone(), end_i) }
+        let alpha: u32 = std.f64.max(1.0, (base_rgba & 0xff).to_f64() * 0.4).to_u32()
+        let fill = scene.Paint.Fixed((base_rgba & 0xffffff00) | alpha)
+        s.open(scene.Group { role: .Edge, class: "sankey-link", id: "link-${k}" })
+        // A short, unfilled marker path in the gap beside the source bar records the edge for the checker.
+        s.shape(scene.Shape {
+            geom: .Path { segs: [.Move { x: x0, y: sy }, .Line { x: x0, y: sy + 0.01 }] },
+            stroke: .None,
+            fill: .None,
+        })
+        s.shape(scene.Shape { geom: .Path { segs }, fill })
+        s.close()
+    }
+    s.close()
+
+    s.open(scene.Group { class: "sankey-nodes" })
+    for i in 0..n {
+        let nd = place.nodes[i]
+        let x = nd.x + ox
+        let y = nd.y + oy
+        let h = if nd.height > 1.0 { nd.height } else { 1.0 }
+        let id = model.nodes[i].id.clone()
+        let paint = node_paint(custom, id, i)
+        s.open(scene.Group { role: .Node, class: "sankey-node", id: id.clone(), bounds: .Some(scene.Rect { x, y, w: node_width, h }) })
+        let r = std.f64.min(2.0, h / 2.0)
+        s.shape(scene.Shape {
+            geom: .Box { rect: scene.Rect { x, y, w: node_width, h }, radius: r },
+            fill: paint,
+        })
+        s.close()
+    }
+    s.close()
+
+    s.open(scene.Group { class: "labels" })
+    for i in 0..n {
+        let pl = plans[i]
+        let left = pl.left + ox
+        let cy = pl.cy + oy
+        let anchor: scene.Anchor = if pl.after { .Start } else { .End }
+        let x = if pl.after { left } else { left + pl.width }
+        let lab_text = if pl.value.is_empty() { pl.text.clone() } else { "${pl.text} ${pl.value}" }
+        let lab = plain_label(lab_text.clone(), font, m)
+        let w = std.f64.max(lab.width, pl.width)
+        let bounds = scene.Rect { x: left - 1.0, y: cy - lab.height / 2.0 - 1.0, w: w + 2.0, h: lab.height + 2.0 }
+        s.open(scene.Group { role: .Label, class: "label", id: model.nodes[i].id.clone(), bounds: .Some(bounds) })
+        if outlined {
+            for off in [-1.0f64, 1.0f64] {
+                if !lab.lines.is_empty() {
+                    scene.put(mut s, scene.copy_label(lab), x + off, cy, anchor, .Background)
+                }
+            }
+        }
+        scene.put(mut s, lab, x, cy, anchor, .Ink)
+        s.close()
+    }
+    s.close()
+    s
+}

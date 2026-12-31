@@ -1,0 +1,293 @@
+namespace sankey
+priv fn drawn_sk<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)?
+}
+
+priv fn drawn(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn_sk(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn has_text(s: scene.Scene, needle: str) -> bool {
+    for item in s.items { if item is .Text(t) && t.text.contains(needle) { return true } }
+    false
+}
+
+priv fn corpus_sankey_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("---\nconfig:\n  sankey:\n    showValues: false\n---\nsankey\n\nAgricultural 'waste',Bio-conversion,124.729\nBio-conversion,Liquid,0.597\nBio-conversion,Losses,26.862\nBio-conversion,Solid,280.322\nBio-conversion,Gas,81.144\nBiofuel imports,Liquid,35\nBiomass imports,Solid,35\nCoal imports,Coal,11.606\nCoal reserves,Coal,63.965\nCoal,Solid,75.571\nDistrict heating,Industry,10.639\nDistrict heating,Heating and cooling - commercial,22.505\nDistrict heating,Heating and cooling - homes,46.184\nElectricity grid,Over generation / exports,104.453\nElectricity grid,Heating and cooling - homes,113.726\nElectricity grid,H2 conversion,27.14\nElectricity grid,Industry,342.165\nElectricity grid,Road transport,37.797\nElectricity grid,Agriculture,4.412\nElectricity grid,Heating and cooling - commercial,40.858\nElectricity grid,Losses,56.691\nElectricity grid,Rail transport,7.863\nElectricity grid,Lighting & appliances - commercial,90.008\nElectricity grid,Lighting & appliances - homes,93.494\nGas imports,Ngas,40.719\nGas reserves,Ngas,82.233\nGas,Heating and cooling - commercial,0.129\nGas,Losses,1.401\nGas,Thermal generation,151.891\nGas,Agriculture,2.096\nGas,Industry,48.58\nGeothermal,Electricity grid,7.013\nH2 conversion,H2,20.897\nH2 conversion,Losses,6.242\nH2,Road transport,20.897\nHydro,Electricity grid,6.995\nLiquid,Industry,121.066\nLiquid,International shipping,128.69\nLiquid,Road transport,135.835\nLiquid,Domestic aviation,14.458\nLiquid,International aviation,206.267\nLiquid,Agriculture,3.64\nLiquid,National navigation,33.218\nLiquid,Rail transport,4.413\nMarine algae,Bio-conversion,4.375\nNgas,Gas,122.952\nNuclear,Thermal generation,839.978\nOil imports,Oil,504.287\nOil reserves,Oil,107.703\nOil,Liquid,611.99\nOther waste,Solid,56.587\nOther waste,Bio-conversion,77.81\nPumped heat,Heating and cooling - homes,193.026\nPumped heat,Heating and cooling - commercial,70.672\nSolar PV,Electricity grid,59.901\nSolar Thermal,Heating and cooling - homes,19.263\nSolar,Solar Thermal,19.263\nSolar,Solar PV,59.901\nSolid,Agriculture,0.882\nSolid,Thermal generation,400.12\nSolid,Industry,46.477\nThermal generation,Electricity grid,525.531\nThermal generation,Losses,787.129\nThermal generation,District heating,79.329\nTidal,Electricity grid,9.452\nUK land based bioenergy,Bio-conversion,182.01\nWave,Electricity grid,19.013\nWind,Electricity grid,289.366\n")
+    out.push("sankey\n\n%% source,target,value\nElectricity grid,Over generation / exports,104.453\nElectricity grid,Heating and cooling - homes,113.726\nElectricity grid,H2 conversion,27.14\n")
+    out.push("sankey\n\nBio-conversion,Losses,26.862\n\nBio-conversion,Solid,280.322\n\nBio-conversion,Gas,81.144\n")
+    out.push("sankey\n\nPumped heat,\"Heating and cooling, homes\",193.026\nPumped heat,\"Heating and cooling, commercial\",70.672\n")
+    out.push("sankey\n\nPumped heat,\"Heating and cooling, \"\"homes\"\"\",193.026\nPumped heat,\"Heating and cooling, \"\"commercial\"\"\",70.672\n")
+    out.push("---\nconfig:\n  sankey:\n    showValues: false\n    labelStyle: outlined\n---\nsankey\n\nElectricity grid,Heating and cooling - homes,113.726\nElectricity grid,Industry,342.165\nElectricity grid,Losses,56.691\n")
+    out.push("---\nconfig:\n  sankey:\n    showValues: false\n    nodeWidth: 15\n    nodePadding: 20\n---\nsankey\n\nElectricity grid,Heating and cooling - homes,113.726\nElectricity grid,Industry,342.165\nElectricity grid,Losses,56.691\n")
+    out.push("---\nconfig:\n  sankey:\n    showValues: false\n    nodeColors:\n      Electricity grid: \"#4e79a7\"\n      Industry: \"#e15759\"\n      Losses: \"#bab0ab\"\n---\nsankey\n\nElectricity grid,Heating and cooling - homes,113.726\nElectricity grid,Industry,342.165\nElectricity grid,Losses,56.691\n")
+    out
+}
+
+test "every sankey corpus example parses, draws and passes the checker" {
+    let inputs = corpus_sankey_inputs()
+    assert inputs.len() == 8
+    for i in 0..inputs.len() {
+        let s = drawn(inputs[i].clone()) catch {
+            e => { dbg("sankey corpus $i failed: ${e.message()}"); assert false; scene.Scene { kind: "sankey", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("sankey corpus $i: ${faults[0]}") }
+        assert faults.is_empty()
+    }
+}
+
+test "CSV quotes, doubled quotes and unicode names are read" {
+    let m = model_of("sankey\nPumped heat,\"Heating and cooling, \"\"homes\"\"\",193.026\nHéros,Δύο,2.5\n")?
+    assert m.nodes.len() == 4
+    assert m.nodes[1].id == "Heating and cooling, \"homes\""
+    assert m.nodes[2].id == "Héros"
+    assert m.links.len() == 2 && m.links[0].value == 193.026
+    let s = drawn("sankey\nPumped heat,\"Heating and cooling, \"\"homes\"\"\",193.026\n")?
+    assert scene.to_svg(s).contains("Heating and cooling, &quot;homes&quot;") || has_text(s, "Heating and cooling")
+    assert scene.check(s).is_empty()
+}
+
+test "link widths and node heights follow the flow values" {
+    let src = scene.read("sankey\nA,B,30\nA,C,10\n")?
+    let model = parse(src)?
+    let lay = layout_sankey(model, 600.0, 400.0, 10.0, 12.0, 10.0, "justify")?
+    assert lay.links.len() == 2
+    let ratio = lay.links[0].thickness / lay.links[1].thickness
+    assert std.f64.abs(ratio - 3.0) < 0.001
+    let hb = lay.nodes[1].height
+    let hc = lay.nodes[2].height
+    assert std.f64.abs(hb / hc - 3.0) < 0.001
+    // Every node stays inside its column height.
+    for i in 0..lay.nodes.len() {
+        assert lay.nodes[i].y >= -0.01
+        assert lay.nodes[i].y + lay.nodes[i].height <= 400.01
+    }
+    let s = drawn("sankey\nA,B,30\nA,C,10\n")?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 2
+    assert count_role(s, .Node) == 3
+}
+
+test "link colour modes and node colours reach the drawing" {
+    let base = "sankey\nA,B,5\n"
+    let source = drawn("---\nconfig:\n  sankey:\n    linkColor: source\n---\n${base}")?
+    assert scene.to_svg(source).contains("#5b7bd566")
+    let target = drawn("---\nconfig:\n  sankey:\n    linkColor: target\n---\n${base}")?
+    assert scene.to_svg(target).contains("#e08a3c66")
+    let custom = drawn("---\nconfig:\n  sankey:\n    linkColor: '#ff0000'\n    nodeColors:\n      A: '#00ff00'\n---\n${base}")?
+    let svg = scene.to_svg(custom)
+    assert svg.contains("#ff000066")
+    assert svg.contains("#00ff00")
+    let grad = drawn(base)?
+    assert !scene.to_svg(grad).contains("linearGradient")
+    assert scene.check(custom).is_empty()
+}
+
+test "node alignment changes where sources and sinks sit" {
+    let text = "sankey\nA,B,5\nB,C,5\nC,D,5\nX,C,2\nP,Q,1\nQ,R,1\nR,S,1\nS,T,1\n"
+    let left = drawn("---\nconfig:\n  sankey:\n    nodeAlignment: left\n---\n${text}")?
+    let right = drawn("---\nconfig:\n  sankey:\n    nodeAlignment: right\n---\n${text}")?
+    let center = drawn("---\nconfig:\n  sankey:\n    nodeAlignment: center\n---\n${text}")?
+    // X feeds C but starts a layer ahead of A under right alignment.
+    let lx = node_x(left, "X")
+    let rx = node_x(right, "X")
+    let ax = node_x(left, "A")
+    assert rx > lx && rx > ax
+    let cx = node_x(center, "X")
+    assert cx < rx && cx > lx
+    assert scene.check(left).is_empty() && scene.check(right).is_empty() && scene.check(center).is_empty()
+}
+
+priv fn node_x(s: scene.Scene, id: str) -> f64 {
+    for item in s.items {
+        if item is .Open(g) && g.role == .Node && g.id == id && g.bounds is .Some(r) { return r.x }
+    }
+    0.0
+}
+
+test "values, prefix, suffix, showValues and outlined labels" {
+    let base = "sankey\nAlpha,Beta,123.456\n"
+    let shown = drawn("---\nconfig:\n  sankey:\n    prefix: '$'\n    suffix: ' kg'\n---\n${base}")?
+    assert has_text(shown, "$123.46kg")
+    let plain = drawn("---\nconfig:\n  sankey:\n    showValues: false\n---\n${base}")?
+    assert !has_text(plain, "123.46")
+    let outlined = drawn("---\nconfig:\n  sankey:\n    showValues: false\n    labelStyle: outlined\n---\n${base}")?
+    let count_plain: u64 = 0
+    let count_out: u64 = 0
+    for item in plain.items { if item is .Text(_) { count_plain += 1 } }
+    for item in outlined.items { if item is .Text(_) { count_out += 1 } }
+    assert count_out > count_plain
+    assert scene.check(outlined).is_empty()
+}
+
+test "Pele issue 157 a CSV header row is skipped" {
+    let header = drawn("sankey-beta\nSource,Target,Value\nA,B,5\n")?
+    let plain = drawn("sankey-beta\nA,B,5\n")?
+    assert header.width == plain.width && header.height == plain.height
+    assert scene.check(header).is_empty()
+}
+
+test "circular flows give a clear error naming a node" {
+    let msg = try { let _ = drawn("sankey\nA,B,1\nB,A,1\n")?; "no error" } catch {
+        scene.Error.Syntax { message, .. } => message,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => "wrong"
+    }
+    assert msg.contains("circular")
+    assert msg.contains("A") || msg.contains("B")
+}
+
+test "broken rows and non-numeric values name their line" {
+    let e1 = try { let _ = model_of("sankey\nA,B\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e1 == 2
+    let e2 = try { let _ = model_of("sankey\nA,B,5\nC,D,Value\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e2 == 3
+    let e3 = try { let _ = model_of("sankey\nA,\"B,5\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e3 == 2
+    let e4 = try { let _ = model_of("sankey\nA,B,NaN\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e4 == 2
+    let e5 = try { let _ = model_of("sankey\nA,B,1e309\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e5 == 2
+}
+
+test "zero, negative and huge values finish with sane drawings" {
+    let zero = drawn("sankey\nA,B,0\n")?
+    assert scene.check(zero).is_empty()
+    let neg = drawn("sankey\nA,B,-5\nB,C,5\n")?
+    assert scene.check(neg).is_empty()
+    let huge = drawn("sankey\nA,B,1e308\nA,C,1e308\n")?
+    let svg = scene.to_svg(huge)
+    assert !svg.contains("NaN") && !svg.contains("inf")
+    assert scene.check(huge).is_empty()
+}
+
+test "max_width narrows the chart and labels stay inside" {
+    let text = "sankey\nAlpha,Beta,5\nBeta,Gamma,3\n"
+    let s = drawn(text, scene.Options { max_width: .Some(220.0) })?
+    assert s.width <= 220.0
+    assert scene.check(s).is_empty()
+    let titled = drawn("---\ntitle: A long title for a narrow sankey\ntitle: A long title for a narrow sankey\n---\n${text}", scene.Options { max_width: .Some(220.0) })?
+    assert titled.width <= 220.0
+    assert scene.check(titled).is_empty()
+}
+
+test "diagram text cannot emit scripts or unsafe colours" {
+    let s = drawn("---\nconfig:\n  sankey:\n    linkColor: 'url(javascript:alert(1))'\n    nodeColors:\n      A: 'expression(1)'\n---\nsankey\n\"<script>alert(1)</script>\",B,5\n")?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<script") && !svg.contains("javascript:") && !svg.contains("url(")
+    assert scene.check(s).is_empty()
+}
+
+test "random valid sankeys parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let names = ["Alpha", "Beta flow", "Node C", "Δ", "Long node name here", "x"]
+    let rounds: u64 = 15
+    let iter: u64 = 0
+    while iter < rounds {
+        let n = random.pick(6) + 2
+        let text = "sankey-beta\n"
+        let edges = random.pick(8) + 1
+        let e: u64 = 0
+        while e < edges {
+            let a = random.pick(n)
+            let b = random.pick(n)
+            if a < b {
+                if a != b {
+                    let val = (random.pick(1000) + 1).to_f64() / 10.0
+                    let na = names[random.pick(names.len())]
+                    let nb = names[random.pick(names.len())]
+                    if random.pick(4) == 0 { text.push("\"${na}, ${a}\",\"${nb}, ${b}\",${val}\n") }
+                    else { text.push("${na} ${a},${nb} ${b},${val}\n") }
+                }
+            }
+            e += 1
+        }
+        if random.pick(6) == 0 { text = "sankey-beta\nSource,Target,Value\n${text["sankey-beta\n".len()..text.len()]}" }
+        let opts_text = match random.pick(5) {
+            0 => "%%{init: {\"sankey\": {\"showValues\": false}}}%%\n",
+            1 => "%%{init: {\"sankey\": {\"nodeAlignment\": \"left\"}}}%%\n",
+            2 => "%%{init: {\"sankey\": {\"linkColor\": \"target\"}}}%%\n",
+            _ => "",
+        }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(260.0 + random.pick(400).to_f64()) }
+        } else { scene.Options {} }
+        let all = "${opts_text}${text}"
+        let s = drawn(all, opts) catch {
+            e2 => { dbg("random sankey failed: ${e2.message()} for $text"); assert false; scene.Scene { kind: "sankey", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("sankey fault: ${faults[0]} for $text") }
+        assert faults.is_empty()
+        match opts.max_width {
+            .Some(mw) => if mw >= 260.0 { assert s.width <= mw },
+            .None => {}
+        }
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {}) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "mutated sankey text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_sankey_inputs()
+    let fragments = ["\"", ",", "\"\"", "\n", "NaN", "1e308", "-1", "%%{init:", "}", "title ", ";", " ", "\\"]
+    let rounds: u64 = 20
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())].clone()
+        let text = base
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(8)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

@@ -1,0 +1,260 @@
+namespace treemap
+
+priv fn drawn_tm<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)
+}
+
+priv fn drawn(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn_tm(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_class(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.class == class { n += 1 } }
+    n
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn box_of(s: scene.Scene, id: str, role: scene.Role) -> Option<scene.Rect> {
+    for item in s.items {
+        if item is .Open(g) && g.id == id && g.role == role && g.bounds is .Some(r) { return .Some(r) }
+    }
+    .None
+}
+
+priv fn texts(s: scene.Scene) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in s.items { if item is .Text(t) { out.push(t.text.clone()) } }
+    out
+}
+
+priv fn has_text(s: scene.Scene, needle: str) -> bool {
+    for item in s.items { if item is .Text(t) && t.text.contains(needle) { return true } }
+    false
+}
+
+priv fn corpus_treemap_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("treemap-beta\n\"Category A\"\n    \"Item A1\": 10\n    \"Item A2\": 20\n\"Category B\"\n    \"Item B1\": 15\n    \"Item B2\": 25\n")
+    out.push("treemap-beta\n\"Products\"\n    \"Electronics\"\n        \"Phones\": 50\n        \"Computers\": 30\n        \"Accessories\": 20\n    \"Clothing\"\n        \"Men's\": 40\n        \"Women's\": 40\n")
+    out.push("treemap-beta\n\"Section 1\"\n    \"Leaf 1.1\": 12\n    \"Section 1.2\":::class1\n      \"Leaf 1.2.1\": 12\n\"Section 2\"\n    \"Leaf 2.1\": 20:::class1\n    \"Leaf 2.2\": 25\n    \"Leaf 2.3\": 12\n\nclassDef class1 fill:red,color:blue,stroke:#FFD600;\n")
+    out.push("treemap-beta\n\"Main\"\n    \"A\": 20\n    \"B\":::important\n        \"B1\": 10\n        \"B2\": 15\n    \"C\": 5\n\nclassDef important fill:#f96,stroke:#333,stroke-width:2px;\n")
+    out.push("---\nconfig:\n    theme: 'forest'\n---\ntreemap-beta\n\"Category A\"\n    \"Item A1\": 10\n    \"Item A2\": 20\n\"Category B\"\n    \"Item B1\": 15\n    \"Item B2\": 25\n")
+    out.push("---\nconfig:\n  treemap:\n    diagramPadding: 200\n---\ntreemap-beta\n\"Category A\"\n    \"Item A1\": 10\n    \"Item A2\": 20\n\"Category B\"\n    \"Item B1\": 15\n    \"Item B2\": 25\n")
+    out.push("---\nconfig:\n  treemap:\n    valueFormat: '$0,0'\n---\ntreemap-beta\n\"Budget\"\n    \"Operations\"\n        \"Salaries\": 700000\n        \"Equipment\": 200000\n        \"Supplies\": 100000\n    \"Marketing\"\n        \"Advertising\": 400000\n        \"Events\": 100000\n")
+    out.push("---\nconfig:\n  treemap:\n    valueFormat: '$.1%'\n---\ntreemap-beta\n\"Market Share\"\n    \"Company A\": 0.35\n    \"Company B\": 0.25\n    \"Company C\": 0.15\n    \"Others\": 0.25\n")
+    out
+}
+
+test "every treemap corpus example parses, draws and passes the checker" {
+    let inputs = corpus_treemap_inputs()
+    assert inputs.len() == 8
+    for i in 0..inputs.len() {
+        let s = drawn(inputs[i].clone()) catch {
+            e => { dbg("treemap corpus $i failed: ${e.message()}"); assert false; scene.Scene { kind: "treemap", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("treemap corpus $i: ${faults[0]}") }
+        assert faults.is_empty()
+    }
+}
+
+test "model reads hierarchy, values, classes and class definitions" {
+    let m = model_of("treemap-beta\n\"Root\"\n  \"A\": 10\n  \"B\":::hot\n    \"B1\": 5,000\nclassDef hot fill:red,stroke:#333,stroke-width:2px;\n")?
+    assert m.items.len() == 4
+    assert m.roots.len() == 1
+    assert !m.items[0].leaf && m.items[0].children.len() == 2
+    assert m.items[1].leaf && m.items[1].value == 10.0
+    assert !m.items[2].leaf && m.items[2].class_sel == "hot"
+    assert m.items[3].value == 5000.0 && m.items[3].parent == 2
+    assert m.classes.len() == 1 && m.classes[0].name == "hot" && m.classes[0].decls.len() == 3
+}
+
+test "tile areas are in proportion to leaf values" {
+    let text = "---\nconfig:\n  treemap:\n    padding: 0\n    nodeWidth: 100\n    nodeHeight: 100\n    showValues: false\n---\ntreemap-beta\n\"Root\"\n  \"Small\": 10\n  \"Medium\": 30\n  \"Large\": 60\n"
+    let s = drawn(text)?
+    let small = box_of(s, "Small", .Node)
+    let medium = box_of(s, "Medium", .Node)
+    let large = box_of(s, "Large", .Node)
+    assert small is .Some(_) && medium is .Some(_) && large is .Some(_)
+    let a = small.unwrap_or(scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let b = medium.unwrap_or(scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let c = large.unwrap_or(scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let aa = a.w * a.h
+    let ab = b.w * b.h
+    let ac = c.w * c.h
+    assert std.f64.abs(ab / aa - 3.0) < 0.12
+    assert std.f64.abs(ac / aa - 6.0) < 0.25
+    assert std.f64.abs((aa + ab + ac) - 988.0 * 966.0) < 1000.0
+    assert scene.check(s).is_empty()
+}
+
+test "values, headings and configured formats appear" {
+    let text = "---\nconfig:\n  treemap:\n    valueFormat: '$0,0'\n---\ntreemap-beta\n\"Budget\"\n  \"Operations\"\n    \"Salaries\": 700000\n    \"Equipment\": 200000\n  \"Marketing\"\n    \"Events\": 100000\n"
+    let s = drawn(text)?
+    assert has_text(s, "700,000")
+    assert has_text(s, "1,000,000")
+    assert has_text(s, "Operations")
+    assert has_text(s, "Salaries")
+    assert scene.check(s).is_empty()
+    let pct = drawn("---\nconfig:\n  treemap:\n    valueFormat: '$.1%'\n---\ntreemap-beta\n\"Share\"\n  \"A\": 0.35\n  \"B\": 0.65\n")?
+    assert has_text(pct, "35.0%")
+    assert scene.check(pct).is_empty()
+}
+
+test "classes and styles change fills, strokes and text colours" {
+    let text = "treemap-beta\n\"Main\"\n  \"A\": 20:::hot\nclassDef hot fill:rgb(255, 0, 0),stroke:#0000ff,stroke-width:3px,color:#00ff00;\n"
+    let s = drawn(text)?
+    let svg = scene.to_svg(s)
+    assert svg.contains("#ff0000")
+    assert svg.contains("#0000ff")
+    assert svg.contains("stroke-width=\"3\"")
+    assert svg.contains("fill=\"#00ff00\"")
+    assert scene.check(s).is_empty()
+}
+
+test "Pele issue 152 unsafe style values are dropped and var() is accepted safely" {
+    let text = "treemap-beta\n\"A\"\n  \"Leaf\": 5:::c\nclassDef c fill:var(--color-red);\n"
+    let s = drawn(text)?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("url(") && !svg.contains("javascript:")
+    assert scene.check(s).is_empty()
+    let bad = drawn("treemap-beta\n\"A\"\n  \"Leaf\": 5:::c\nclassDef c fill:url(http://x/y);\n")?
+    let badsvg = scene.to_svg(bad)
+    assert !badsvg.contains("url(")
+    assert scene.check(bad).is_empty()
+}
+
+test "long and emoji labels are fitted inside their tiles" {
+    let text = "treemap-beta\n\"Root\"\n  \"A very long leaf name that cannot possibly fit in a tiny tile at all\": 1\n  \"🚀🚀🚀 Launch\": 100\n"
+    let s = drawn(text, scene.Options { max_width: .Some(300.0) })?
+    assert s.width <= 300.0
+    assert scene.to_svg(s).contains("🚀")
+    assert scene.check(s).is_empty()
+}
+
+test "max_width caps the tile area and titled diagrams still fit" {
+    let text = "---\ntitle: A rather long title for a narrow treemap diagram\ntreemap:\n  nodeWidth: 80\n  nodeHeight: 40\n---\ntreemap-beta\n\"Root\"\n  \"A\": 1\n  \"B\": 2\n"
+    let s = drawn(text, scene.Options { max_width: .Some(320.0) })?
+    assert s.width <= 320.0
+    assert scene.check(s).is_empty()
+}
+
+test "zero and huge values finish with sane drawings" {
+    let zero = drawn("treemap-beta\n\"Root\"\n  \"A\": 0\n")?
+    assert scene.check(zero).is_empty()
+    let huge = drawn("treemap-beta\n\"Root\"\n  \"A\": 1e308\n  \"B\": 1\n")?
+    assert scene.check(huge).is_empty()
+}
+
+test "broken treemaps give clear syntax errors with lines" {
+    let e1 = try { let _ = model_of("treemap-beta\n\"Root\"\n    unquoted: 3\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e1 == 3
+    let e2 = try { let _ = model_of("treemap-beta\n\"Root\"\n  \"Leaf\": nope\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e2 == 3
+    let e3 = try { let _ = model_of("treemap-beta\n\"Root\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e3 == 2
+    let e4 = try { let _ = model_of("treemap-beta\n\"Root\"\n  \"Leaf\": -5\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e4 == 3
+    let e5 = try { let _ = model_of("treemap-beta\n\"Root\"\n  \"Leaf\": NaN\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e5 == 3
+}
+
+test "random valid treemaps parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let names = ["Alpha", "Beta", "Long leaf name", "🚀", "x", "Item 42"]
+    let rounds: u64 = 15
+    let iter: u64 = 0
+    while iter < rounds {
+        let text = "treemap-beta\n${""}"
+        if random.pick(4) == 0 { text.push("title Random tree ${iter}\n") }
+        let nsections = random.pick(3) + 1
+        for si in 0..nsections {
+            text.push("\"Section ${si} ${names[random.pick(names.len())]}\"\n")
+            let nleaves = random.pick(5) + 1
+            for li in 0..nleaves {
+                let val = random.pick(1000) + 1
+                text.push("  \"${names[random.pick(names.len())]} ${si}.${li}\": ${val}")
+                if random.pick(5) == 0 { text.push(":::c") }
+                text.push("\n")
+            }
+        }
+        if random.pick(3) == 0 { text.push("classDef c fill:rgb(10, 20, 30),stroke:#123456,stroke-width:2px\n") }
+        if random.pick(4) == 0 { text.push("%%{init: {\"treemap\": {\"showValues\": false}}}%%\n") }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(240.0 + random.pick(400).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn(text, opts) catch {
+            e => { dbg("random treemap failed: ${e.message()} for $text"); assert false; scene.Scene { kind: "treemap", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("treemap fault: ${faults[0]} for $text") }
+        assert faults.is_empty()
+        match opts.max_width {
+            .Some(mw) => if mw >= 220.0 { assert s.width <= mw },
+            .None => {}
+        }
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "mutated treemap text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_treemap_inputs()
+    let fragments = ["\"", ":", ",", ":::", "classDef ", "fill:", "title ", "1e308", "NaN", "-5", "\n", "  ", "%%{init:", "}", ";", "\\"]
+    let rounds: u64 = 20
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())].clone()
+        let text = base
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(8)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

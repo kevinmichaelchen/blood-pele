@@ -22,11 +22,14 @@ pub fn layout<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scen
         "kanban" => kanban.draw(kanban.parse(src, options)?, src, options, m),
         "treeView-beta" => treeview.draw(treeview.parse(src, options)?, src, options, m),
         "info" => info.draw(info.parse(src, options)?, src, options, m),
-        "ishikawa" | "ishikawa-beta" => ishikawa.draw(ishikawa.parse(src, options)?, src, options, m),
-        other => if std.text.eq_ignore_ascii_case(other, "ishikawa") || std.text.eq_ignore_ascii_case(other, "ishikawa-beta") {
-            ishikawa.draw(ishikawa.parse(src, options)?, src, options, m)
-        } else {
-            fail .Unsupported { header: other.clone() }
+        "gitGraph" => git.draw(git.parse(src, options)?, src, options, m),
+        "sankey" | "sankey-beta" => sankey.draw(sankey.parse(src, options)?, src, options, m)?,
+        "treemap" | "treemap-beta" => treemap.draw(treemap.parse(src, options)?, src, options, m),
+        "venn-beta" => venn.draw(venn.parse(src, options)?, src, options, m),
+        // Mermaid reads the names below in any mix of upper and lower case.
+        other => match std.text.ascii_lower_str(other) {
+            "ishikawa" | "ishikawa-beta" => ishikawa.draw(ishikawa.parse(src, options)?, src, options, m),
+            _ => fail .Unsupported { header: other.clone() },
         },
     }
 }

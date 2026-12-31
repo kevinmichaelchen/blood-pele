@@ -1,0 +1,280 @@
+namespace venn
+
+priv fn drawn_vn<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)
+}
+
+priv fn drawn(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn_vn(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_class(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.class == class { n += 1 } }
+    n
+}
+
+priv fn has_text(s: scene.Scene, needle: str) -> bool {
+    for item in s.items { if item is .Text(t) && t.text.contains(needle) { return true } }
+    false
+}
+
+priv fn corpus_venn_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("venn-beta\n  title What makes a good feature\n  set Desirable\n  set Feasible\n  set Viable\n  union Desirable,Feasible[\"Buildable\"]\n  union Feasible,Viable[\"Sustainable\"]\n  union Desirable,Viable[\"Marketable\"]\n  union Desirable,Feasible,Viable[\"Ship it\"]\n")
+    out.push("---\nconfig:\n  theme: default\n  look: classic\n---\nvenn-beta\n  title What makes a good feature\n  set Desirable\n  set Feasible\n  set Viable\n  union Desirable,Feasible[\"Buildable\"]\n  union Feasible,Viable[\"Sustainable\"]\n  union Desirable,Viable[\"Marketable\"]\n  union Desirable,Feasible,Viable[\"Ship it\"]\n")
+    out.push("venn-beta\n  title \"Team overlap\"\n  set Frontend\n  set Backend\n  union Frontend,Backend[\"APIs\"]\n")
+    out.push("venn-beta\n  set A[\"Alpha\"]\n  set B[\"Beta\"]\n  union A,B[\"AB\"]\n")
+    out.push("venn-beta\n  set Desirable\n  set Feasible\n  set Viable\n  union Desirable,Feasible,Viable[\"Innovation\"]\n")
+    out.push("venn-beta\n  set A[\"Alpha\"]:20\n  set B[\"Beta\"]:12\n  union A,B[\"AB\"]:3\n")
+    out.push("venn-beta\n  set A[\"Frontend\"]\n    text A1[\"React\"]\n    text A2[\"Design Systems\"]\n  set B[\"Backend\"]\n    text B1[\"API\"]\n  union A,B[\"Shared\"]\n    text AB1[\"OpenAPI\"]\n")
+    out.push("venn-beta\n  set A[\"Alpha\"]:20\n    text A1[\"React\"]\n    text A2[\"Design Systems\"]\n  set B[\"Beta\"]:12\n  union A,B[\"AB\"]:3\n  style A fill:#ff6b6b\n  style A,B color:#333\n  style A1 color:red\n")
+    out
+}
+
+test "every venn corpus example parses, draws and passes the checker" {
+    let inputs = corpus_venn_inputs()
+    assert inputs.len() == 8
+    for i in 0..inputs.len() {
+        let s = drawn(inputs[i].clone()) catch {
+            e => { dbg("venn corpus $i failed: ${e.message()}"); assert false; scene.Scene { kind: "venn", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("venn corpus $i: ${faults[0]}") }
+        assert faults.is_empty()
+    }
+}
+
+test "model reads sets, unions, sizes, labels, texts, styles and titles" {
+    let m = model_of("venn-beta\ntitle \"Team overlap\"\nset A[\"Alpha\"]:20\n  text A1[\"React\"]\nset B[\"Beta\"]:12\n  text A2\nunion B,A[\"Shared\"]:3\n  text AB1\nstyle A fill:#ff6b6b\nstyle A,B color:#333\n")?
+    assert m.title == .Some("\"Team overlap\"")
+    assert m.subsets.len() == 3
+    assert m.subsets[0].sets.len() == 1 && m.subsets[0].sets[0] == "A" && m.subsets[0].size == 20.0 && m.subsets[0].label == .Some("Alpha")
+    assert m.subsets[2].sets.len() == 2 && m.subsets[2].sets[0] == "A" && m.subsets[2].sets[1] == "B"
+    assert m.subsets[2].size == 3.0 && m.subsets[2].label == .Some("Shared")
+    assert m.text_nodes.len() == 3 && m.text_nodes[0].label == .Some("React") && m.text_nodes[1].label is .None
+    assert m.styles.len() == 2 && m.styles[1].targets[0] == "A" && m.styles[1].targets[1] == "B"
+    let m2 = model_of("venn-beta\nset A\nset B\nunion A,B\n")?
+    assert m2.subsets[0].size == 10.0 && m2.subsets[2].size == 2.5
+    let m3 = model_of("venn-beta\nset A\nset B\nset C\nunion A,B,C\n")?
+    assert std.f64.abs(m3.subsets[3].size - 10.0 / 9.0) < 0.0001
+}
+
+test "set sizes control circle radii and overlap distance" {
+    let subsets: Vec<Subset> = [
+        Subset { sets: ["A"], size: 20.0, label: .None },
+        Subset { sets: ["B"], size: 12.0, label: .None },
+        Subset { sets: ["A", "B"], size: 3.0, label: .None },
+    ]
+    let circles = layout_circles(subsets)
+    assert circles.len() == 2
+    assert std.f64.abs(circles[0].r / circles[1].r - std.f64.sqrt(20.0 / 12.0)) < 0.001
+    let d = std.f64.hypot(circles[0].x - circles[1].x, circles[0].y - circles[1].y)
+    let area = lens_area(circles[0].r, circles[1].r, d)
+    assert std.f64.abs(area - 3.0) < 0.001
+    // A three-set union gets implied pair overlaps, and all three circles overlap.
+    let three: Vec<Subset> = [
+        Subset { sets: ["A"], size: 10.0, label: .None },
+        Subset { sets: ["B"], size: 10.0, label: .None },
+        Subset { sets: ["C"], size: 10.0, label: .None },
+        Subset { sets: ["A", "B", "C"], size: 1.0, label: .None },
+    ]
+    let cs = layout_circles(three)
+    assert cs.len() == 3
+    let centre = findSpot(cs, [0u64, 1u64, 2u64], Vec.new())
+    assert centre.margin > 0.0
+    let drawn_s = drawn("venn-beta\nset A[\"Alpha\"]:20\nset B[\"Beta\"]:12\nunion A,B[\"AB\"]:3\n")?
+    let svg = scene.to_svg(drawn_s)
+    assert svg.contains("Alpha") && svg.contains("Beta") && svg.contains("AB")
+    assert scene.check(drawn_s).is_empty()
+}
+
+test "unions, overlaps, texts and styles change the drawing" {
+    let text = "venn-beta\nset A[\"Alpha\"]:20\n  text A1[\"React\"]\nset B[\"Beta\"]:12\n  text B1[\"API\"]\nunion A,B[\"AB\"]:5\n  text AB1[\"OpenAPI\"]\nstyle A fill:#ff6b6b\nstyle A,B fill:gold,color:#333\nstyle A1 color:red\n"
+    let s = drawn(text)?
+    assert count_class(s, "venn-set") == 2
+    assert count_class(s, "venn-overlap") == 1
+    assert has_text(s, "React") && has_text(s, "API") && has_text(s, "OpenAPI")
+    let svg = scene.to_svg(s)
+    assert svg.contains("#ff6b6b")
+    assert svg.contains("#ffd700")
+    assert svg.contains("#333333")
+    assert svg.contains("#ff000099") || svg.contains("#ff0000")
+    assert scene.check(s).is_empty()
+    // A later union statement replaces the label of the same region.
+    let rep = drawn("venn-beta\nset A\nset B\nunion A,B[\"first\"]:3\nunion A,B[\"second\"]:5\n")?
+    assert has_text(rep, "second")
+    // Explicit text statement form with set ids.
+    let explicit = drawn("venn-beta\nset A\nset B\nunion A,B[\"AB\"]\ntext A,B X[\"shared\"]\n")?
+    assert has_text(explicit, "shared")
+    assert scene.check(explicit).is_empty()
+}
+
+test "venn palette repeats its configured colours" {
+    let src = scene.read("---\nconfig:\n  themeVariables:\n    venn1: '#ff0000'\n    venn2: '#00ff00'\n---\nvenn-beta\nset A\nset B\nset C\n")?
+    let pal = palette_list(src)
+    assert pal.len() == 2
+    assert series_rgba(pal, 0) == 0xff0000ff
+    assert series_rgba(pal, 1) == 0x00ff00ff
+    assert series_rgba(pal, 2) == 0xff0000ff
+    let s = drawn("---\nconfig:\n  themeVariables:\n    venn1: '#ff0000'\n    venn2: '#00ff00'\n---\nvenn-beta\nset A\nset B\nset C\n")?
+    let svg = scene.to_svg(s)
+    assert svg.contains("#ff0000") && svg.contains("#00ff00")
+    assert scene.check(s).is_empty()
+}
+
+test "one to many sets draw and pass the checker" {
+    for n in 4..8 {
+        let text = "venn-beta\n"
+        let names = ["A", "B", "C", "D", "E", "F", "G"]
+        for i in 0..n {
+            text.push("set ${names[i]}[\"Set ${i}\"]\n")
+            if i % 2 == 0 { text.push("  text T${i}[\"Note ${i}\"]\n") }
+        }
+        if n >= 4 { text.push("union A,B,C[\"ABC\"]\n") }
+        if n >= 5 { text.push("union A,B,C,D[\"ABCD\"]\n") }
+        let s = drawn(text)?
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("many sets $n: ${faults[0]}"); assert false }
+    }
+}
+
+test "unknown set ids and bad syntax give clear errors with lines" {
+    let e1 = try { let _ = model_of("venn-beta\nset A\nunion A,B\n")?; 0u64 } catch { scene.Error.Syntax { line, message } => { assert message.contains("unknown set"); line }, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e1 == 3
+    let e2 = try { let _ = model_of("venn-beta\nset A\nunion A\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e2 == 3
+    let e3 = try { let _ = model_of("venn-beta\nset A,B\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e3 == 2
+    let e4 = try { let _ = model_of("venn-beta\nset A[\"x\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e4 == 2
+    let e5 = try { let _ = model_of("venn-beta\n  text T[\"x\"]\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e5 == 2
+    let e6 = try { let _ = model_of("venn-beta\nset A\nstyle A fill\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert e6 == 3
+}
+
+test "Pele issue 152 rgb and var styles are safe" {
+    let rgb = drawn("venn-beta\nset A\nset B\nstyle A fill:rgb(255, 0, 128)\nstyle B fill:rgba(255, 0, 128, 0.5)\n")?
+    let svg = scene.to_svg(rgb)
+    assert svg.contains("#ff0080")
+    let var = drawn("venn-beta\nset A\nstyle A fill:var(--color-red)\n")?
+    let vsvg = scene.to_svg(var)
+    assert !vsvg.contains("color-red")
+    let bad = drawn("venn-beta\nset A\nstyle A fill:url(javascript:alert(1))\n")?
+    let bsvg = scene.to_svg(bad)
+    assert !bsvg.contains("javascript:") && !bsvg.contains("url(")
+    assert scene.check(bad).is_empty()
+}
+
+test "zero, negative and huge sizes finish with sane drawings" {
+    let z = drawn("venn-beta\nset A:0\nset B:-5\nunion A,B:0\n")?
+    assert scene.check(z).is_empty()
+    let h = drawn("venn-beta\nset A:1e308\nset B:1e307\nunion A,B:1e308\n")?
+    let svg = scene.to_svg(h)
+    assert !svg.contains("NaN") && !svg.contains("inf")
+    assert scene.check(h).is_empty()
+}
+
+test "diagram text cannot emit scripts" {
+    let s = drawn("venn-beta\ntitle <script>alert(1)</script>\nset A[\"<script>alert(2)</script>\"]\n")?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<script") && !svg.contains("javascript:")
+    assert scene.check(s).is_empty()
+}
+
+test "random valid venn diagrams parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let names = ["A", "B", "C", "D", "E"]
+    let labels = ["Alpha", "Beta", "Shared", "Long overlap label here", "x"]
+    let rounds: u64 = 12
+    let iter: u64 = 0
+    while iter < rounds {
+        let n = random.pick(5) + 1
+        let text = "venn-beta\n"
+        if random.pick(3) == 0 { text.push("title Random venn ${iter}\n") }
+        for i in 0..n {
+            text.push("set ${names[i]}[\"${labels[random.pick(labels.len())]} ${i}\"]")
+            if random.pick(3) == 0 { text.push(":${random.pick(30) + 1}") }
+            text.push("\n")
+            if random.pick(3) == 0 { text.push("  text T${i}[\"Note ${i}\"]\n") }
+        }
+        if n >= 2 && random.pick(2) == 0 {
+            let a = random.pick(n)
+            let b = random.pick(n)
+            if b == a { b = (a + 1) % n }
+            text.push("union ${names[a]},${names[b]}[\"AB${iter}\"]")
+            if random.pick(2) == 0 { text.push(":${random.pick(10) + 1}") }
+            text.push("\n")
+            if random.pick(4) == 0 { text.push("  text U1[\"Inside\"]\n") }
+        }
+        if n >= 3 && random.pick(2) == 0 {
+            text.push("union ${names[0]},${names[1]},${names[2]}[\"ABC\"]\n")
+        }
+        if random.pick(2) == 0 { text.push("style A fill:rgb(${random.pick(255)}, ${random.pick(255)}, 10)\n") }
+        if random.pick(3) == 0 { text.push("style B color:#${random.pick(9)}${random.pick(9)}${random.pick(9)}\n") }
+        let s = drawn(text) catch {
+            e => { dbg("random venn failed: ${e.message()} for $text"); assert false; scene.Scene { kind: "venn", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("venn fault: ${faults[0]} for $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "mutated venn text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_venn_inputs()
+    let fragments = ["[", "]", "\"", ":", ",", "union ", "set ", "style ", "text ", "fill:", "rgb(", "1e308", "-5", "\n", "  ", "}", ";", "\\"]
+    let rounds: u64 = 20
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())].clone()
+        let text = base
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(8)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

@@ -1,0 +1,1430 @@
+/// Git graphs: commits, branches, merges and cherry-picks.
+namespace git
+
+pub struct Commit {
+    pub id: str,
+    pub message: str,
+    pub seq: u64,
+    pub kind: u8, // 0 normal, 1 reverse, 2 highlight, 3 merge, 4 cherry-pick
+    pub custom_kind: Option<u8> = .None,
+    pub custom_id: bool = false,
+    pub tags: Vec<str> = [],
+    pub parents: Vec<str> = [],
+    pub branch: str = "",
+}
+
+pub struct Model {
+    pub title: Option<str> = .None,
+    pub acc_title: Option<str> = .None,
+    pub acc_descr: Option<str> = .None,
+    pub direction: str = "LR",
+    pub commits: Vec<Commit> = [],
+    pub branch_names: Vec<str> = [],
+    pub branch_heads: Vec<Option<str>> = [],
+    pub branch_orders: Vec<f64> = [],
+    pub lanes: Vec<str> = [],
+    pub current_branch: str = "main",
+    pub head: Option<str> = .None,
+    pub warnings: Vec<str> = [],
+}
+
+priv const DOT: f64 = 7.0
+priv const STEP: f64 = 44.0
+priv const LANE: f64 = 44.0
+priv const CURVE: f64 = 36.0
+priv const GAP: f64 = 8.0
+priv const LABEL_GAP: f64 = 20.0
+priv const TAIL: f64 = 20.0
+priv const NOTCH: f64 = 7.0
+priv const TAG_GAP: f64 = 6.0
+priv const SERIES: [u32; 8] = [
+    0x5b7bd5ff, 0xe08a3cff, 0x4fa36cff, 0xc9557aff, 0x8c6bc8ff, 0x3aa0a8ff, 0xb8952fff, 0x7d8896ff,
+]
+
+priv fn is_word(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+priv fn starts_kw(text: str, kw: str) -> Option<str> {
+    let n = text.len()
+    let m = kw.len()
+    if n < m { return .None }
+    if text[0..m].clone() != kw { return .None }
+    if n > m {
+        let b = text.byte(m)
+        if is_word(b) || b == 45 { return .None }
+    }
+    .Some(text[m..n].trim().clone())
+}
+
+struct Cur {
+    text: str,
+    pos: u64,
+    line: u64,
+}
+
+priv fn skip(mut c: Cur) {
+    while c.pos < c.text.len() {
+        let b = c.text.byte(c.pos)
+        if b == 32 || b == 9 { c.pos += 1 } else { break }
+    }
+}
+
+priv fn done(mut c: Cur) -> bool {
+    skip(mut c)
+    c.pos >= c.text.len()
+}
+
+priv fn at_byte(mut c: Cur, b: u8) -> bool {
+    skip(mut c)
+    c.pos < c.text.len() && c.text.byte(c.pos) == b
+}
+
+priv fn take_byte(mut c: Cur) {
+    skip(mut c)
+    if c.pos < c.text.len() { c.pos += 1 }
+}
+
+priv fn starts_prop(mut c: Cur, pat: str) -> bool {
+    skip(mut c)
+    if c.pos + pat.len() > c.text.len() { return false }
+    c.text[c.pos..c.pos + pat.len()].clone() == pat
+}
+
+priv fn take_prop(mut c: Cur, pat: str) {
+    skip(mut c)
+    c.pos += pat.len()
+}
+
+priv fn read_string(mut c: Cur) -> str fails { scene.Error } {
+    skip(mut c)
+    if c.pos >= c.text.len() { fail .Syntax { line: c.line, message: "Expected a quoted string." } }
+    let q = c.text.byte(c.pos)
+    if q != 34 && q != 39 { fail .Syntax { line: c.line, message: "Expected a quoted string." } }
+    c.pos += 1
+    let out = ""
+    let n = c.text.len()
+    while c.pos < n {
+        let b = c.text.byte(c.pos)
+        if b == q { c.pos += 1; return out }
+        if b == 92 && c.pos + 1 < n {
+            c.pos += 1
+            let e = c.text.byte(c.pos)
+            let d = std.text.decode_char(c.text, c.pos)
+            if e == 110 { out.push("\n") }
+            else if e == 116 { out.push("\t") }
+            else if e == 114 { out.push("\r") }
+            else if e == 98 { out.push("\u{8}") }
+            else if e == 102 { out.push("\u{c}") }
+            else { std.text.push_char(mut out, d.c) }
+            c.pos += d.len
+            continue
+        }
+        let d = std.text.decode_char(c.text, c.pos)
+        std.text.push_char(mut out, d.c)
+        c.pos += d.len
+    }
+    fail .Syntax { line: c.line, message: "The string has no closing quote." }
+}
+
+priv fn read_name(mut c: Cur) -> str fails { scene.Error } {
+    skip(mut c)
+    if c.pos >= c.text.len() { fail .Syntax { line: c.line, message: "Expected a branch name." } }
+    let b = c.text.byte(c.pos)
+    if b == 34 || b == 39 { return read_string(mut c)? }
+    if !is_word(b) { fail .Syntax { line: c.line, message: "Expected a branch name." } }
+    let start = c.pos
+    while c.pos < c.text.len() {
+        let x = c.text.byte(c.pos)
+        if is_word(x) || x == 45 || x == 46 || x == 47 { c.pos += 1 } else { break }
+    }
+    let last = c.text.byte(c.pos - 1)
+    if !is_word(last) { fail .Syntax { line: c.line, message: "The branch name ends with punctuation." } }
+    c.text[start..c.pos].clone()
+}
+
+priv fn read_word(mut c: Cur) -> str {
+    skip(mut c)
+    let start = c.pos
+    while c.pos < c.text.len() && is_word(c.text.byte(c.pos)) { c.pos += 1 }
+    c.text[start..c.pos].clone()
+}
+
+priv fn read_uint(mut c: Cur, what: str) -> u64 fails { scene.Error } {
+    skip(mut c)
+    let start = c.pos
+    let n = c.text.len()
+    while c.pos < n && c.text.byte(c.pos) >= 48 && c.text.byte(c.pos) <= 57 { c.pos += 1 }
+    if c.pos == start { fail .Syntax { line: c.line, message: "Expected a number for $what." } }
+    let tok = c.text[start..c.pos].clone()
+    if tok.len() > 1 && tok.byte(0) == 48 { fail .Syntax { line: c.line, message: "$what cannot have a leading zero." } }
+    std.num.parse_u64(tok) catch { std.Malformed { .. } | std.Overflow => fail .Syntax { line: c.line, message: "$what is not a number." } }
+}
+
+priv fn parse_kind_name(mut c: Cur, line: u64) -> u8 fails { scene.Error } {
+    let w = read_word(mut c)
+    if w == "NORMAL" { 0 }
+    else if w == "REVERSE" { 1 }
+    else if w == "HIGHLIGHT" { 2 }
+    else { fail .Syntax { line, message: "Expected NORMAL, REVERSE or HIGHLIGHT after type:." } }
+}
+
+priv fn expect_end(mut c: Cur, what: str) fails { scene.Error } {
+    if !done(mut c) { fail .Syntax { line: c.line, message: "Unexpected text after $what." } }
+}
+
+struct CommitOpts {
+    id: Option<str> = .None,
+    message: str = "",
+    tags: Vec<str> = [],
+    kind: Option<u8> = .None,
+    parent: Option<str> = .None,
+    has_tag: bool = false,
+}
+
+priv fn parse_commit_opts(mut c: Cur, allow_msg: bool, allow_parent: bool, allow_type: bool) -> CommitOpts fails { scene.Error } {
+    let out = CommitOpts {}
+    while true {
+        skip(mut c)
+        if c.pos >= c.text.len() { break }
+        if starts_prop(mut c, "id:") {
+            take_prop(mut c, "id:")
+            out.id = .Some(read_string(mut c)?)
+        } else if starts_prop(mut c, "tag:") {
+            take_prop(mut c, "tag:")
+            out.tags.push(read_string(mut c)?)
+            out.has_tag = true
+        } else if allow_type && starts_prop(mut c, "type:") {
+            take_prop(mut c, "type:")
+            skip(mut c)
+            out.kind = .Some(parse_kind_name(mut c, c.line)?)
+        } else if allow_msg && starts_prop(mut c, "msg:") {
+            take_prop(mut c, "msg:")
+            out.message = read_string(mut c)?
+        } else if allow_parent && starts_prop(mut c, "parent:") {
+            take_prop(mut c, "parent:")
+            out.parent = .Some(read_string(mut c)?)
+        } else if allow_msg && (at_byte(mut c, 34) || at_byte(mut c, 39)) {
+            out.message = read_string(mut c)?
+        } else {
+            fail .Syntax { line: c.line, message: "Unexpected text in statement: ${c.text[c.pos..c.text.len()].trim()}" }
+        }
+    }
+    out
+}
+
+// ---- model building ----
+
+priv fn find_branch(model: Model, name: str) -> i64 {
+    for i in 0..model.branch_names.len() {
+        if model.branch_names[i] == name { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn find_commit(model: Model, id: str) -> i64 {
+    for i in 0..model.commits.len() {
+        if model.commits[i].id == id { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn hex8(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let i: u64 = 0
+    while i < 8 {
+        let shift = (7 - i) * 4
+        let nib = (v >> shift) & 15
+        out.push(digits[nib..nib + 1].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn next_id(model: Model, seq: u64) -> str {
+    let salt = seq + 1
+    let step: u64 = 0
+    while step < 10000 {
+        let h = (salt.wrapping_mul(2654435761)) & 4294967295
+        let full = hex8(h)
+        let suffix = full[0..7].clone()
+        let id = "${seq}-${suffix}"
+        if find_commit(model, id) < 0 { return id }
+        salt = (salt + 2654435761) & 4294967295
+        step += 1
+    }
+    "${seq}-${step}"
+}
+
+priv fn set_head(mut model: Model, branch: str, head: Option<str>) {
+    let bi = find_branch(model, branch)
+    if bi >= 0 {
+        let idx = bi.to_u64()
+        model.branch_heads[idx] = head.clone()
+    }
+}
+
+priv fn add_branch(mut model: Model, name: str, order: f64, head: Option<str>, line: u64) fails { scene.Error } {
+    if find_branch(model, name) >= 0 {
+        fail .Syntax {
+            line,
+            message: "Trying to create an existing branch. (Help: Either use a new name if you want create a new branch or try using \"checkout ${name}\")",
+        }
+    }
+    model.branch_names.push(name.clone())
+    model.branch_heads.push(head.clone())
+    model.branch_orders.push(order)
+    model.current_branch = name.clone()
+}
+
+priv fn checkout_branch(mut model: Model, name: str, line: u64) fails { scene.Error } {
+    let bi = find_branch(model, name)
+    if bi < 0 {
+        fail .Syntax { line, message: "Trying to checkout branch which is not yet created. (Help try using \"branch ${name}\")" }
+    }
+    model.current_branch = name.clone()
+    let idx = bi.to_u64()
+    let h = model.branch_heads[idx].clone()
+    match h {
+        .Some(v) => { model.head = .Some(v) }
+        .None => { model.head = .None }
+    }
+}
+
+priv fn model_add_commit(mut model: Model, c: Commit) {
+    let existing = find_commit(model, c.id)
+    if existing >= 0 {
+        model.warnings.push("Commit ID ${c.id} already exists")
+        let idx = existing.to_u64()
+        let id_copy = c.id.clone()
+        model.commits[idx] = c.clone()
+        model.head = .Some(id_copy.clone())
+        set_head(mut model, model.current_branch.clone(), .Some(id_copy))
+        return
+    }
+    let id_copy = c.id.clone()
+    model.commits.push(c.clone())
+    model.head = .Some(id_copy.clone())
+    set_head(mut model, model.current_branch.clone(), .Some(id_copy))
+}
+
+priv fn do_commit(mut model: Model, opts: CommitOpts, line: u64, seq: u64) {
+    let id = if opts.id is .Some(s) && !s.is_empty() { s.clone() } else { next_id(model, seq) }
+    let parents: Vec<str> = []
+    let head_opt = model.head.clone()
+    match head_opt {
+        .Some(h) => parents.push(h),
+        .None => {}
+    }
+    let c = Commit {
+        id,
+        message: opts.message.clone(),
+        seq,
+        kind: opts.kind ?? 0,
+        tags: opts.tags.clone(),
+        parents,
+        branch: model.current_branch.clone(),
+    }
+    let _ = line;
+    model_add_commit(mut model, c)
+}
+
+priv fn do_merge(mut model: Model, other: str, opts: CommitOpts, line: u64, seq: u64) fails { scene.Error } {
+    let current = model.current_branch.clone()
+    let cur_bi = find_branch(model, current)
+    let oth_bi = find_branch(model, other)
+    let cur_head: Option<str> = if cur_bi >= 0 { model.branch_heads[cur_bi.to_u64()].clone() } else { .None }
+    let oth_head: Option<str> = if oth_bi >= 0 { model.branch_heads[oth_bi.to_u64()].clone() } else { .None }
+    let cur_commit = match cur_head { .Some(h) => find_commit(model, h), .None => -1 }
+    let oth_commit = match oth_head { .Some(h) => find_commit(model, h), .None => -1 }
+    if cur_commit >= 0 && oth_commit >= 0 && model.commits[cur_commit.to_u64()].branch == other {
+        fail .Syntax { line, message: "Cannot merge branch '${other}' into itself." }
+    }
+    if current == other { fail .Syntax { line, message: "Incorrect usage of \"merge\". Cannot merge a branch to itself" } }
+    if cur_commit < 0 { fail .Syntax { line, message: "Incorrect usage of \"merge\". Current branch (${current})has no commits" } }
+    if oth_bi < 0 { fail .Syntax { line, message: "Incorrect usage of \"merge\". Branch to be merged (${other}) does not exist" } }
+    if oth_commit < 0 { fail .Syntax { line, message: "Incorrect usage of \"merge\". Branch to be merged (${other}) has no commits" } }
+    if cur_commit == oth_commit { fail .Syntax { line, message: "Incorrect usage of \"merge\". Both branches have same head" } }
+    let custom_id = match opts.id { .Some(s) => !s.is_empty(), .None => false }
+    if custom_id {
+        let cid = opts.id ?? ""
+        if find_commit(model, cid) >= 0 {
+            fail .Syntax { line, message: "Incorrect usage of \"merge\". Commit with id:${cid} already exists, use different custom id" }
+        }
+    }
+    let id = if custom_id { match opts.id { .Some(s) => s.clone(), .None => "" } } else { next_id(model, seq) }
+    let parents: Vec<str> = [model.commits[cur_commit.to_u64()].id.clone(), model.commits[oth_commit.to_u64()].id.clone()]
+    let c = Commit {
+        id,
+        message: "merged branch ${other} into ${current}",
+        seq,
+        kind: 3,
+        custom_kind: opts.kind,
+        custom_id,
+        tags: opts.tags.clone(),
+        parents,
+        branch: current,
+    }
+    model_add_commit(mut model, c)
+}
+
+priv fn do_cherry(mut model: Model, opts: CommitOpts, line: u64, seq: u64) fails { scene.Error } {
+    let sid = opts.id ?? ""
+    let source = if sid.is_empty() { -1 } else { find_commit(model, sid) }
+    if source < 0 { fail .Syntax { line, message: "Incorrect usage of \"cherryPick\". Source commit id should exist and provided" } }
+    let src = model.commits[source.to_u64()].clone()
+    if opts.parent is .Some(p) && !src.parents.contains(p.clone()) {
+        fail .Syntax { line, message: "Invalid operation: The specified parent commit is not an immediate parent of the cherry-picked commit." }
+    }
+    if src.kind == 3 && opts.parent is .None {
+        fail .Syntax { line, message: "Incorrect usage of cherry-pick: If the source commit is a merge commit, an immediate parent commit must be specified." }
+    }
+    let current = model.current_branch.clone()
+    if src.branch == current { fail .Syntax { line, message: "Incorrect usage of \"cherryPick\". Source commit is already on current branch" } }
+    let head_opt = model.head.clone()
+    if head_opt is .None { fail .Syntax { line, message: "Incorrect usage of \"cherry-pick\". Current branch (${current})has no commits" } }
+    let id = next_id(model, seq)
+    let parents: Vec<str> = [head_opt ?? "", src.id.clone()]
+    let tags: Vec<str> = []
+    if opts.has_tag {
+        for t in opts.tags { if !t.is_empty() { tags.push(t.clone()) } }
+    } else {
+        let tag = "cherry-pick:${src.id}"
+        if src.kind == 3 {
+            let p = opts.parent ?? ""
+            tag = "${tag}|parent:${p}"
+        }
+        tags.push(tag)
+    }
+    let c = Commit {
+        id,
+        message: "cherry-picked ${src.message} into ${current}",
+        seq,
+        kind: 4,
+        tags,
+        parents,
+        branch: current,
+    }
+    model_add_commit(mut model, c)
+}
+
+// ---- parser ----
+
+priv fn cfg_flag(src: scene.Source, key: str, bare: str, fallback: bool) -> bool {
+    let k = "gitGraph.${key}"
+    if src.flag(k) is .Some(v) { return v }
+    if src.flag(bare) is .Some(v) { return v }
+    fallback
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let head = src.lines[0]
+    let text = head.text.clone()
+    if !(text.starts_with("gitGraph")) {
+        fail .Syntax { line: head.at, message: "Expected gitGraph on the first line." }
+    }
+    if text.len() > 8 && is_word(text.byte(8)) {
+        fail .Syntax { line: head.at, message: "Expected gitGraph on the first line." }
+    }
+    let rest = text[8..text.len()].trim().clone()
+    let direction = ""
+    if rest.is_empty() || rest == ":" {
+        direction = "LR"
+    } else if rest.starts_with("LR:") || rest.starts_with("TB:") || rest.starts_with("BT:") {
+        direction = rest[0..2].clone()
+        if !rest[3..rest.len()].trim().is_empty() {
+            fail .Syntax { line: head.at, message: "Unexpected text after the gitGraph direction." }
+        }
+    } else {
+        fail .Syntax { line: head.at, message: "Expected gitGraph, gitGraph:, gitGraph LR:, gitGraph TB: or gitGraph BT:." }
+    }
+    let main_name = match src.text("gitGraph.mainBranchName") {
+        .Some(v) => unquote(v),
+        .None => match src.text("mainBranchName") { .Some(v) => unquote(v), .None => "main" },
+    }
+    let main_order = src.number("gitGraph.mainBranchOrder") ?? src.number("mainBranchOrder") ?? 0.0
+    let m = Model { title: src.title.clone(), direction }
+    m.branch_names.push(main_name.clone())
+    m.branch_heads.push(.None)
+    m.branch_orders.push(main_order)
+    m.current_branch = main_name
+    let seq: u64 = 0
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        i += 1
+        let line_no = line.at
+        let t = line.text.clone()
+        if t == "title" || t.starts_with("title ") || t.starts_with("title\t") {
+            let v = if t.len() > 5 { t[5..t.len()].trim().clone() } else { "" }
+            if !v.is_empty() { m.title = .Some(v) }
+            continue
+        }
+        if starts_kw(t, "accTitle") is .Some(v) {
+            if !v.starts_with(":") { fail .Syntax { line: line_no, message: "Expected a colon after accTitle." } }
+            m.acc_title = .Some(v[1..v.len()].trim().clone())
+            continue
+        }
+        if starts_kw(t, "accDescr") is .Some(v) {
+            if v.starts_with(":") {
+                m.acc_descr = .Some(v[1..v.len()].trim().clone())
+                continue
+            }
+            let vt = v.trim().clone()
+            if vt.starts_with("{") {
+                let close = vt.find("}") catch { NotFound => std.u64.MAX }
+                if close != std.u64.MAX {
+                    m.acc_descr = .Some(vt[1..close].trim().clone())
+                    continue
+                }
+                let first = vt[1..vt.len()].trim().clone()
+                let parts: Vec<str> = []
+                if !first.is_empty() { parts.push(first) }
+                let found = false
+                while i < src.lines.len() {
+                    let l = src.lines[i].text.clone()
+                    i += 1
+                    let at = l.find("}") catch { NotFound => std.u64.MAX }
+                    if at != std.u64.MAX {
+                        let body = l[0..at].trim().clone()
+                        if !body.is_empty() { parts.push(body) }
+                        found = true
+                        break
+                    }
+                    parts.push(l)
+                }
+                if !found { fail .Syntax { line: line_no, message: "accDescr has no closing brace." } }
+                m.acc_descr = .Some(std.text.join(parts, "\n"))
+                continue
+            }
+            fail .Syntax { line: line_no, message: "Expected a colon or brace after accDescr." }
+        }
+        if starts_kw(t, "commit") is .Some(rest_line) {
+            let c = Cur { text: rest_line, pos: 0, line: line_no }
+            let opts = parse_commit_opts(mut c, true, false, true)?
+            expect_end(mut c, "commit")?
+            do_commit(mut m, opts, line_no, seq)
+            seq += 1
+            if m.commits.len() > options.max_nodes { fail .Limit { what: "commits", max: options.max_nodes } }
+            continue
+        }
+        if starts_kw(t, "branch") is .Some(rest_line) {
+            let c = Cur { text: rest_line, pos: 0, line: line_no }
+            let name = read_name(mut c)?
+            skip(mut c)
+            let order = 0.0
+            if starts_prop(mut c, "order:") {
+                take_prop(mut c, "order:")
+                order = read_uint(mut c, "branch order")?.to_f64()
+            }
+            expect_end(mut c, "branch")?
+            let head_copy = m.head.clone()
+            add_branch(mut m, name, order, head_copy, line_no)?
+            if m.branch_names.len() > options.max_nodes { fail .Limit { what: "branches", max: options.max_nodes } }
+            continue
+        }
+        if starts_kw(t, "merge") is .Some(rest_line) {
+            let c = Cur { text: rest_line, pos: 0, line: line_no }
+            let other = read_name(mut c)?
+            let opts = parse_commit_opts(mut c, false, false, true)?
+            expect_end(mut c, "merge")?
+            do_merge(mut m, other, opts, line_no, seq)?
+            seq += 1
+            if m.commits.len() > options.max_nodes { fail .Limit { what: "commits", max: options.max_nodes } }
+            continue
+        }
+        if starts_kw(t, "checkout") is .Some(rest_line) {
+            let c = Cur { text: rest_line, pos: 0, line: line_no }
+            let name = read_name(mut c)?
+            expect_end(mut c, "checkout")?
+            checkout_branch(mut m, name, line_no)?
+            continue
+        }
+        if starts_kw(t, "switch") is .Some(rest_line) {
+            let c = Cur { text: rest_line, pos: 0, line: line_no }
+            let name = read_name(mut c)?
+            expect_end(mut c, "switch")?
+            checkout_branch(mut m, name, line_no)?
+            continue
+        }
+        if starts_kw(t, "cherry-pick") is .Some(rest_line) {
+            let c = Cur { text: rest_line, pos: 0, line: line_no }
+            let opts = parse_commit_opts(mut c, false, true, false)?
+            expect_end(mut c, "cherry-pick")?
+            do_cherry(mut m, opts, line_no, seq)?
+            seq += 1
+            if m.commits.len() > options.max_nodes { fail .Limit { what: "commits", max: options.max_nodes } }
+            continue
+        }
+        fail .Syntax { line: line_no, message: "Expected commit, branch, checkout, switch, merge, cherry-pick, title or accDescr." }
+    }
+    // Lane order: by branch order, then creation order.
+    let n = m.branch_names.len()
+    let idxs: Vec<u64> = []
+    for k in 0..n { idxs.push(k) }
+    let s: u64 = 1
+    while s < idxs.len() {
+        let item = idxs[s]
+        let key = m.branch_orders[item]
+        let j = s
+        while j > 0 {
+            let prev = idxs[j - 1]
+            let pk = m.branch_orders[prev]
+            if pk > key {
+                idxs[j] = prev
+                j -= 1
+            } else { break }
+        }
+        idxs[j] = item
+        s += 1
+    }
+    for k in idxs { m.lanes.push(m.branch_names[k].clone()) }
+    // Default head for current branch.
+    let cur_i = find_branch(m, m.current_branch.clone())
+    if cur_i >= 0 {
+        let idx = cur_i.to_u64()
+        m.head = m.branch_heads[idx].clone()
+    }
+    m
+}
+
+// ---- colour helpers ----
+
+priv fn unquote(raw: str) -> str {
+    let t = raw.trim().clone()
+    if t.len() >= 2 {
+        let a = t.byte(0)
+        let b = t.byte(t.len() - 1)
+        if (a == 34 && b == 34) || (a == 39 && b == 39) { return t[1..t.len() - 1].clone() }
+    }
+    t
+}
+
+priv fn hex_digit(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { b.to_i64() - 48 }
+    else if b >= 97 && b <= 102 { b.to_i64() - 87 }
+    else if b >= 65 && b <= 70 { b.to_i64() - 55 }
+    else { -1 }
+}
+
+priv fn named_color(name: str) -> Option<u32> {
+    match name {
+        "black" => .Some(0x000000ff),
+        "white" => .Some(0xffffffff),
+        "red" => .Some(0xff0000ff),
+        "green" => .Some(0x008000ff),
+        "blue" => .Some(0x0000ffff),
+        "yellow" => .Some(0xffff00ff),
+        "orange" => .Some(0xffa500ff),
+        "purple" => .Some(0x800080ff),
+        "gray" | "grey" => .Some(0x808080ff),
+        _ => .None,
+    }
+}
+
+priv fn parse_color(raw: str) -> Option<u32> {
+    let t = raw.trim().clone()
+    let low = std.text.ascii_lower_str(t)
+    if low.starts_with("#") {
+        let n = t.len() - 1
+        if n != 3 && n != 4 && n != 6 && n != 8 { return .None }
+        let out: u64 = 0
+        let i: u64 = 1
+        while i < t.len() {
+            let d = hex_digit(t.byte(i))
+            if d < 0 { return .None }
+            out = out * 16 + d.to_u64()
+            i += 1
+        }
+        if n == 3 || n == 4 {
+            let r = (out >> (if n == 3 { 8 } else { 12 })) & 15
+            let g = (out >> (if n == 3 { 4 } else { 8 })) & 15
+            let b = (out >> (if n == 3 { 0 } else { 4 })) & 15
+            let a: u64 = if n == 4 { (out & 15) * 17 } else { 255 }
+            return .Some((((r * 17) << 24) | ((g * 17) << 16) | ((b * 17) << 8) | a).to_u32())
+        }
+        return .Some(((out << 8) | 255).to_u32())
+    }
+    if low.starts_with("rgb(") || low.starts_with("rgba(") {
+        let open = low.find("(") catch { NotFound => return .None }
+        let close = low.find(")") catch { NotFound => return .None }
+        let inner = t[open + 1..close].trim().clone()
+        let parts: Vec<str> = inner.split(",")
+        if parts.len() != 3 && parts.len() != 4 { return .None }
+        let vals: Vec<f64> = []
+        for p in parts {
+            let s = p.trim().clone()
+            let v = std.num.parse_f64(s) catch { std.Malformed { .. } => return .None }
+            if !std.f64.is_finite(v) { return .None }
+            vals.push(v)
+        }
+        let r = std.f64.clamp(vals[0], 0.0, 255.0)
+        let g = std.f64.clamp(vals[1], 0.0, 255.0)
+        let b = std.f64.clamp(vals[2], 0.0, 255.0)
+        let a = if parts.len() == 4 { std.f64.clamp(vals[3], 0.0, 1.0) } else { 1.0 }
+        return .Some(((r.to_u64() << 24) | (g.to_u64() << 16) | (b.to_u64() << 8) | std.f64.round(a * 255.0).to_u64()).to_u32())
+    }
+    named_color(low)
+}
+
+priv fn palette_at(src: scene.Source, idx: u64) -> Option<u32> {
+    let key = "themeVariables.git${idx % 8}"
+    if src.text(key) is .Some(v) {
+        let c = unquote(v)
+        let low = std.text.ascii_lower_str(c)
+        if low.starts_with("var(") { return .None }
+        return parse_color(c)
+    }
+    .None
+}
+
+priv fn series_paint(src: scene.Source, idx: u64) -> scene.Paint {
+    if palette_at(src, idx) is .Some(c) { .Fixed(c) } else { .Series((idx % 8).to_u32()) }
+}
+
+priv fn ink_on(rgba: u32) -> scene.Paint {
+    let r = ((rgba >> 24) & 0xff).to_f64()
+    let g = ((rgba >> 16) & 0xff).to_f64()
+    let b = ((rgba >> 8) & 0xff).to_f64()
+    if 0.299 * r + 0.587 * g + 0.114 * b > 140.0 { .Fixed(0x1f1f1fff) } else { .Fixed(0xffffffff) }
+}
+
+priv fn series_ink(src: scene.Source, idx: u64) -> scene.Paint {
+    if palette_at(src, idx) is .Some(c) { ink_on(c) } else { .OnSeries((idx % 8).to_u32()) }
+}
+
+// ---- labels ----
+
+priv fn plain_text(raw: str) -> str {
+    let decoded = scene.decode_entities(raw)
+    let out = ""
+    let n = decoded.len()
+    let i: u64 = 0
+    while i < n {
+        let b = decoded.byte(i)
+        if b == 60 {
+            // Keep a line break; every other tag is shown literally.
+            let j = i + 1
+            if j < n && decoded.byte(j) == 47 { j += 1 }
+            let ns = j
+            while j < n && ((decoded.byte(j) | 32) >= 97 && (decoded.byte(j) | 32) <= 122) { j += 1 }
+            let name = std.text.ascii_lower_str(decoded[ns..j].clone())
+            if name == "br" {
+                while j < n && (decoded.byte(j) == 32 || decoded.byte(j) == 9 || decoded.byte(j) == 47) { j += 1 }
+                if j < n && decoded.byte(j) == 62 {
+                    out.push("<br>")
+                    i = j + 1
+                    continue
+                }
+            }
+            out.push("&lt;")
+            i += 1
+            continue
+        }
+        if b == 38 {
+            out.push("&amp;")
+            i += 1
+            continue
+        }
+        let d = std.text.decode_char(decoded, i)
+        std.text.push_char(mut out, d.c)
+        i += d.len
+    }
+    out
+}
+
+priv fn plain_label<M: scene.Measure>(raw: str, font: scene.Font, m: M) -> scene.Label {
+    let t = plain_text(raw)
+    if t.is_empty() { return scene.Label {} }
+    scene.layout(t, font, .None, false, m)
+}
+
+// ---- drawing ----
+
+struct View {
+    ci: u64,
+    id: str,
+    lane: u64,
+    kind: u8,
+    custom_kind: Option<u8> = .None,
+    custom_id: bool = false,
+    tags_raw: Vec<str> = [],
+    parents: Vec<str> = [],
+    label: Option<scene.Label> = .None,
+    has_label: bool = false,
+    tags: Vec<scene.Label> = [],
+    m: f64 = 0.0,
+    half_main: f64 = DOT,
+    tag_half: f64 = 0.0,
+    label_main: f64 = 0.0,
+    label_cross: f64 = 0.0,
+}
+
+priv fn lane_index(model: Model, name: str) -> u64 {
+    for i in 0..model.lanes.len() { if model.lanes[i] == name { return i } }
+    0
+}
+
+priv fn view_index(views: Vec<View>, id: str) -> i64 {
+    for i in 0..views.len() { if views[i].id == id { return i.to_i64() } }
+    -1
+}
+
+priv fn busy_lane(taken: Vec<Vec<f64>>, lane: u64, from: f64, to: f64) -> bool {
+    for v in taken[lane] {
+        if v > from && v < to { return true }
+    }
+    false
+}
+
+priv fn sort_floats(mut list: Vec<f64>) {
+    let s: u64 = 1
+    while s < list.len() {
+        let item = list[s]
+        let j = s
+        while j > 0 && list[j - 1] > item {
+            list[j] = list[j - 1]
+            j -= 1
+        }
+        list[j] = item
+        s += 1
+    }
+}
+
+pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    if model.direction != "LR" { return draw_dir(model, src, options, model.direction, m) }
+    let across = draw_dir(model, src, options, "LR", m)
+    if options.max_width is .Some(avail) {
+        if std.f64.is_finite(avail) && avail > 0.0 && across.width > avail && avail < 640.0 {
+            let down = draw_dir(model, src, options, "TB", m)
+            if down.width < across.width { return down }
+        }
+    }
+    across
+}
+
+priv fn draw_dir<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, direction: str, m: M) -> scene.Scene {
+    let size = options.font_size
+    let small = std.f64.round(size * 0.75)
+    let medium = std.f64.round(size * 0.875)
+    let pad = options.padding
+    let show_branches = cfg_flag(src, "showBranches", "showBranches", true)
+    let show_labels = cfg_flag(src, "showCommitLabel", "showCommitLabel", true)
+    let rotate = cfg_flag(src, "rotateCommitLabel", "rotateCommitLabel", true)
+    let parallel = cfg_flag(src, "parallelCommits", "parallelCommits", false)
+    let vertical = direction != "LR"
+    let flip = direction == "BT"
+    let lane_count = model.lanes.len()
+
+    let branch_labels: Vec<scene.Label> = []
+    for i in 0..lane_count {
+        let raw = if show_branches { model.lanes[i].clone() } else { "" }
+        branch_labels.push(plain_label(raw, scene.Font { size: medium }, m))
+    }
+
+    // Views in sequence order.
+    let order: Vec<u64> = []
+    for k in 0..model.commits.len() { order.push(k) }
+    let s: u64 = 1
+    while s < order.len() {
+        let item = order[s]
+        let seq_item = model.commits[item].seq
+        let j = s
+        while j > 0 && model.commits[order[j - 1]].seq > seq_item {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = item
+        s += 1
+    }
+    let views: Vec<View> = []
+    for ci in order {
+        let c = model.commits[ci].clone()
+        let sym = c.custom_kind ?? c.kind
+        let v = View {
+            ci,
+            id: c.id.clone(),
+            lane: lane_index(model, c.branch),
+            kind: sym,
+            custom_kind: c.custom_kind,
+            custom_id: c.custom_id,
+            tags_raw: c.tags.clone(),
+            parents: c.parents.clone(),
+        }
+        // Notes on the original kind matter for merge/commit classes and label rules.
+        if c.kind == 3 && c.custom_id { v.has_label = show_labels }
+        if c.kind < 3 && show_labels { v.has_label = true }
+        if v.has_label {
+            v.label = .Some(plain_label(c.id.clone(), scene.Font { size: small }, m))
+            if v.label is .Some(l) {
+                if l.lines.is_empty() { v.has_label = false }
+            }
+        }
+        for t in c.tags {
+            let l = plain_label(t.clone(), scene.Font { size: small }, m)
+            if l.lines.len() > 0 { v.tags.push(l) }
+        }
+        views.push(v)
+        let _ = sym;
+    }
+    // Actually view.kind must hold the original kind for merge/commit tests; store effective separately below.
+    for k in 0..views.len() {
+        let c = model.commits[views[k].ci].clone()
+        views[k].kind = c.kind
+    }
+
+    let lead: Vec<f64> = Vec.filled(views.len(), 0.0)
+    let half: Vec<f64> = Vec.filled(views.len(), DOT)
+    let tag_half: Vec<f64> = Vec.filled(views.len(), 0.0)
+    let lo: Vec<f64> = Vec.filled(if lane_count == 0 { 1 } else { lane_count }, DOT)
+    let hi: Vec<f64> = Vec.filled(if lane_count == 0 { 1 } else { lane_count }, DOT)
+    for k in 0..views.len() {
+        let v = views[k]
+        let tags_main = 0.0
+        let tags_cross = 0.0
+        for tag in v.tags {
+            let tw = tag.width + NOTCH + 4.0 + 6.0
+            let th = tag.height
+            if vertical {
+                tags_main = std.f64.max(tags_main, th)
+                tags_cross += tw + 4.0
+            } else {
+                tags_main = std.f64.max(tags_main, tw)
+                tags_cross += th + 3.0
+            }
+        }
+        let label_main = 0.0
+        let label_cross = 0.0
+        if v.has_label && v.label is .Some(l) {
+            let lw = l.width
+            let lh = l.height
+            if rotate {
+                if vertical {
+                    label_main = lw
+                    label_cross = lh
+                } else {
+                    label_main = lh
+                    label_cross = lw
+                }
+            } else {
+                if vertical {
+                    label_main = lh
+                    label_cross = lw
+                } else {
+                    label_main = lw
+                    label_cross = lh
+                }
+            }
+        }
+        half[k] = std.f64.max(DOT, std.f64.max(tags_main / 2.0, label_main / 2.0))
+        tag_half[k] = if v.tags.is_empty() { 0.0 } else { tags_main / 2.0 }
+        let lane = v.lane
+        if !vertical {
+            if !v.tags.is_empty() { lo[lane] = std.f64.max(lo[lane], DOT + TAG_GAP + tags_cross) }
+            if v.has_label { hi[lane] = std.f64.max(hi[lane], DOT + 6.0 + label_cross) }
+        } else {
+            if v.has_label { lo[lane] = std.f64.max(lo[lane], DOT + 4.0 + label_cross) }
+            if !v.tags.is_empty() { hi[lane] = std.f64.max(hi[lane], DOT + TAG_GAP + tags_cross) }
+        }
+    }
+    if !vertical {
+        for k in 0..views.len() {
+            if tag_half[k] <= 0.0 { continue }
+            let v = views[k]
+            for pid in v.parents {
+                let pi = view_index(views, pid)
+                if pi >= 0 && views[pi.to_u64()].lane < v.lane {
+                    lead[k] = tag_half[k] + 4.0
+                }
+            }
+        }
+    }
+    // Branch name reach in the cross direction.
+    for i in 0..lane_count {
+        let l = branch_labels[i]
+        let reach = if l.lines.is_empty() { 0.0 } else if vertical { l.width / 2.0 + 8.0 } else { l.height / 2.0 + 2.0 }
+        lo[i] = std.f64.max(lo[i], reach)
+        hi[i] = std.f64.max(hi[i], reach)
+    }
+    let cross: Vec<f64> = Vec.filled(if lane_count == 0 { 1 } else { lane_count }, 0.0)
+    for i in 1..lane_count {
+        cross[i] = cross[i - 1] + std.f64.max(LANE, hi[i - 1] + lo[i] + GAP)
+    }
+
+    // Main axis positions.
+    let prev_m = 0.0
+    for k in 0..views.len() {
+        if !parallel {
+            if k == 0 {
+                views[k].m = 0.0
+            } else {
+                let sp1 = half[k - 1] + half[k] + GAP
+                let sp2 = if lead[k] > 0.0 { half[k - 1] + CURVE + lead[k] } else { 0.0 }
+                views[k].m = views[k - 1].m + std.f64.max(STEP, std.f64.max(sp1, sp2))
+            }
+        } else {
+            let mp = 0.0
+            let parents = views[k].parents.clone()
+            for pid in parents {
+                let pi = view_index(views, pid)
+                if pi >= 0 && pi.to_u64() < k {
+                    let pidx = pi.to_u64()
+                    let sp1 = half[pidx] + half[k] + GAP
+                    let sp2 = if lead[k] > 0.0 { half[pidx] + CURVE + lead[k] } else { 0.0 }
+                    let cand = views[pidx].m + std.f64.max(STEP, std.f64.max(sp1, sp2))
+                    if cand > mp { mp = cand }
+                }
+            }
+            views[k].m = mp
+        }
+        if views[k].m > prev_m { prev_m = views[k].m }
+    }
+    let end = prev_m
+
+    // Bounds in local coordinates.
+    let min_x = 1e300
+    let min_y = 1e300
+    let max_x = -1e300
+    let max_y = -1e300
+    // Lane lines and branch name boxes.
+    for i in 0..lane_count {
+        let c = cross[i]
+        let p0x = if vertical { c } else { -LABEL_GAP }
+        let p0y = if vertical { if flip { LABEL_GAP } else { -LABEL_GAP } } else { c }
+        let p1m = end + TAIL
+        let p1x = if vertical { c } else { p1m }
+        let p1y = if vertical { if flip { -p1m } else { p1m } } else { c }
+        min_x = std.f64.min(min_x, std.f64.min(p0x, p1x))
+        max_x = std.f64.max(max_x, std.f64.max(p0x, p1x))
+        min_y = std.f64.min(min_y, std.f64.min(p0y, p1y))
+        max_y = std.f64.max(max_y, std.f64.max(p0y, p1y))
+        if show_branches && !branch_labels[i].lines.is_empty() {
+            let l = branch_labels[i]
+            let w = l.width + 16.0
+            let h = l.height + 4.0
+            let bx = if vertical { c - w / 2.0 } else { -LABEL_GAP - w }
+            let by = if vertical {
+                if flip { LABEL_GAP } else { -LABEL_GAP - h }
+            } else { c - h / 2.0 }
+            min_x = std.f64.min(min_x, bx)
+            max_x = std.f64.max(max_x, bx + w)
+            if vertical && flip { max_y = std.f64.max(max_y, by + h) } else {
+                min_y = std.f64.min(min_y, by)
+                max_y = std.f64.max(max_y, by + h)
+            }
+        }
+    }
+    // Commit symbols, labels and tags.
+    for k in 0..views.len() {
+        let v = views[k]
+        let x = if vertical { cross[v.lane] } else { v.m }
+        let y = if vertical { if flip { -v.m } else { v.m } } else { cross[v.lane] }
+        min_x = std.f64.min(min_x, x - DOT - 2.0)
+        max_x = std.f64.max(max_x, x + DOT + 2.0)
+        min_y = std.f64.min(min_y, y - DOT - 2.0)
+        max_y = std.f64.max(max_y, y + DOT + 2.0)
+        if v.has_label && v.label is .Some(l) {
+            let lw = l.width
+            let lh = l.height
+            if !vertical {
+                if rotate {
+                    let cx = x
+                    let cy = y + DOT + 3.0 + lw / 2.0
+                    min_x = std.f64.min(min_x, cx - lh / 2.0 - 2.0)
+                    max_x = std.f64.max(max_x, cx + lh / 2.0 + 2.0)
+                    min_y = std.f64.min(min_y, cy - lw / 2.0 - 2.0)
+                    max_y = std.f64.max(max_y, cy + lw / 2.0 + 2.0)
+                } else {
+                    let cx = x
+                    let cy = y + DOT + 6.0 + lh / 2.0
+                    min_x = std.f64.min(min_x, cx - lw / 2.0 - 2.0)
+                    max_x = std.f64.max(max_x, cx + lw / 2.0 + 2.0)
+                    min_y = std.f64.min(min_y, cy - lh / 2.0 - 2.0)
+                    max_y = std.f64.max(max_y, cy + lh / 2.0 + 2.0)
+                }
+            } else {
+                if rotate {
+                    let cx = x - DOT - 3.0 - lh / 2.0
+                    let cy = y
+                    min_x = std.f64.min(min_x, cx - lh / 2.0 - 2.0)
+                    max_x = std.f64.max(max_x, cx + lh / 2.0 + 2.0)
+                    min_y = std.f64.min(min_y, cy - lw / 2.0 - 2.0)
+                    max_y = std.f64.max(max_y, cy + lw / 2.0 + 2.0)
+                } else {
+                    let cx = x - DOT - 6.0 - lw / 2.0
+                    let cy = y
+                    min_x = std.f64.min(min_x, cx - lw / 2.0 - 2.0)
+                    max_x = std.f64.max(max_x, cx + lw / 2.0 + 2.0)
+                    min_y = std.f64.min(min_y, cy - lh / 2.0 - 2.0)
+                    max_y = std.f64.max(max_y, cy + lh / 2.0 + 2.0)
+                }
+            }
+        }
+        if !v.tags.is_empty() {
+            let offset = DOT + TAG_GAP
+            if !vertical {
+                let ti = v.tags.len()
+                while ti > 0 {
+                    ti -= 1
+                    let tag = v.tags[ti]
+                    let w = tag.width + NOTCH + 4.0 + 6.0
+                    let h = tag.height
+                    let left = x - w / 2.0
+                    let cy = y - offset - h / 2.0
+                    offset += h + 3.0
+                    min_x = std.f64.min(min_x, left)
+                    max_x = std.f64.max(max_x, left + w)
+                    min_y = std.f64.min(min_y, cy - h / 2.0)
+                    max_y = std.f64.max(max_y, cy + h / 2.0)
+                }
+            } else {
+                for tag in v.tags {
+                    let w = tag.width + NOTCH + 4.0 + 6.0
+                    let h = tag.height
+                    let left = x + offset
+                    let cy = y
+                    offset += w + 4.0
+                    min_x = std.f64.min(min_x, left)
+                    max_x = std.f64.max(max_x, left + w)
+                    min_y = std.f64.min(min_y, cy - h / 2.0)
+                    max_y = std.f64.max(max_y, cy + h / 2.0)
+                }
+            }
+        }
+    }
+    if min_x > max_x { min_x = 0.0; min_y = 0.0; max_x = 0.0; max_y = 0.0; }
+
+    let title_raw = match model.title { .Some(t) => t.clone(), .None => "" }
+    let title = if title_raw.is_empty() { scene.Label {} } else { scene.layout(title_raw.clone(), scene.Font { size, bold: true }, .None, false, m) }
+    let title_h = if title.height > 0.0 { title.height + 16.0 } else { 0.0 }
+    let inner = std.f64.max(max_x - min_x, title.width)
+    let width = std.f64.ceil(inner + 2.0 * pad)
+    let height = std.f64.ceil(max_y - min_y + title_h + 2.0 * pad)
+    let dx = pad - min_x + (inner - (max_x - min_x)) / 2.0
+    let dy = pad + title_h - min_y
+    let name: Option<str> = if model.acc_title is .Some(t) {
+        .Some(scene.decode_entities(t))
+    } else if model.title is .Some(t) {
+        .Some(scene.decode_entities(t))
+    } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let s = scene.Scene { kind: "gitGraph", width, height, title: name, descr }
+    if title.height > 0.0 {
+        s.open(scene.Group { class: "title" })
+        scene.put(mut s, title, width / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+        s.close()
+    }
+    // Branch lines and labels.
+    if show_branches {
+        s.open(scene.Group { class: "branches" })
+        for i in 0..lane_count {
+            let c = cross[i]
+            let p0m = -LABEL_GAP
+            let p1m = end + TAIL
+            let p0x = (if vertical { c } else { p0m }) + dx
+            let p0y = (if vertical { if flip { -p0m } else { p0m } } else { c }) + dy
+            let p1x = (if vertical { c } else { p1m }) + dx
+            let p1y = (if vertical { if flip { -p1m } else { p1m } } else { c }) + dy
+            let l = branch_labels[i]
+            let has_label = !l.lines.is_empty()
+            let bounds: Option<scene.Rect> = .None
+            let bx = 0.0
+            let by = 0.0
+            let bw = 0.0
+            let bh = 0.0
+            if has_label {
+                bw = l.width + 16.0
+                bh = l.height + 4.0
+                if vertical {
+                    bx = c - bw / 2.0 + dx
+                    let top = if flip { LABEL_GAP } else { -LABEL_GAP - bh }
+                    by = top + dy
+                } else {
+                    bx = -LABEL_GAP - bw + dx
+                    by = c - bh / 2.0 + dy
+                }
+                bounds = .Some(scene.Rect { x: bx, y: by, w: bw, h: bh })
+            }
+            s.open(scene.Group {
+                role: if has_label { .Label } else { .Plain },
+                class: "branch",
+                id: model.lanes[i].clone(),
+                bounds,
+            })
+            let paint = series_paint(src, i)
+            s.shape(scene.Shape {
+                geom: .Path { segs: [.Move { x: p0x, y: p0y }, .Line { x: p1x, y: p1y }] },
+                stroke: paint,
+                width: 1.0,
+                dash: .Dotted,
+            })
+            if has_label {
+                s.shape(scene.Shape {
+                    geom: .Box { rect: scene.Rect { x: bx, y: by, w: bw, h: bh }, radius: 3.0 },
+                    fill: paint,
+                })
+                scene.put(mut s, l, bx + bw / 2.0, by + bh / 2.0, .Middle, series_ink(src, i))
+            }
+            s.close()
+        }
+        s.close()
+    }
+    // Edges.
+    let taken: Vec<Vec<f64>> = []
+    for _ in 0..lane_count { taken.push([]) }
+    for k in 0..views.len() { taken[views[k].lane].push(views[k].m) }
+    for i in 0..lane_count { sort_floats(mut taken[i]) }
+    s.open(scene.Group { class: "edges" })
+    for k in 0..views.len() {
+        let v = views[k]
+        let c2 = cross[v.lane]
+        let m2 = v.m
+        let j: u64 = 0
+        while j < v.parents.len() {
+            let pid = v.parents[j].clone()
+            let pi = view_index(views, pid)
+            j += 1
+            if pi < 0 || pi.to_u64() == k { continue }
+            let p = views[pi.to_u64()]
+            let c1 = cross[p.lane]
+            let m1 = p.m
+            let merged = j > 1 && v.kind == 3
+            let picked = j > 1 && !merged
+            let from_id = p.id.clone()
+            let to_id = v.id.clone()
+            let class = if merged { "edge merge" } else if picked { "edge cherry-pick" } else { "edge" }
+            let color = if merged { series_paint(src, p.lane) } else { series_paint(src, v.lane) }
+            s.open(scene.Group { role: .Edge, class, id: "${from_id}->${to_id}", from: from_id, to: to_id })
+            if p.lane == v.lane {
+                let x0 = (if vertical { c1 } else { m1 }) + dx
+                let y0 = (if vertical { if flip { -m1 } else { m1 } } else { c1 }) + dy
+                let x1 = (if vertical { c2 } else { m2 }) + dx
+                let y1 = (if vertical { if flip { -m2 } else { m2 } } else { c2 }) + dy
+                s.shape(scene.Shape {
+                    geom: .Path { segs: [.Move { x: x0, y: y0 }, .Line { x: x1, y: y1 }] },
+                    stroke: color,
+                    width: 2.0,
+                    dash: if picked { .Dashed } else { .Solid },
+                })
+            } else {
+                let segs: Vec<scene.Seg> = []
+                // Screen coordinates for a main/cross pair.
+                let p0x = (if vertical { c1 } else { m1 }) + dx
+                let p0y = (if vertical { if flip { -m1 } else { m1 } } else { c1 }) + dy
+                let p2x = (if vertical { c2 } else { m2 }) + dx
+                let p2y = (if vertical { if flip { -m2 } else { m2 } } else { c2 }) + dy
+                segs.push(.Move { x: p0x, y: p0y })
+                if m2 <= m1 {
+                    let mid = (m1 + m2) / 2.0
+                    let cax = (if vertical { c1 } else { mid }) + dx
+                    let cay = (if vertical { if flip { -mid } else { mid } } else { c1 }) + dy
+                    let cbx = (if vertical { c2 } else { mid }) + dx
+                    let cby = (if vertical { if flip { -mid } else { mid } } else { c2 }) + dy
+                    segs.push(.Cubic { ax: cax, ay: cay, bx: cbx, by: cby, x: p2x, y: p2y })
+                } else if !merged && !busy_lane(taken, v.lane, m1, m2) {
+                    let sdist = std.f64.min(CURVE, m2 - m1)
+                    let lx = (if vertical { c2 } else { m1 + sdist }) + dx
+                    let ly = (if vertical { if flip { -(m1 + sdist) } else { m1 + sdist } } else { c2 }) + dy
+                    let cax = (if vertical { c1 } else { m1 + sdist / 2.0 }) + dx
+                    let cay = (if vertical { if flip { -(m1 + sdist / 2.0) } else { m1 + sdist / 2.0 } } else { c1 }) + dy
+                    let cbx = (if vertical { c2 } else { m1 + sdist / 2.0 }) + dx
+                    let cby = (if vertical { if flip { -(m1 + sdist / 2.0) } else { m1 + sdist / 2.0 } } else { c2 }) + dy
+                    segs.push(.Cubic { ax: cax, ay: cay, bx: cbx, by: cby, x: lx, y: ly })
+                    segs.push(.Line { x: p2x, y: p2y })
+                } else {
+                    let to = m2
+                    if !vertical && p.lane < v.lane && m2 - lead[k] > m1 { to = m2 - lead[k] }
+                    let room = std.f64.max(0.0, to - m1)
+                    let along = c1
+                    if !merged || busy_lane(taken, p.lane, m1, m2) {
+                        if c1 > c2 { along = cross[v.lane] + hi[v.lane] + GAP / 2.0 }
+                        else { along = cross[v.lane] - lo[v.lane] - GAP / 2.0 }
+                        let s1 = std.f64.min(CURVE, room / 2.0)
+                        let lx = (if vertical { along } else { m1 + s1 }) + dx
+                        let ly = (if vertical { if flip { -(m1 + s1) } else { m1 + s1 } } else { along }) + dy
+                        let cax = (if vertical { c1 } else { m1 + s1 / 2.0 }) + dx
+                        let cay = (if vertical { if flip { -(m1 + s1 / 2.0) } else { m1 + s1 / 2.0 } } else { c1 }) + dy
+                        let cbx = (if vertical { along } else { m1 + s1 / 2.0 }) + dx
+                        let cby = (if vertical { if flip { -(m1 + s1 / 2.0) } else { m1 + s1 / 2.0 } } else { along }) + dy
+                        segs.push(.Cubic { ax: cax, ay: cay, bx: cbx, by: cby, x: lx, y: ly })
+                    }
+                    let s2 = std.f64.min(CURVE, room / 2.0)
+                    let l1x = (if vertical { along } else { to - s2 }) + dx
+                    let l1y = (if vertical { if flip { -(to - s2) } else { to - s2 } } else { along }) + dy
+                    segs.push(.Line { x: l1x, y: l1y })
+                    let cax = (if vertical { along } else { to - s2 / 2.0 }) + dx
+                    let cay = (if vertical { if flip { -(to - s2 / 2.0) } else { to - s2 / 2.0 } } else { along }) + dy
+                    let cbx = (if vertical { c2 } else { to - s2 / 2.0 }) + dx
+                    let cby = (if vertical { if flip { -(to - s2 / 2.0) } else { to - s2 / 2.0 } } else { c2 }) + dy
+                    let ex = (if vertical { c2 } else { to }) + dx
+                    let ey = (if vertical { if flip { -to } else { to } } else { c2 }) + dy
+                    segs.push(.Cubic { ax: cax, ay: cay, bx: cbx, by: cby, x: ex, y: ey })
+                    if to < m2 { segs.push(.Line { x: p2x, y: p2y }) }
+                }
+                s.shape(scene.Shape {
+                    geom: .Path { segs },
+                    stroke: color,
+                    width: 2.0,
+                    dash: if picked { .Dashed } else { .Solid },
+                })
+            }
+            s.close()
+        }
+    }
+    s.close()
+    // Commits.
+    s.open(scene.Group { class: "commits" })
+    for k in 0..views.len() {
+        let v = views[k]
+        let c = model.commits[v.ci].clone()
+        let sym = c.custom_kind ?? c.kind
+        let cls_name = if sym == 0 { "normal" } else if sym == 1 { "reverse" } else if sym == 2 { "highlight" } else if sym == 3 { "merge" } else { "cherry-pick" }
+        let merge_extra = c.kind == 3 && sym != 3
+        let class = if merge_extra { "commit commit-${cls_name} commit-merge" } else { "commit commit-${cls_name}" }
+        let x = (if vertical { cross[v.lane] } else { v.m }) + dx
+        let y = (if vertical { if flip { -v.m } else { v.m } } else { cross[v.lane] }) + dy
+        let paint = series_paint(src, v.lane)
+        s.open(scene.Group { class, id: c.id.clone() })
+        s.open(scene.Group { role: .Node, class: "commit-mark", id: c.id.clone(), bounds: .Some(scene.Rect { x, y, w: 0.0, h: 0.0 }) })
+        if sym == 2 {
+            s.shape(scene.Shape {
+                geom: .Box { rect: scene.Rect { x: x - DOT - 1.0, y: y - DOT - 1.0, w: 2.0 * DOT + 2.0, h: 2.0 * DOT + 2.0 }, radius: 2.0 },
+                fill: paint,
+            })
+        } else if sym == 3 {
+            s.shape(scene.Shape {
+                geom: .Ellipse { cx: x, cy: y, rx: DOT - 1.0, ry: DOT - 1.0 },
+                fill: .Background,
+                stroke: paint,
+                width: 2.0,
+            })
+            s.shape(scene.Shape { geom: .Ellipse { cx: x, cy: y, rx: 2.5, ry: 2.5 }, fill: paint })
+        } else {
+            s.shape(scene.Shape { geom: .Ellipse { cx: x, cy: y, rx: DOT, ry: DOT }, fill: paint })
+            if sym == 1 {
+                s.shape(scene.Shape {
+                    geom: .Path { segs: [
+                        .Move { x: x - 3.0, y: y - 3.0 }, .Line { x: x + 3.0, y: y + 3.0 },
+                        .Move { x: x - 3.0, y: y + 3.0 }, .Line { x: x + 3.0, y: y - 3.0 },
+                    ] },
+                    stroke: .Background,
+                    width: 1.5,
+                })
+            } else if sym == 4 {
+                s.shape(scene.Shape {
+                    geom: .Path { segs: [
+                        .Move { x: x - 2.6, y: y + 1.0 }, .Line { x: x + 0.8, y: y - 4.2 },
+                        .Line { x: x + 2.6, y: y + 1.0 },
+                    ] },
+                    stroke: .Background,
+                    width: 1.0,
+                })
+                s.shape(scene.Shape { geom: .Ellipse { cx: x - 2.6, cy: y + 2.2, rx: 1.8, ry: 1.8 }, fill: .Background })
+                s.shape(scene.Shape { geom: .Ellipse { cx: x + 2.6, cy: y + 2.2, rx: 1.8, ry: 1.8 }, fill: .Background })
+            }
+        }
+        s.close()
+        if v.has_label && v.label is .Some(l) {
+            let lw = l.width
+            let lh = l.height
+            if !vertical {
+                if rotate {
+                    let cx = x
+                    let cy = y + DOT + 3.0 + lw / 2.0
+                    let bounds = scene.Rect { x: cx - lh / 2.0 - 2.0, y: cy - lw / 2.0 - 2.0, w: lh + 4.0, h: lw + 4.0 }
+                    s.open(scene.Group { role: .Label, class: "commit-label", bounds: .Some(bounds) })
+                    scene.put_turned(mut s, l, cx, cy, .Muted)
+                    s.close()
+                } else {
+                    let cx = x
+                    let cy = y + DOT + 6.0 + lh / 2.0
+                    let bounds = scene.Rect { x: cx - lw / 2.0 - 2.0, y: cy - lh / 2.0 - 2.0, w: lw + 4.0, h: lh + 4.0 }
+                    s.open(scene.Group { role: .Label, class: "commit-label", bounds: .Some(bounds) })
+                    s.shape(scene.Shape {
+                        geom: .Box { rect: scene.Rect { x: cx - lw / 2.0 - 2.0, y: cy - lh / 2.0 + 1.0, w: lw + 4.0, h: lh - 2.0 }, radius: 3.0 },
+                        fill: .Background,
+                    })
+                    scene.put(mut s, l, cx, cy, .Middle, .Muted)
+                    s.close()
+                }
+            } else {
+                if rotate {
+                    let cx = x - DOT - 3.0 - lh / 2.0
+                    let cy = y
+                    let bounds = scene.Rect { x: cx - lh / 2.0 - 2.0, y: cy - lw / 2.0 - 2.0, w: lh + 4.0, h: lw + 4.0 }
+                    s.open(scene.Group { role: .Label, class: "commit-label", bounds: .Some(bounds) })
+                    scene.put_turned(mut s, l, cx, cy, .Muted)
+                    s.close()
+                } else {
+                    let cx = x - DOT - 6.0 - lw / 2.0
+                    let cy = y
+                    let bounds = scene.Rect { x: cx - lw / 2.0 - 2.0, y: cy - lh / 2.0 - 2.0, w: lw + 4.0, h: lh + 4.0 }
+                    s.open(scene.Group { role: .Label, class: "commit-label", bounds: .Some(bounds) })
+                    s.shape(scene.Shape {
+                        geom: .Box { rect: scene.Rect { x: cx - lw / 2.0 - 2.0, y: cy - lh / 2.0 + 1.0, w: lw + 4.0, h: lh - 2.0 }, radius: 3.0 },
+                        fill: .Background,
+                    })
+                    scene.put(mut s, l, cx, cy, .Middle, .Muted)
+                    s.close()
+                }
+            }
+        }
+        if !v.tags.is_empty() {
+            let offset = DOT + TAG_GAP
+            if !vertical {
+                let ti = v.tags.len()
+                while ti > 0 {
+                    ti -= 1
+                    let tag = v.tags[ti]
+                    let w = tag.width + NOTCH + 4.0 + 6.0
+                    let h = tag.height
+                    let left = x - w / 2.0
+                    let cy = y - offset - h / 2.0
+                    offset += h + 3.0
+                    let bounds = scene.Rect { x: left - 1.0, y: cy - h / 2.0 - 1.0, w: w + 2.0, h: h + 2.0 }
+                    s.open(scene.Group { role: .Label, class: "tag", bounds: .Some(bounds) })
+                    s.shape(scene.Shape {
+                        geom: .Path { segs: [
+                            .Move { x: left, y: cy }, .Line { x: left + NOTCH, y: cy - h / 2.0 },
+                            .Line { x: left + w, y: cy - h / 2.0 }, .Line { x: left + w, y: cy + h / 2.0 },
+                            .Line { x: left + NOTCH, y: cy + h / 2.0 }, .Close,
+                        ] },
+                        fill: .Surface,
+                        stroke: .Border,
+                        width: 1.0,
+                    })
+                    s.shape(scene.Shape { geom: .Ellipse { cx: left + NOTCH, cy, rx: 1.5, ry: 1.5 }, fill: .Border })
+                    scene.put(mut s, tag, left + NOTCH + 4.0 + tag.width / 2.0, cy, .Middle, .Ink)
+                    s.close()
+                }
+            } else {
+                for tag in v.tags {
+                    let w = tag.width + NOTCH + 4.0 + 6.0
+                    let h = tag.height
+                    let left = x + offset
+                    let cy = y
+                    offset += w + 4.0
+                    let bounds = scene.Rect { x: left - 1.0, y: cy - h / 2.0 - 1.0, w: w + 2.0, h: h + 2.0 }
+                    s.open(scene.Group { role: .Label, class: "tag", bounds: .Some(bounds) })
+                    s.shape(scene.Shape {
+                        geom: .Path { segs: [
+                            .Move { x: left, y: cy }, .Line { x: left + NOTCH, y: cy - h / 2.0 },
+                            .Line { x: left + w, y: cy - h / 2.0 }, .Line { x: left + w, y: cy + h / 2.0 },
+                            .Line { x: left + NOTCH, y: cy + h / 2.0 }, .Close,
+                        ] },
+                        fill: .Surface,
+                        stroke: .Border,
+                        width: 1.0,
+                    })
+                    s.shape(scene.Shape { geom: .Ellipse { cx: left + NOTCH, cy, rx: 1.5, ry: 1.5 }, fill: .Border })
+                    scene.put(mut s, tag, left + NOTCH + 4.0 + tag.width / 2.0, cy, .Middle, .Ink)
+                    s.close()
+                }
+            }
+        }
+        s.close()
+    }
+    s.close()
+    s
+}
