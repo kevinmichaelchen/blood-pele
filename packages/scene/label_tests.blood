@@ -93,10 +93,10 @@ test "HTML tags style, nest, close and drop attributes" {
     assert svg.contains("font-style=\"italic\"")
     assert svg.contains("text-decoration=\"underline\"")
     assert svg.contains("text-decoration=\"line-through\"")
-    assert svg.contains("baseline-shift=\"sub\"")
-    assert svg.contains("baseline-shift=\"super\"")
+    assert svg.contains("dy=\"")
+    assert svg.contains("dy=\"-")
     assert !svg.contains("onclick")
-    assert lay("<span class=\"x\"><blink>hi</blink></span>").lines[0].text == "hi"
+    assert lay("<span class=\"x\"><small>hi</small></span>").lines[0].text == "hi"
     assert lay("<b>unclosed").lines[0].runs[0].font.bold
     assert lay("a <b>b<i>c</b>d").lines[0].text == "a bcd"
 }
@@ -281,4 +281,23 @@ test "random labels wrap within width and lose no visible text" (seed: u64, mut 
         assert got_plain == expected_plain
         iter += 1
     }
+}
+
+test "angle brackets that are not HTML stay as text" {
+    let m = TableMeasure {}
+    for raw in ["List<String> x", "if (a<b && c>d)", "Map<K, V>", "a <- b -> c"] {
+        assert layout(raw, Font {}, .None, false, m).lines[0].text == raw
+    }
+    assert layout("<img src=x onerror=alert(1)>pic", Font {}, .None, false, m).lines[0].text == "pic"
+}
+
+test "shortening keeps styles, fits, and is quick on long text" {
+    let m = TableMeasure {}
+    let raw = "<b>bold</b> "
+    for _ in 0..40_000 { raw.push("words ") }
+    let l = shorten(layout(raw, Font {}, .None, false, m), 120.0, m)
+    assert l.width <= 120.0
+    assert l.lines[0].text.starts_with("bold words")
+    assert l.lines[0].text.ends_with("…")
+    assert l.lines[0].runs[0].font.bold
 }

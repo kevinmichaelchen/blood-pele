@@ -520,8 +520,6 @@ priv fn shifted_item(item: scene.Item, dx: f64, dy: f64) -> scene.Item {
             for r in t.runs {
                 truns.push(scene.TextRun {
                     text: r.text.clone(),
-                    x: r.x,
-                    width: r.width,
                     font: r.font,
                     underline: r.underline,
                     strike: r.strike,

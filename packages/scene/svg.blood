@@ -189,26 +189,18 @@ priv fn tspan_style(mut out: std.bytes.Bytes, r: TextRun, base_font: Font) {
         }
         out.push_byte('"')
     }
-    if r.shift == .Sub {
-        out.push_str(" baseline-shift=\"sub\"")
-    } else if r.shift == .Sup {
-        out.push_str(" baseline-shift=\"super\"")
-    }
 }
 
 priv fn write_text(mut out: std.bytes.Bytes, t: Text, base: f64, colors: Colors) {
     out.push_str("<text")
     attr(mut out, "x", t.x)
     attr(mut out, "y", t.y)
-    if t.runs.len() > 0 {
-        out.push_str(" text-anchor=\"start\" xml:space=\"preserve\"")
-    } else {
-        match t.anchor {
-            .Start => {}
-            .Middle => out.push_str(" text-anchor=\"middle\""),
-            .End => out.push_str(" text-anchor=\"end\""),
-        }
+    match t.anchor {
+        .Start => {}
+        .Middle => out.push_str(" text-anchor=\"middle\""),
+        .End => out.push_str(" text-anchor=\"end\""),
     }
+    if !t.runs.is_empty() { out.push_str(" xml:space=\"preserve\"") }
     if t.font.size != base { attr(mut out, "font-size", t.font.size) }
     if t.font.bold { out.push_str(" font-weight=\"bold\"") }
     if t.font.italic { out.push_str(" font-style=\"italic\"") }
@@ -218,15 +210,14 @@ priv fn write_text(mut out: std.bytes.Bytes, t: Text, base: f64, colors: Colors)
     if t.runs.len() == 0 {
         xml.escape_text(mut out, t.text)
     } else {
-        let left = match t.anchor {
-            .Start => t.x,
-            .Middle => t.x - t.width / 2.0,
-            .End => t.x - t.width,
-        }
+        // Runs follow one another, so they still join up in a font wider or narrower than the
+        // one measured. `dy` is used because not every viewer draws `baseline-shift`.
+        let raised = 0.0
         for r in t.runs {
+            let target = match r.shift { .Normal => 0.0, .Sub => t.font.size * 0.2, .Sup => -t.font.size * 0.35 }
             out.push_str("<tspan")
-            attr(mut out, "x", left + r.x)
-            attr(mut out, "y", t.y)
+            if target != raised { attr(mut out, "dy", target - raised) }
+            raised = target
             tspan_style(mut out, r, t.font)
             out.push_byte('>')
             xml.escape_text(mut out, r.text)

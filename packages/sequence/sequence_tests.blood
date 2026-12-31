@@ -881,7 +881,7 @@ test "styled labels come from the shared label module" {
     assert svg.contains("font-weight=\"bold\"")
     assert svg.contains("font-style=\"italic\"")
     assert svg.contains("line-through")
-    assert svg.contains("baseline-shift=\"sub\"")
+    assert svg.contains("dy=\"")
     assert svg.contains("**literal**")
     assert svg.contains("H") && svg.contains("O")
     assert svg.contains("&lt;tag&gt;")

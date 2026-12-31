@@ -70,14 +70,12 @@ pub struct Shape {
 @derive(Copy, Eq, Show)
 pub enum Anchor { Start, Middle, End }
 
-/// One styled run of a text line, positioned from the line's left edge.
+/// One styled run of a text line.
 pub struct TextRun {
     pub text: str
-    pub x: f64
-    pub width: f64
     pub font: Font
-    pub underline: bool = false,
-    pub strike: bool = false,
+    pub underline: bool = false
+    pub strike: bool = false
     pub shift: Shift = .Normal
 }
 
