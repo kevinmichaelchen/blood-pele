@@ -1,6 +1,6 @@
 namespace pele
 
-priv const USAGE: str = "usage: pele [FILE] [-o OUT] [--width PX] [--theme light|dark|css] [--check]\nReads standard input when FILE is missing or -.\n"
+priv const USAGE: str = "usage: pele [FILE] [-o OUT] [--width PX] [--theme light|dark|css] [--today YYYY-MM-DD] [--check]\nReads standard input when FILE is missing or -.\n"
 
 /// Exit codes: 0 drawn, 1 the diagram or file is at fault, 2 the command is.
 pub fn main() -> u8 {
@@ -29,7 +29,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { st
         i += 1
         if a == "--check" { checking = true; continue }
         if a == "--help" || a == "-h" { std.sys.Stdio.write_out(USAGE)?; return 0 }
-        if a == "-o" || a == "--width" || a == "--theme" {
+        if a == "-o" || a == "--width" || a == "--today" || a == "--theme" {
             if i == args.len() { return usage() }
             let v = args[i].clone()
             i += 1
@@ -39,6 +39,11 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { st
                     let w = std.num.parse_f64(v) ?? 0.0
                     if !std.f64.is_finite(w) || w <= 0.0 { return usage() }
                     options.max_width = .Some(w)
+                }
+                "--today" => {
+                    let day = gantt.parse_date(v, "YYYY-MM-DD", 0)
+                    if day is .None { return usage() }
+                    options.today = .Some((day.unwrap_or(0) / 86_400_000).to_i32())
                 }
                 _ => match v {
                     "light" => colors = .Light,

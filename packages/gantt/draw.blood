@@ -185,7 +185,7 @@ pub fn draw<M: scene.Measure>(model: Gantt, src: scene.Source, options: scene.Op
     let start: i64 = std.i64.MAX
     let stop: i64 = std.i64.MIN
     for t in model.tasks {
-        if t.start_ms is .Some(s) && t.end_ms is .Some(e) {
+        if t.start_ms is .Some(s) && t.drawn_end is .Some(e) {
             if s < start { start = s }
             if e > stop { stop = e }
             if e < s && e < stop { stop = s }
@@ -196,7 +196,7 @@ pub fn draw<M: scene.Measure>(model: Gantt, src: scene.Source, options: scene.Op
     let lo: i64 = std.i64.MAX
     let hi: i64 = std.i64.MIN
     for t in model.tasks {
-        if t.start_ms is .Some(s) && t.end_ms is .Some(e) {
+        if t.start_ms is .Some(s) && t.drawn_end is .Some(e) {
             let a = std.num.min(s, e)
             let b = std.num.max(s, e)
             if a < lo { lo = a }
@@ -270,7 +270,7 @@ pub fn draw<M: scene.Measure>(model: Gantt, src: scene.Source, options: scene.Op
             let assigned: Vec<u64> = Vec.filled(group.len(), 0)
             for gi in 0..group.len() {
                 let ti = group[gi]
-                if model.tasks[ti].start_ms is .Some(s) && model.tasks[ti].end_ms is .Some(e) {
+                if model.tasks[ti].start_ms is .Some(s) && model.tasks[ti].drawn_end is .Some(e) {
                     let r: u64 = 0
                     while r < free.len() && (s < free[r] || s == free[r]) { r += 1 }
                     if r == free.len() { free.push(e) } else { free[r] = e }
@@ -409,7 +409,7 @@ pub fn draw<M: scene.Measure>(model: Gantt, src: scene.Source, options: scene.Op
         let lab = scene.layout(raw, label_font, .None, false, m)
         let bi = bars.len()
         let bar = Bar { task: ti, row, label: scene.Label {}, anchor: .Middle }
-        if model.tasks[ti].start_ms is .Some(s) && model.tasks[ti].end_ms is .Some(e) {
+        if model.tasks[ti].start_ms is .Some(s) && model.tasks[ti].drawn_end is .Some(e) {
             let flags = model.tasks[ti].flags
             let x0 = x_at(s, start, stop, scale, plot_x0, plot_w)
             let x1 = x_at(e, start, stop, scale, plot_x0, plot_w)
@@ -625,6 +625,16 @@ pub fn draw<M: scene.Measure>(model: Gantt, src: scene.Source, options: scene.Op
         })
     }
     s.close()
+
+    if options.today is .Some(day) && model.today_marker.trim() != "off" && day.to_i64() * 86_400_000 >= start && day.to_i64() * 86_400_000 <= stop && stop > start {
+        let now = day.to_i64() * 86_400_000
+        let x = x_at(now, start, stop, scale, plot_x0, plot_w)
+        let top = plot_top - grid_lead
+        s.open(scene.Group { class: "today" })
+        s.shape(scene.Shape { geom: .Path { segs: [.Move { x, y: top }, .Line { x, y: plot_bottom }] }, stroke: .Critical, width: 2.0 })
+        s.shape(scene.Shape { geom: .Path { segs: [.Move { x: x - 4.0, y: top - 5.0 }, .Line { x: x + 4.0, y: top - 5.0 }, .Line { x, y: top + 1.0 }, .Close] }, fill: .Critical })
+        s.close()
+    }
 
     // Vertical markers.
     for vl in vert_labels {

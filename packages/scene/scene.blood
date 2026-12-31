@@ -34,6 +34,8 @@ pub enum Paint {
     Accent
     Critical
     Series(u32)
+    /// A light wash of `Series` of the same number, for boxes with ordinary text on them.
+    Tint(u32)
     /// Text drawn on top of `Series` of the same number.
     OnSeries(u32)
     Fixed(u32)
@@ -160,6 +162,8 @@ pub struct Options {
     pub padding: f64 = 8.0
     /// The width available. A type that can draw itself narrower does so.
     pub max_width: Option<f64> = .None
+    /// The day to mark as today, in days since 1970. Drawing never reads a clock.
+    pub today: Option<i32> = .None
     pub max_input: u64 = 262_144
     pub max_nodes: u64 = 5_000
     pub max_edges: u64 = 10_000

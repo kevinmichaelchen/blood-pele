@@ -106,6 +106,11 @@ priv fn series_paint(src: scene.Source, idx: u32) -> scene.Paint {
     .Series(idx)
 }
 
+priv fn tint_paint(src: scene.Source, idx: u32) -> scene.Paint {
+    if palette_of(src, idx) is .Some(rgba) { return .Fixed((rgba & 0xffffff00) | 0x29) }
+    .Tint(idx)
+}
+
 priv fn on_paint(src: scene.Source, idx: u32) -> scene.Paint {
     if palette_of(src, idx) is .Some(rgba) {
         let r = ((rgba >> 24) & 0xff).to_f64()
@@ -434,8 +439,8 @@ priv fn vertical<M: scene.Measure>(model: Timeline, src: scene.Source, options: 
                     s.close()
                     let crect = scene.Rect { x: events_x, y: card_y, w: event_w, h: eh }
                     s.open(scene.Group { role: .Node, class: "event", id: ev_id.clone(), bounds: .Some(crect) })
-                    let stroke: scene.Paint = if sidx_opt is .Some(i) { series_paint(src, i) } else { .Muted }
-                    s.shape(scene.Shape { geom: .Box { rect: crect, radius: 4.0 }, fill: .Surface, stroke, width: 1.0 })
+                    let fill: scene.Paint = if sidx_opt is .Some(i) { tint_paint(src, i) } else { .Surface }
+                    s.shape(scene.Shape { geom: .Box { rect: crect, radius: 4.0 }, fill })
                     scene.put(mut s, evs[j], events_x + event_w / 2.0, ev_cy, .Middle, .Ink)
                     s.close()
                 }
@@ -659,8 +664,8 @@ priv fn horizontal<M: scene.Measure>(model: Timeline, src: scene.Source, options
                     }
                     let crect = scene.Rect { x, y: card_y, w: col_w, h: eh }
                     s.open(scene.Group { role: .Node, class: "event", id: ev_id.clone(), bounds: .Some(crect) })
-                    let stroke: scene.Paint = if sidx_opt is .Some(i) { series_paint(src, i) } else { .Muted }
-                    s.shape(scene.Shape { geom: .Box { rect: crect, radius: 4.0 }, fill: .Surface, stroke, width: 1.0 })
+                    let fill: scene.Paint = if sidx_opt is .Some(i) { tint_paint(src, i) } else { .Surface }
+                    s.shape(scene.Shape { geom: .Box { rect: crect, radius: 4.0 }, fill })
                     scene.put(mut s, evs[j], cx, card_y + eh / 2.0, .Middle, .Ink)
                     s.close()
                 }

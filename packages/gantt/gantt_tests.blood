@@ -218,14 +218,14 @@ test "hostile schedules finish at once or fail clearly" {
     assert m.tasks[0].end_ms.is_some()
     let end = m.tasks[0].end_ms.unwrap_or(0)
     assert end > ms(102023, 1, 1)
-    // Excluding every weekday fails with a limit rather than spinning.
+    // Excluding every weekday fails with a clear error rather than spinning.
     let text = "gantt\n dateFormat YYYY-MM-DD\n excludes weekends monday tuesday wednesday thursday friday\n A :a, 2019-02-01, 7d\n"
     let src = scene.read(text)?
     let limited = false
     let dummy = Gantt {}
     let parsed = parse(src) catch {
-        scene.Error.Limit { .. } => { limited = true; dummy }
-        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => { assert false; dummy }
+        scene.Error.Syntax { message, .. } => { limited = message.contains("never ends"); dummy }
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => { assert false; dummy }
     }
     let _ = parsed
     assert limited
@@ -476,4 +476,33 @@ test "mutated gantt text never traps or hangs" (seed: u64, mut random: std.Tape)
         assert mutated_ok(text)
         iter += 1
     }
+}
+
+test "tasks may wait for later ones in any order, but not for themselves" {
+    let text = "gantt\n dateFormat YYYY-MM-DD\n"
+    for i in 0..600 { text.push("T$i :t$i, after t${i + 1}, 1d\n") }
+    text.push("Last :t600, 2024-01-01, 1d\n")
+    let m = model_of(text)?
+    for t in m.tasks { assert t.end_ms.is_some() }
+    let round = model_of("gantt\n dateFormat YYYY-MM-DD\n A :a, after b, 1d\n B :b, after a, 1d\n") catch {
+        e => { assert e.message().contains("waits for itself"); return }
+    }
+    let _ = round
+    assert false
+}
+
+test "a bar stops before the excluded days that follow it" {
+    let m = model_of("gantt\n dateFormat YYYY-MM-DD\n excludes weekends\n A :a, 2024-01-03, 3d\n B :b, after a, 1d\n")?
+    let day: i64 = 86_400_000
+    assert m.tasks[0].drawn_end.unwrap_or(0) - m.tasks[0].start_ms.unwrap_or(0) == 3 * day
+    assert m.tasks[1].start_ms.unwrap_or(0) - m.tasks[0].start_ms.unwrap_or(0) == 5 * day
+}
+
+test "today is marked only when it is given" {
+    let src = scene.read("gantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 3d\n")?
+    let model = parse(src)?
+    let with = draw(model, src, scene.Options { today: .Some(19_724) }, scene.TableMeasure {})
+    assert scene.check(with).is_empty()
+    assert scene.to_svg(with).contains("pele-today")
+    assert !scene.to_svg(draw(model, src, scene.Options {}, scene.TableMeasure {})).contains("pele-today")
 }

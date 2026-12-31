@@ -25,6 +25,8 @@ pub struct Task {
     pub prev: Option<u64> = .None
     pub start_ms: Option<i64> = .None
     pub end_ms: Option<i64> = .None
+    /// Where the bar stops. Earlier than `end_ms` when excluded days follow the last day of work.
+    pub drawn_end: Option<i64> = .None
     pub manual_end: bool = false
     pub clickable: bool = false
 }
@@ -424,7 +426,7 @@ fn in_range(ms: i64) -> bool {
     year >= -MAX_YEAR && year <= MAX_YEAR
 }
 
-priv fn extend_end(ex: Excl, start: i64, initial_end: i64) -> i64 fails { scene.Error } {
+priv fn extend_end(ex: Excl, start: i64, initial_end: i64, line: u64) -> i64 fails { scene.Error } {
     if !ex.active || initial_end <= start { return initial_end }
     let start_day = floor_div(start, 86_400_000)
     let end = initial_end
@@ -442,7 +444,21 @@ priv fn extend_end(ex: Excl, start: i64, initial_end: i64) -> i64 fails { scene.
         end = next
         mut_round += 1
     }
-    fail .Limit { what: "excluded dates", max: 256 }
+    fail .Syntax { line, message: "This task never ends, because too many days are excluded." }
+}
+
+/// Moves the end of a bar back over excluded days in which no work is left to do.
+priv fn trim_end(ex: Excl, start: i64, end: i64) -> i64 {
+    let day = floor_div(end - 1, 86_400_000)
+    let first = floor_div(start, 86_400_000)
+    // The end is only ever moved over whole days, so a part day at the end is work.
+    if floor_mod(end, 86_400_000) != 0 { return end }
+    for _ in 0..400 {
+        if day <= first { return end }
+        if invalid_in_range(ex, day, day) == 0 { return (day + 1) * 86_400_000 }
+        day -= 1
+    }
+    end
 }
 
 priv fn ref_ids(text: str, keyword: str) -> Option<Vec<str>> {
@@ -458,12 +474,15 @@ priv fn schedule(mut m: Gantt) fails { scene.Error } {
     let ex = build_excl(m)
     let prev_processed: u64 = 0
     let passes: u64 = 0
-    let max_passes: u64 = std.num.min(m.tasks.len() + 1, 256)
+    let max_passes: u64 = m.tasks.len() + 2
     let mut_work: u64 = 0
     let done = false
     while !done && passes < max_passes {
         let processed: u64 = 0
-        for ti in 0..m.tasks.len() {
+        for k in 0..m.tasks.len() {
+            // Tasks may wait for ones above or below them, so passes go both ways.
+            let ti = if passes % 2 == 0 { k } else { m.tasks.len() - 1 - k }
+            if m.tasks[ti].end_ms is .Some(_) { processed += 1; continue }
             mut_work += 1
             if mut_work > 2_000_000 { fail .Limit { what: "scheduling steps", max: 2_000_000 } }
             let raw_start_opt: Option<str> = m.tasks[ti].raw_start.clone()
@@ -482,16 +501,18 @@ priv fn schedule(mut m: Gantt) fails { scene.Error } {
                 if ref_ids(raw_start, "after") is .Some(ids) {
                     let found = false
                     let best: Option<i64> = .None
+                    let waiting = false
                     for id in ids {
                         mut_work += 1
                         if m.by_id.lookup(id) is .Some(idx) {
                             found = true
                             if m.tasks[idx].end_ms is .Some(e) {
                                 if best is .None || e > best.unwrap_or(e) { best = .Some(e) }
-                            }
+                            } else { waiting = true }
                         }
                     }
-                    if best is .Some(v) { start_opt = .Some(v) }
+                    if waiting { start_opt = .None }
+                    else if best is .Some(v) { start_opt = .Some(v) }
                     else if !found { start_opt = .Some(ANCHOR_MS) }
                 } else {
                     let parsed = parse_date(raw_start, m.date_format, ANCHOR_MS)
@@ -515,16 +536,19 @@ priv fn schedule(mut m: Gantt) fails { scene.Error } {
             if ref_ids(raw_end, "until") is .Some(ids) {
                 let found = false
                 let best: Option<i64> = .None
+                let waiting = false
                 for id in ids {
                     mut_work += 1
                     if m.by_id.lookup(id) is .Some(idx) {
                         found = true
                         if m.tasks[idx].start_ms is .Some(s) {
                             if best is .None || s < best.unwrap_or(s) { best = .Some(s) }
-                        }
+                        } else { waiting = true }
                     }
                 }
-                if best is .Some(v) { end_opt = .Some(v) }
+                manual = true
+                if waiting { end_opt = .None }
+                else if best is .Some(v) { end_opt = .Some(v) }
                 else if !found { end_opt = .Some(ANCHOR_MS) }
             } else {
                 match parse_date(raw_end, m.date_format, ANCHOR_MS) {
@@ -552,16 +576,20 @@ priv fn schedule(mut m: Gantt) fails { scene.Error } {
                 continue
             }
             let mut_end = end_opt.unwrap_or(start)
-            if !manual && ex.active { mut_end = extend_end(ex, start, mut_end)? }
+            if !manual && ex.active { mut_end = extend_end(ex, start, mut_end, task_line)? }
             if !in_range(mut_end) { fail .Limit { what: "date range", max: MAX_YEAR.to_u64() } }
             m.tasks[ti].end_ms = .Some(mut_end)
+            m.tasks[ti].drawn_end = .Some(if manual || !ex.active { mut_end } else { trim_end(ex, start, mut_end) })
             m.tasks[ti].manual_end = manual
             processed += 1
         }
         let total = m.tasks.len()
         if processed == total { done = true }
-        else if processed == prev_processed { done = true }
+        else if passes > 0 && processed == prev_processed { done = true }
         prev_processed = processed
         passes += 1
+    }
+    for t in m.tasks {
+        if t.end_ms is .None { fail .Syntax { line: t.line, message: "Task \"${t.label}\" waits for itself." } }
     }
 }

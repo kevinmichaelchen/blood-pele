@@ -27,7 +27,7 @@ priv fn named(p: Paint) -> Option<(str, str, str, str)> {
         .Border => .Some(("b", "--pele-border", "#8a8a8a", "#7c7c7c")),
         .Accent => .Some(("c", "--pele-accent", "#5b7bd5", "#7d9bec")),
         .Critical => .Some(("x", "--pele-critical", "#e45756", "#ff7b7a")),
-        .None | .Series(_) | .OnSeries(_) | .Fixed(_) => .None,
+        .None | .Series(_) | .Tint(_) | .OnSeries(_) | .Fixed(_) => .None,
     }
 }
 
@@ -81,7 +81,7 @@ priv fn paint(p: Paint, colors: Colors) -> str {
         }
     }
     match p {
-        .Series(i) => {
+        .Series(i) | .Tint(i) => {
             let k = i % 8
             let c = hex(SERIES[k.to_u64()])
             if colors == .Variables { "var(--pele-series-${k + 1},$c)" } else { c }
@@ -151,6 +151,7 @@ priv fn write_shape(mut out: std.bytes.Bytes, s: Shape, colors: Colors) {
         .Path { segs } => path(mut out, segs),
     }
     text_attr(mut out, "fill", paint(s.fill, colors))
+    if s.fill is .Tint(_) { out.push_str(" fill-opacity=\"0.16\"") }
     if s.stroke != .None {
         text_attr(mut out, "stroke", paint(s.stroke, colors))
         if s.width != 1.0 { attr(mut out, "stroke-width", s.width) }
@@ -241,7 +242,7 @@ pub fn safe_link(href: str) -> bool {
         let u: u32 = c
         if u < 32 { return false }
     }
-    if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:") { return true }
+    if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:") || low.starts_with("tel:") { return true }
     let colon = low.find(":") catch { NotFound => return true }
     // A colon after the first slash, question mark or hash is part of the path, not a scheme.
     for stop in ["/", "?", "#"] {

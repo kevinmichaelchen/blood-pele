@@ -84,6 +84,7 @@ pub fn read(input: str, options: Options = Options {}) -> Source fails { Error }
         read_yaml(std.text.join(raw.slice(i + 1, end), "\n"), "", mut front)
         for (k, v) in front.entries() {
             if k == "title" { title = .Some(v.clone()) }
+            if k == "displayMode" { config.insert("gantt.displayMode", v.clone()) }
             if k.starts_with("config.") { config.insert(k[7..k.len()].clone(), v.clone()) }
         }
         i = end + 1
