@@ -73,3 +73,15 @@ test "whole values are shown without a decimal point" {
     assert svg.contains("a [900]")
     assert svg.contains("b [0.25]")
 }
+
+test "legend and title use styled labels" {
+    let s = drawn("pie title <b>Pets</b>\n\"<i>Dogs</i> &amp; <del>Cats</del> **literal**\" : 3\n\"Birds\" : 1")?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("font-weight=\"bold\"")
+    assert svg.contains("font-style=\"italic\"")
+    assert svg.contains("line-through")
+    assert svg.contains("&amp;")
+    assert svg.contains("**literal**")
+    assert !svg.contains("<b>") && !svg.contains("<del>")
+}

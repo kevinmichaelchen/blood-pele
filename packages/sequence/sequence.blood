@@ -132,89 +132,21 @@ priv fn clean_tail(raw: str) -> str {
     let at: u64 = 0
     while at < n {
         let b = raw.byte(at)
-        if b == 35 {
+        if b == 35 || b == 38 {
             let j = at + 1
-            while j < n && (std.text.is_ascii_alnum(raw.byte(j))) { j += 1 }
+            if b == 38 && j < n && raw.byte(j) == 35 { j += 1 }
+            while j < n && std.text.is_ascii_alnum(raw.byte(j)) { j += 1 }
             if j > at + 1 && j < n && raw.byte(j) == 59 {
                 at = j + 1
                 continue
             }
+            if b == 38 { at += 1; continue }
             return raw[0..at].trim().clone()
         }
         if b == 59 { return raw[0..at].trim().clone() }
         at += 1
     }
     raw.trim().clone()
-}
-
-priv fn entity_value(name: str) -> Option<u32> {
-    match name {
-        "amp" => .Some(38), "lt" => .Some(60), "gt" => .Some(62), "quot" => .Some(34),
-        "apos" => .Some(39), "nbsp" => .Some(160), "infin" => .Some(8734), "hearts" => .Some(9829),
-        "copy" => .Some(169), "reg" => .Some(174), "mdash" => .Some(8212), "ndash" => .Some(8211),
-        "hellip" => .Some(8230), "larr" => .Some(8592), "rarr" => .Some(8594), "uarr" => .Some(8593),
-        "darr" => .Some(8595), "check" => .Some(10003), "cross" => .Some(10007), "spades" => .Some(9824),
-        "clubs" => .Some(9827), "diams" => .Some(9830), "sim" => .Some(8764), "le" => .Some(8804),
-        "ge" => .Some(8805), "ne" => .Some(8800), "times" => .Some(215), "divide" => .Some(247),
-        _ => .None,
-    }
-}
-
-/// Mermaid writes `#9829;` and `#infin;` for characters; HTML entities work too.
-pub fn decode_entities(raw: str) -> str {
-    let n = raw.len()
-    let at: u64 = 0
-    let changed = false
-    let out = ""
-    while at < n {
-        let b = raw.byte(at)
-        if b == 35 || b == 38 {
-            let j = at + 1
-            if b == 38 && j < n && raw.byte(j) == 35 { j += 1 }
-            let start = j
-            if b == 38 && j + 1 < n && (raw.byte(j) == 120 || raw.byte(j) == 88) {
-                // Hex numeric entity.
-                j += 1
-                let hex_start = j
-                while j < n && std.text.is_ascii_hexdigit(raw.byte(j)) { j += 1 }
-                if j > hex_start && j < n && raw.byte(j) == 59 {
-                    let digits = raw[hex_start..j].clone()
-                    let v = std.num.parse_u64(digits) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
-                    if v > 0 && v <= 0x10ffff && !(v >= 0xd800 && v <= 0xdfff) {
-                        std.text.push_scalar(mut out, v.to_u32())
-                        changed = true
-                        at = j + 1
-                        continue
-                    }
-                }
-            } else {
-                while j < n && std.text.is_ascii_alnum(raw.byte(j)) { j += 1 }
-                if j > start && j < n && raw.byte(j) == 59 {
-                    let name = raw[start..j].clone()
-                    let all_digits = name.len() > 0
-                    for c in name.chars() {
-                        let u: u32 = c
-                        if u < 48 || u > 57 { all_digits = false }
-                    }
-                    let value: Option<u32> = if all_digits {
-                        let v = std.num.parse_u64(name) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
-                        if v > 0 && v <= 0x10ffff && !(v >= 0xd800 && v <= 0xdfff) { .Some(v.to_u32()) } else { .None }
-                    } else { entity_value(name) }
-                    if value is .Some(cp) {
-                        std.text.push_scalar(mut out, cp)
-                        changed = true
-                        at = j + 1
-                        continue
-                    }
-                }
-            }
-        }
-        // Copy one UTF-8 scalar.
-        let decoded = std.text.decode_char(raw, at)
-        std.text.push_char(mut out, decoded.c)
-        at += decoded.len
-    }
-    if changed { out } else { raw.clone() }
 }
 
 /// Splits `raw` at the prefix `wrap:` or `nowrap:`. Returns the text and its explicit wrap setting.
@@ -235,7 +167,7 @@ priv fn extract_wrap(raw: str) -> (str, Option<bool>) {
 
 priv fn parse_message_text(raw: str, auto_wrap: bool) -> (str, bool) {
     let (text, flag) = extract_wrap(raw)
-    (decode_entities(text), flag ?? auto_wrap)
+    (text, flag ?? auto_wrap)
 }
 
 /// Matches a keyword at the start of `line`, followed by whitespace or the end.
@@ -399,14 +331,14 @@ priv fn parse_declaration(rest: str, draw_kind: str, line: u64) -> Declaration f
         let (ckind, calias, cwrap) = parse_participant_config(c, line)?
         if ckind is .Some(k) { kind = k }
         if alias is .None && calias is .Some(a) {
-            alias = .Some(decode_entities(a))
+            alias = .Some(a.clone())
             wrap = cwrap
         }
     }
     Declaration {
         id,
         kind,
-        label: if alias is .Some(a) { .Some(decode_entities(a)) } else { .None },
+        label: alias.clone(),
         wrap,
         config,
     }
@@ -440,7 +372,7 @@ priv fn declare_actor(mut b: Builder, d: Declaration, line: u64, creating: bool)
     let created: Option<u64> = if creating { .Some(b.seq.entries.len()) } else { .None }
     b.seq.actors.push(Actor {
         id: d.id.clone(),
-        label: decode_entities(label),
+        label: label.clone(),
         kind: d.kind.clone(),
         wrap,
         box_id: box,
@@ -751,7 +683,7 @@ priv fn parse_box(mut b: Builder, rest: str, line_no: u64) {
     let (title, flag) = extract_wrap(title_raw)
     let wrap = flag ?? b.auto_wrap
     let box = b.seq.boxes.len()
-    b.seq.boxes.push(Box { name: decode_entities(title), fill: color, wrap })
+    b.seq.boxes.push(Box { name: title.clone(), fill: color, wrap })
     b.current_box = .Some(box)
     b.box_line = line_no
 }
@@ -876,7 +808,7 @@ priv fn parse_acc_descr_block(src: scene.Source, mut b: Builder, rest: str, star
             fail .Syntax { line: start_line, message: "accDescr has no closing brace." }
         }
     }
-    b.seq.acc_descr = .Some(decode_entities(std.text.join(parts, "\n")))
+    b.seq.acc_descr = .Some(scene.decode_entities(std.text.join(parts, "\n")))
 }
 
 /// Parses a sequence diagram. `options` bounds the work; source line numbers survive into errors.
@@ -1009,7 +941,7 @@ priv fn parse_lines(src: scene.Source, options: scene.Options) -> Sequence fails
             let rest = raw[8..raw.len()].trim().clone()
             if rest.starts_with(":") {
                 let value = rest[1..rest.len()].trim().clone()
-                b.seq.acc_title = .Some(decode_entities(value))
+                b.seq.acc_title = .Some(scene.decode_entities(value))
             } else {
                 fail .Syntax { line: at_line, message: "Expected \":\" after accTitle." }
             }
@@ -1020,7 +952,7 @@ priv fn parse_lines(src: scene.Source, options: scene.Options) -> Sequence fails
             let rest = raw[8..raw.len()].trim().clone()
             if rest.starts_with(":") {
                 let value = rest[1..rest.len()].trim().clone()
-                b.seq.acc_descr = .Some(decode_entities(value))
+                b.seq.acc_descr = .Some(scene.decode_entities(value))
                 i += 1
             } else if rest.starts_with("{") {
                 i += 1
@@ -1032,13 +964,13 @@ priv fn parse_lines(src: scene.Source, options: scene.Options) -> Sequence fails
         }
         if low.starts_with("title:") {
             let value = raw[6..raw.len()].trim().clone()
-            if !value.is_empty() { b.seq.title = .Some(decode_entities(value)) }
+            if !value.is_empty() { b.seq.title = .Some(value.clone()) }
             i += 1
             continue
         }
         if word_rest(raw, "title") is .Some(rest) {
             let value = rest.trim().clone()
-            if !value.is_empty() { b.seq.title = .Some(decode_entities(value)) }
+            if !value.is_empty() { b.seq.title = .Some(value.clone()) }
             i += 1
             continue
         }

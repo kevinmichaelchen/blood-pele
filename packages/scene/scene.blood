@@ -70,6 +70,17 @@ pub struct Shape {
 @derive(Copy, Eq, Show)
 pub enum Anchor { Start, Middle, End }
 
+/// One styled run of a text line, positioned from the line's left edge.
+pub struct TextRun {
+    pub text: str
+    pub x: f64
+    pub width: f64
+    pub font: Font
+    pub underline: bool = false,
+    pub strike: bool = false,
+    pub shift: Shift = .Normal
+}
+
 /// One line of text. `width` is what the layout measured, so the checker can compare it.
 pub struct Text {
     pub text: str
@@ -80,6 +91,8 @@ pub struct Text {
     pub font: Font
     pub anchor: Anchor = .Middle
     pub paint: Paint = .Ink
+    /// Styled runs from left to right. Empty means the whole line is `text` in `font`.
+    pub runs: Vec<TextRun> = []
 }
 
 /// What a group means. The checker's rules depend on it.

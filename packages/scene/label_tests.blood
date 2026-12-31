@@ -1,0 +1,284 @@
+namespace scene
+
+priv fn lay(raw: str, max_width: Option<f64> = .None, markdown: bool = false, font: Font = Font {}) -> Label {
+    layout(raw, font, max_width, markdown, TableMeasure {})
+}
+
+priv fn styles(raw: str, markdown: bool = false) -> Vec<Run> {
+    let l = lay(raw, .None, markdown)
+    let out: Vec<Run> = []
+    for line in l.lines {
+        for r in line.runs { out.push(Run { text: r.text.clone(), font: r.font, width: r.width, underline: r.underline, strike: r.strike, shift: r.shift }) }
+    }
+    out
+}
+
+priv fn svg_of(raw: str, markdown: bool = false) -> str {
+    let s = Scene { kind: "test", width: 400.0, height: 200.0 }
+    let l = lay(raw, .None, markdown)
+    put(mut s, l, 200.0, 100.0, .Middle, .Ink)
+    to_svg(s)
+}
+
+priv fn line_texts(l: Label) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in l.lines { out.push(line.text.clone()) }
+    out
+}
+
+priv fn cluster_count(s: str) -> u64 {
+    let n = s.len()
+    let at: u64 = 0
+    let c: u64 = 0
+    while at < n {
+        let cl = std.text.cluster_at(s, at)
+        if cl.end <= at { break }
+        at = cl.end
+        c += 1
+    }
+    c
+}
+
+test "layout returns styled lines with size and put draws them" {
+    let m = TableMeasure {}
+    let l = lay("hello")
+    assert l.lines.len() == 1
+    assert l.lines[0].runs.len() == 1
+    assert l.lines[0].text == "hello"
+    assert l.width == m.width("hello", Font {})
+    assert l.height == Font {}.line_height()
+    let s = Scene { kind: "test", width: 200.0, height: 100.0 }
+    put(mut s, l, 100.0, 50.0, .Middle, .Ink)
+    let svg = to_svg(s)
+    assert svg.contains(">hello</text>")
+}
+
+test "entities decode once and unknown forms stay" {
+    let l = lay("#35; #quot; #9829; &lt; &amp; &#39; &#x27; &unknown; #nope;")
+    assert l.lines[0].text == "# \" ♥ < & ' ' &unknown; #nope;"
+    let svg = svg_of("&lt;b&gt; &amp;lt;")
+    assert svg.contains("&lt;b&gt; &amp;lt;")
+    assert !svg.contains("&amp;lt;b")
+}
+
+test "HTML tags style, nest, close and drop attributes" {
+    let nested = styles("<B>bo<I>it</I>ld</B>")
+    let found_bold = false
+    let found_italic = false
+    for r in nested {
+        if r.text.trim() == "bo" && r.font.bold { found_bold = true }
+        if r.text == "it" && r.font.bold && r.font.italic { found_italic = true }
+        if r.text == "ld" && r.font.bold { found_bold = true }
+    }
+    let runs = styles("<strong>strong</strong> <em>em</em> <u>under</u> <s>strike</s> <del>del</del> <code>mono</code> <sub>2</sub> <sup>3</sup>")
+    let found_strong = false
+    let found_em = false
+    let found_under = false
+    let found_strike = false
+    let found_mono = false
+    let found_sub = false
+    let found_sup = false
+    for r in runs {
+        if r.text == "strong" && r.font.bold { found_strong = true }
+        if r.text == "em" && r.font.italic { found_em = true }
+        if r.text == "under" && r.underline { found_under = true }
+        if r.text == "strike" && r.strike { found_strike = true }
+        if r.text == "mono" && r.font.mono { found_mono = true }
+        if r.text == "2" && r.shift == .Sub { found_sub = true }
+        if r.text == "3" && r.shift == .Sup { found_sup = true }
+    }
+    assert found_bold && found_italic && found_strong && found_em && found_under && found_strike && found_mono && found_sub && found_sup
+    let svg = svg_of("<b onclick=\"evil()\">x</b> <i>y</i> <u>z</u> <del>g</del> <code>c</code> H<sub>2</sub>O x<sup>2</sup>")
+    assert svg.contains("font-weight=\"bold\"")
+    assert svg.contains("font-style=\"italic\"")
+    assert svg.contains("text-decoration=\"underline\"")
+    assert svg.contains("text-decoration=\"line-through\"")
+    assert svg.contains("baseline-shift=\"sub\"")
+    assert svg.contains("baseline-shift=\"super\"")
+    assert !svg.contains("onclick")
+    assert lay("<span class=\"x\"><blink>hi</blink></span>").lines[0].text == "hi"
+    assert lay("<b>unclosed").lines[0].runs[0].font.bold
+    assert lay("a <b>b<i>c</b>d").lines[0].text == "a bcd"
+}
+
+test "script and style drop their content" {
+    assert lay("a<script type=\"x\">bad </scriptx> <b>no</b></SCRIPT>b<style>.x{}</style>c").lines[0].text == "abc"
+    assert lay("a<SCRIPT>unclosed").lines[0].text == "a"
+    assert lay("<style></style>ok").lines[0].text == "ok"
+}
+
+test "markdown styles and leaves private variables alone" {
+    let runs = styles("**bold** *it* `code` ~~strike~~ _private_var", true)
+    let b = false
+    let i = false
+    let c = false
+    let s = false
+    let private_text = ""
+    for r in runs {
+        if r.text == "bold" && r.font.bold { b = true }
+        if r.text == "it" && r.font.italic { i = true }
+        if r.text == "code" && r.font.mono { c = true }
+        if r.text == "strike" && r.strike { s = true }
+        if r.text.contains("_private_var") && !r.font.italic { private_text = r.text.trim().clone() }
+    }
+    assert b && i && c && s
+    assert private_text == "_private_var"
+    assert lay("**bold**", .None, false).lines[0].text == "**bold**"
+    assert lay("**unclosed", .None, true).lines[0].text == "**unclosed"
+}
+
+test "sequence and pie leave markdown literal but style HTML" {
+    let l = lay("**bold** <b>bold</b>", .None, false)
+    assert l.lines[0].text == "**bold** bold"
+    let has_bold = false
+    for r in l.lines[0].runs { if r.text == "bold" && r.font.bold { has_bold = true } }
+    assert has_bold
+}
+
+test "line breaks include newline, backslash-n and br in any case" {
+    let l = lay("a\nb\\nc<BR/>d<br />e<br>f")
+    assert line_texts(l) == ["a", "b", "c", "d", "e", "f"]
+    assert lay("a<br/>").lines.len() == 2
+}
+
+test "words wrap within the width and keep all words" {
+    let text = "one two three four five six seven eight"
+    let l = lay(text, .Some(80.0))
+    assert l.lines.len() > 1
+    let m = TableMeasure {}
+    for line in l.lines {
+        assert line.width <= 80.0001
+        assert m.width(line.text, Font {}) == line.width
+    }
+    let joined = std.text.join(line_texts(l), " ")
+    assert joined == text
+}
+
+test "overlong words break between grapheme clusters and never inside emoji" {
+    let l = lay("abcdefghijklmnopqrstuvwxyz", .Some(30.0))
+    assert l.lines.len() > 1
+    for line in l.lines { assert line.width <= 30.0001 }
+    let joined = std.text.join(line_texts(l), "")
+    assert joined == "abcdefghijklmnopqrstuvwxyz"
+    let fam = "👩‍👩‍👧"
+    let text = "$fam$fam$fam$fam"
+    let e = lay(text, .Some(25.0))
+    assert e.lines.len() >= 4
+    for line in e.lines {
+        assert line.text == fam || line.text == ""
+    }
+    assert std.text.join(line_texts(e), "") == text
+    // A single cluster wider than the width is allowed on its own line.
+    let wide = lay("W", .Some(2.0), false, Font { size: 100.0 })
+    assert wide.lines.len() == 1 && wide.lines[0].width > 2.0
+}
+
+test "CJK breaks between characters without bad starts or orphans" {
+    let text = "主人读草稿后采纳（成为新版本）"
+    let l = lay(text, .Some(200.0))
+    assert l.lines.len() > 1
+    let lines = line_texts(l)
+    for line in l.lines { assert line.width <= 200.0001 }
+    let last = lines[lines.len() - 1]
+    assert cluster_count(last) >= 3
+    for line in lines {
+        assert !line.starts_with("）") && !line.starts_with("，") && !line.starts_with("。")
+    }
+    let all = std.text.join(lines, "")
+    assert all == text
+    let ja = lay("日本語の文章を適切な幅で折り返します。句読点は行頭に来ません。", .Some(100.0))
+    for line in ja.lines {
+        let t = line.text
+        assert !t.starts_with("、") && !t.starts_with("。")
+        assert line.width <= 100.0001
+    }
+    assert std.text.join(line_texts(ja), "") == "日本語の文章を適切な幅で折り返します。句読点は行頭に来ません。"
+}
+
+test "strikethrough is drawn as a line-through" {
+    assert svg_of("<del>gone</del>").contains("line-through")
+    assert svg_of("~~gone~~", true).contains("line-through")
+}
+
+test "scene check sees overflowing styled labels" {
+    let s = Scene { kind: "test", width: 300.0, height: 120.0 }
+    let b = Rect { x: 10.0, y: 10.0, w: 30.0, h: 40.0 }
+    s.open(Group { role: .Node, class: "node", id: "a", bounds: .Some(b) })
+    put(mut s, lay("**wide**", .None, true), 20.0, 30.0, .Start, .Ink)
+    s.close()
+    let faults = check(s)
+    assert faults.len() == 1
+    assert faults[0].contains("does not fit node a")
+    let ok = Scene { kind: "test", width: 300.0, height: 120.0 }
+    let big = Rect { x: 10.0, y: 10.0, w: 200.0, h: 80.0 }
+    ok.open(Group { role: .Node, class: "node", id: "a", bounds: .Some(big) })
+    put(mut ok, lay("**fits**", .None, true), 110.0, 50.0, .Middle, .Ink)
+    ok.close()
+    assert check(ok).is_empty()
+}
+
+test "large plain and deeply nested inputs finish" {
+    let long = ""
+    for _ in 0..200_000 { long.push("a") }
+    let wrapped = lay(long, .Some(160.0))
+    assert wrapped.lines.len() > 10
+    for line in wrapped.lines { assert line.width <= 160.0001 }
+    assert std.text.join(line_texts(wrapped), "") == long
+    let tags = ""
+    for _ in 0..50_000 { tags.push("<b>") }
+    tags.push("x")
+    for _ in 0..50_000 { tags.push("</b>") }
+    let deep = lay(tags)
+    assert deep.lines[0].text == "x" && deep.lines[0].runs[0].font.bold
+}
+
+priv fn random_text(mut random: std.Tape) -> str {
+    let pieces = ["ab", "cd", " ", " ", "hello", "\n", "<br/>", "中文", "日本語", "，", "。", "（", "）", "👩‍👩‍👧", "✅", "&lt;", "#9829;", "<b>", "</b>", "<i>", "</i>", "<script>x</script>", "&unknown;", "<blink>", "a_private_var", "**", "*", "~~", "`"]
+    let text = ""
+    let n = random.pick(24) + 1
+    for _ in 0..n { text.push(pieces[random.pick(pieces.len())]) }
+    text
+}
+
+priv fn without_space(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if u != 32 && u != 9 && u != 10 && u != 13 { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+test "random labels wrap within width and lose no visible text" (seed: u64, mut random: std.Tape) {
+    let m = TableMeasure {}
+    let rounds: u64 = 80
+    let iter: u64 = 0
+    while iter < rounds {
+        let raw = random_text(mut random)
+        let md = random.pick(2) == 0
+        let font = Font {
+            size: 8.0 + random.pick(16).to_f64(),
+            bold: random.pick(4) == 0,
+            italic: random.pick(4) == 0,
+            mono: random.pick(4) == 0,
+        }
+        let unwrapped = layout(raw, font, .None, md, m)
+        let expected_plain = without_space(std.text.join(line_texts(unwrapped), ""))
+        let width_opt: Option<f64> = if random.pick(4) == 0 { .None } else { .Some(20.0 + random.pick(180).to_f64()) }
+        let wrapped = layout(raw, font, width_opt, md, m)
+        if width_opt is .Some(w) {
+            for line in wrapped.lines {
+                if line.width > w + 0.01 {
+                    // Only a single cluster wider than the width may exceed it.
+                    assert cluster_count(line.text) == 1
+                }
+            }
+        }
+        let got_plain = without_space(std.text.join(line_texts(wrapped), ""))
+        if got_plain != expected_plain {
+            dbg("lost text for raw=[$raw] md=$md expected=[$expected_plain] got=[$got_plain]")
+        }
+        assert got_plain == expected_plain
+        iter += 1
+    }
+}

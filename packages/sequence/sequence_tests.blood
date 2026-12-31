@@ -871,3 +871,30 @@ test "semicolons separate statements but not entities" {
     assert p.actors.len() == 2
     assert p.entries.len() == 2
 }
+
+test "styled labels come from the shared label module" {
+    let src = "sequenceDiagram\n  title <b>Bold</b> title\n  participant A as <i>Alice</i>\n  participant B\n  A->>B: <b>hi</b> <del>gone</del> <br/> **literal**\n  Note over A,B: H<sub>2</sub>O #quot;ok#quot; &lt;tag&gt;"
+    let s = drawn(src)?
+    assert scene.check(s).is_empty()
+    assert message_faults(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("font-weight=\"bold\"")
+    assert svg.contains("font-style=\"italic\"")
+    assert svg.contains("line-through")
+    assert svg.contains("baseline-shift=\"sub\"")
+    assert svg.contains("**literal**")
+    assert svg.contains("H") && svg.contains("O")
+    assert svg.contains("&lt;tag&gt;")
+    assert !svg.contains("&amp;lt;tag")
+    assert !svg.contains("<del>") && !svg.contains("<b>")
+    let m = model_of(src)?
+    assert m.entries[0] is .Message { .. }
+    let lines = text_lines_in_class(s, "edge-label")
+    assert lines.len() == 2
+    let quoted = drawn("sequenceDiagram\n  A->>B: &lt;x&gt; &amp; &#39; &#x27; #quot; #35;")?
+    let qsvg = scene.to_svg(quoted)
+    let qlines = text_lines_in_class(quoted, "edge-label")
+    assert qlines.len() == 1
+    assert qlines[0] == "<x> & ' ' \" #"
+    assert qsvg.contains("&lt;x&gt; &amp; ' ' \" #")
+}

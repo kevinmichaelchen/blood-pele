@@ -53,15 +53,20 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { st
         file = a
     }
     let text = if file == "-" { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } else { std.sys.Fs.read_text(file)? }
-    let drawn = layout(text, options, scene.TableMeasure {}) catch {
-        e => { std.sys.Stdio.eprintln("pele: ${e.message()}"); return 1 }
-    }
     if checking {
+        let drawn = layout(text, options, scene.TableMeasure {}) catch {
+            e => { std.sys.Stdio.eprintln("pele: ${e.message()}"); return 1 }
+        }
         let faults = scene.check(drawn)
         for f in faults { std.sys.Stdio.eprintln("fault: $f") }
         if !faults.is_empty() { return 1 }
+        let svg = scene.to_svg(drawn, options, colors)
+        if out is .Some(path) { std.sys.write_text(path, svg)? } else { std.sys.Stdio.write_out(svg)? }
+        return 0
     }
-    let svg = scene.to_svg(drawn, options, colors)
+    let svg = render(text, options, colors) catch {
+        e => { std.sys.Stdio.eprintln("pele: ${e.message()}"); return 1 }
+    }
     if out is .Some(path) { std.sys.write_text(path, svg)? } else { std.sys.Stdio.write_out(svg)? }
     0
 }

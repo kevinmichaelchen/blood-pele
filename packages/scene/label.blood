@@ -1,0 +1,1103 @@
+/// Styled, wrapped labels shared by every diagram type.
+namespace scene
+
+/// How script text sits on the baseline.
+@derive(Copy, Eq, Show)
+pub enum Shift { Normal, Sub, Sup }
+
+/// One styled run on a line, with its measured width.
+pub struct Run {
+    pub text: str,
+    pub font: Font,
+    pub width: f64 = 0.0,
+    pub underline: bool = false,
+    pub strike: bool = false,
+    pub shift: Shift = .Normal,
+}
+
+/// One laid-out line of styled runs.
+pub struct LabelLine {
+    pub runs: Vec<Run>,
+    /// Decoded plain text, for checking and accessibility.
+    pub text: str,
+    pub width: f64 = 0.0,
+}
+
+/// A laid-out label in lines, with its total size and line spacing.
+pub struct Label {
+    pub lines: Vec<LabelLine> = [],
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+    pub line_height: f64 = 0.0,
+    pub font: Font = Font {},
+}
+
+/// A copy of a label, since labels hold owned text.
+pub fn copy_label(l: Label) -> Label {
+    let lines: Vec<LabelLine> = []
+    for line in l.lines {
+        let runs: Vec<Run> = []
+        for r in line.runs {
+            runs.push(Run {
+                text: r.text.clone(),
+                font: r.font,
+                width: r.width,
+                underline: r.underline,
+                strike: r.strike,
+                shift: r.shift,
+            })
+        }
+        lines.push(LabelLine { runs, text: line.text.clone(), width: line.width })
+    }
+    Label { lines, width: l.width, height: l.height, line_height: l.line_height, font: l.font }
+}
+
+priv const S_BOLD: u8 = 1
+priv const S_ITALIC: u8 = 2
+priv const S_MONO: u8 = 4
+priv const S_UNDER: u8 = 8
+priv const S_STRIKE: u8 = 16
+
+@derive(Copy, Eq)
+priv struct Mask {
+    bits: u8 = 0,
+    shift: Shift = .Normal,
+}
+
+priv struct HtmlState {
+    bold: u64 = 0,
+    italic: u64 = 0,
+    mono: u64 = 0,
+    under: u64 = 0,
+    strike: u64 = 0,
+    sub: u64 = 0,
+    sup: u64 = 0,
+    sub_at: u64 = 0,
+    sup_at: u64 = 0,
+    at: u64 = 0,
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn is_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+priv fn hex_digit(b: u8) -> u32 {
+    if b <= 57 { (b - 48).to_u32() }
+    else if b <= 70 { (b - 55).to_u32() }
+    else { (b - 87).to_u32() }
+}
+priv fn is_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+priv fn is_alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+priv fn lower_byte(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+
+priv fn named_entity(name: str) -> Option<u32> {
+    match name {
+        "amp" | "AMP" => .Some(38),
+        "lt" | "LT" => .Some(60),
+        "gt" | "GT" => .Some(62),
+        "quot" | "QUOT" => .Some(34),
+        "apos" => .Some(39),
+        "nbsp" => .Some(160),
+        "shy" => .Some(173),
+        "iexcl" => .Some(161), "cent" => .Some(162), "pound" => .Some(163), "curren" => .Some(164),
+        "yen" => .Some(165), "sect" => .Some(167), "copy" => .Some(169), "laquo" => .Some(171),
+        "not" => .Some(172), "reg" => .Some(174), "deg" => .Some(176), "plusmn" => .Some(177),
+        "sup2" => .Some(178), "sup3" => .Some(179), "micro" => .Some(181), "para" => .Some(182),
+        "middot" => .Some(183), "sup1" => .Some(185), "raquo" => .Some(187), "frac14" => .Some(188),
+        "frac12" => .Some(189), "frac34" => .Some(190), "iquest" => .Some(191), "times" => .Some(215),
+        "divide" => .Some(247), "ndash" => .Some(8211), "mdash" => .Some(8212),
+        "lsquo" => .Some(8216), "rsquo" => .Some(8217), "sbquo" => .Some(8218),
+        "ldquo" => .Some(8220), "rdquo" => .Some(8221), "bdquo" => .Some(8222),
+        "dagger" => .Some(8224), "Dagger" => .Some(8225), "bull" => .Some(8226),
+        "hellip" => .Some(8230), "permil" => .Some(8240), "prime" => .Some(8242),
+        "Prime" => .Some(8243), "lsaquo" => .Some(8249), "rsaquo" => .Some(8250),
+        "euro" => .Some(8364), "trade" => .Some(8482),
+        "larr" => .Some(8592), "uarr" => .Some(8593), "rarr" => .Some(8594), "darr" => .Some(8595),
+        "harr" => .Some(8596), "lArr" => .Some(8656), "uArr" => .Some(8657), "rArr" => .Some(8658),
+        "dArr" => .Some(8659), "hArr" => .Some(8660),
+        "forall" => .Some(8704), "part" => .Some(8706), "exist" => .Some(8707), "empty" => .Some(8709),
+        "nabla" => .Some(8711), "isin" => .Some(8712), "notin" => .Some(8713), "ni" => .Some(8715),
+        "prod" => .Some(8719), "sum" => .Some(8721), "minus" => .Some(8722), "radic" => .Some(8730),
+        "infin" => .Some(8734), "and" => .Some(8743), "or" => .Some(8744), "cap" => .Some(8745),
+        "cup" => .Some(8746), "int" => .Some(8747), "there4" => .Some(8756), "sim" => .Some(8764),
+        "cong" => .Some(8773), "asymp" => .Some(8776), "ne" => .Some(8800), "equiv" => .Some(8801),
+        "le" => .Some(8804), "ge" => .Some(8805), "sub" => .Some(8834), "sup" => .Some(8835),
+        "sube" => .Some(8838), "supe" => .Some(8839), "oplus" => .Some(8853), "otimes" => .Some(8855),
+        "perp" => .Some(8869), "sdot" => .Some(8901), "loz" => .Some(9674), "spades" => .Some(9824),
+        "clubs" => .Some(9827), "hearts" => .Some(9829), "diams" => .Some(9830),
+        "check" => .Some(10003), "cross" => .Some(10007),
+        "lsqb" => .Some(91), "rsqb" => .Some(93), "lcub" => .Some(123), "rcub" => .Some(125),
+        "verbar" | "VerticalLine" => .Some(124), "midast" => .Some(42),
+        "DiacriticalGrave" => .Some(96), "Hat" => .Some(94), "UnderBar" => .Some(95),
+        "equals" => .Some(61), "colon" => .Some(58), "semi" => .Some(59), "num" => .Some(35),
+        "percnt" => .Some(37), "lpar" => .Some(40), "rpar" => .Some(41), "lbrack" => .Some(91),
+        "rbrack" => .Some(93), "lbrace" => .Some(123), "rbrace" => .Some(125), "vert" => .Some(124),
+        "sol" => .Some(47), "bsol" => .Some(92), "quest" => .Some(63), "excl" => .Some(33),
+        "ast" => .Some(42), "plus" => .Some(43), "comma" => .Some(44), "period" => .Some(46),
+        "dollar" => .Some(36), "commat" => .Some(64), "grave" => .Some(96), "hat" => .Some(94),
+        "lowbar" => .Some(95), "tilde" => .Some(126),
+        "Alpha" => .Some(913), "Beta" => .Some(914), "Gamma" => .Some(915), "Delta" => .Some(916),
+        "Epsilon" => .Some(917), "Zeta" => .Some(918), "Eta" => .Some(919), "Theta" => .Some(920),
+        "Iota" => .Some(921), "Kappa" => .Some(922), "Lambda" => .Some(923), "Mu" => .Some(924),
+        "Nu" => .Some(925), "Xi" => .Some(926), "Omicron" => .Some(927), "Pi" => .Some(928),
+        "Rho" => .Some(929), "Sigma" => .Some(931), "Tau" => .Some(932), "Upsilon" => .Some(933),
+        "Phi" => .Some(934), "Chi" => .Some(935), "Psi" => .Some(936), "Omega" => .Some(937),
+        "alpha" => .Some(945), "beta" => .Some(946), "gamma" => .Some(947), "delta" => .Some(948),
+        "epsilon" => .Some(949), "zeta" => .Some(950), "eta" => .Some(951), "theta" => .Some(952),
+        "iota" => .Some(953), "kappa" => .Some(954), "lambda" => .Some(955), "mu" => .Some(956),
+        "nu" => .Some(957), "xi" => .Some(958), "omicron" => .Some(959), "pi" => .Some(960),
+        "rho" => .Some(961), "sigmaf" => .Some(962), "sigma" => .Some(963), "tau" => .Some(964),
+        "upsilon" => .Some(965), "phi" => .Some(966), "chi" => .Some(967), "psi" => .Some(968),
+        "omega" => .Some(969),
+        _ => .None,
+    }
+}
+
+priv fn valid_scalar(v: u32) -> bool {
+    v > 0 && v <= 0x10ffff && !(v >= 0xd800 && v <= 0xdfff)
+}
+
+/// Parses one entity at `at` and returns its scalar and the byte after it.
+priv fn parse_entity(raw: str, at: u64) -> Option<(u32, u64)> {
+    let n = raw.len()
+    let b = raw.byte(at)
+    let i = at
+    if b == 38 {
+        if at + 1 >= n { return .None }
+        if raw.byte(at + 1) != 35 {
+            let start = at + 1
+            let j = start
+            while j < n && is_alnum(raw.byte(j)) && j - start < 64 { j += 1 }
+            if j > start && j < n && raw.byte(j) == 59 {
+                if named_entity(raw[start..j]) is .Some(cp) { return .Some((cp, j + 1)) }
+            }
+            return .None
+        }
+        i = at + 1
+    }
+    // `i` points at '#'.
+    let j = i + 1
+    if j >= n { return .None }
+    let first = raw.byte(j)
+    if first == 120 || first == 88 {
+        j += 1
+        let start = j
+        let v: u32 = 0
+        let over = false
+        while j < n && is_hex(raw.byte(j)) {
+            if v <= 0x10ffff {
+                let next = v * 16 + hex_digit(raw.byte(j))
+                if next <= 0x10ffff { v = next } else { over = true }
+            } else { over = true }
+            j += 1
+        }
+        if j > start && j < n && raw.byte(j) == 59 && !over && valid_scalar(v) {
+            return .Some((v, j + 1))
+        }
+        return .None
+    }
+    if is_digit(first) {
+        let start = j
+        let v: u32 = 0
+        let over = false
+        while j < n && is_digit(raw.byte(j)) {
+            let d = (raw.byte(j) - 48).to_u32()
+            if v <= 0x10ffff {
+                let next = v * 10 + d
+                if next <= 0x10ffff { v = next } else { over = true }
+            } else { over = true }
+            j += 1
+        }
+        if j > start && j < n && raw.byte(j) == 59 && !over && valid_scalar(v) {
+            return .Some((v, j + 1))
+        }
+        return .None
+    }
+    // Mermaid's `#quot;` form.
+    let start = j
+    while j < n && is_alnum(raw.byte(j)) && j - start < 64 { j += 1 }
+    if j > start && j < n && raw.byte(j) == 59 {
+        if named_entity(raw[start..j]) is .Some(cp) { return .Some((cp, j + 1)) }
+    }
+    .None
+}
+
+/// Turns Mermaid's `#35;` and `#quot;` codes and HTML entities into characters.
+/// Anything unknown is left as written.
+pub fn decode_entities(raw: str) -> str {
+    let n = raw.len()
+    let at: u64 = 0
+    let out = ""
+    while at < n {
+        let b = raw.byte(at)
+        if b == 38 || b == 35 {
+            if parse_entity(raw, at) is .Some(e) {
+                std.text.push_scalar(mut out, e.0)
+                at = e.1
+                continue
+            }
+        }
+        let d = std.text.decode_char(raw, at)
+        std.text.push_char(mut out, d.c)
+        at += d.len
+    }
+    out
+}
+
+priv fn html_mask(h: HtmlState) -> Mask {
+    let bits: u8 = 0
+    if h.bold > 0 { bits |= S_BOLD }
+    if h.italic > 0 { bits |= S_ITALIC }
+    if h.mono > 0 { bits |= S_MONO }
+    if h.under > 0 { bits |= S_UNDER }
+    if h.strike > 0 { bits |= S_STRIKE }
+    let shift = if h.sup > 0 && (h.sub == 0 || h.sup_at >= h.sub_at) {
+        Shift.Sup
+    } else if h.sub > 0 {
+        Shift.Sub
+    } else {
+        Shift.Normal
+    }
+    Mask { bits, shift }
+}
+
+@derive(Copy)
+priv struct ParsedTag {
+    closing: bool,
+    name_s: u64,
+    name_e: u64,
+    end: u64,
+}
+
+priv fn tag_name_is(raw: str, t: ParsedTag, lit: str) -> bool {
+    let len = t.name_e - t.name_s
+    if len != lit.len() { return false }
+    let i: u64 = 0
+    while i < len {
+        if lower_byte(raw.byte(t.name_s + i)) != lower_byte(lit.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_tag(raw: str, at: u64) -> Option<ParsedTag> {
+    let n = raw.len()
+    let i = at + 1
+    if i >= n { return .None }
+    let closing = raw.byte(i) == 47
+    if closing { i += 1 }
+    if i >= n || !is_alpha(raw.byte(i)) { return .None }
+    let name_s = i
+    i += 1
+    while i < n {
+        let b = raw.byte(i)
+        if is_alnum(b) || b == 45 || b == 95 { i += 1 } else { break }
+    }
+    let name_e = i
+    let quote: u8 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == 60 { return .None }
+        if quote == 0 {
+            if b == 34 || b == 39 { quote = b }
+            else if b == 62 { return .Some(ParsedTag { closing, name_s, name_e, end: i + 1 }) }
+        } else if b == quote { quote = 0 }
+        i += 1
+    }
+    .None
+}
+
+/// Skips a raw-text element such as script or style, up to its closing tag.
+priv fn skip_raw_element(raw: str, from: u64, name_s: u64, name_e: u64) -> u64 {
+    let n = raw.len()
+    let len = name_e - name_s
+    let i = from
+    while i < n {
+        if raw.byte(i) == 60 && i + 2 + len <= n && raw.byte(i + 1) == 47 {
+            let k: u64 = 0
+            let ok = true
+            while k < len {
+                if lower_byte(raw.byte(i + 2 + k)) != lower_byte(raw.byte(name_s + k)) { ok = false; break }
+                k += 1
+            }
+            if ok {
+                let j = i + 2 + len
+                if j < n && (raw.byte(j) == 62 || raw.byte(j) == 32 || raw.byte(j) == 9 || raw.byte(j) == 10 || raw.byte(j) == 13) {
+                    while j < n && (raw.byte(j) == 32 || raw.byte(j) == 9 || raw.byte(j) == 10 || raw.byte(j) == 13) { j += 1 }
+                    if j < n && raw.byte(j) == 62 { return j + 1 }
+                    while j < n && raw.byte(j) != 62 && raw.byte(j) != 60 { j += 1 }
+                    if j < n && raw.byte(j) == 62 { return j + 1 }
+                }
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+priv struct Chunk {
+    text: str,
+    mask: Mask,
+}
+
+@derive(Copy, Eq)
+priv struct HtmlSeg { start: u64, end: u64, mask: Mask }
+
+@derive(Copy, Eq)
+priv struct MdSeg { start: u64, end: u64, bits: u8 }
+
+priv const A_PRESENT: u8 = 64
+priv const A_CLOSE: u8 = 32
+priv const A_DOUBLE: u8 = 16
+
+priv fn is_ws(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+priv fn is_word(b: u8) -> bool { is_alnum(b) || b == 95 }
+
+priv fn add_marker(mut actions: Vec<u8>, mut stack: Vec<u64>, i: u64, style: u8, double: bool, open_ok: bool, close_ok: bool) {
+    if close_ok && stack.len() > 0 {
+        let op = stack.pop() catch { NotFound => 0 }
+        let dbl = if double { A_DOUBLE } else { 0 }
+        actions[i] = A_PRESENT | A_CLOSE | style | dbl
+        actions[op] = A_PRESENT | style | dbl
+    } else if open_ok {
+        stack.push(i)
+    }
+}
+
+priv fn style_bits(bold: u64, italic: u64, mono: u64, strike: u64) -> u8 {
+    let bits: u8 = 0
+    if bold > 0 { bits |= S_BOLD }
+    if italic > 0 { bits |= S_ITALIC }
+    if mono > 0 { bits |= S_MONO }
+    if strike > 0 { bits |= S_STRIKE }
+    bits
+}
+
+priv fn markdown_pass(plain: str) -> Vec<MdSeg> {
+    let segs: Vec<MdSeg> = []
+    let n = plain.len()
+    if n == 0 { return segs }
+    let actions = Vec.filled(n, 0u8)
+    let star2: Vec<u64> = []
+    let star1: Vec<u64> = []
+    let under2: Vec<u64> = []
+    let under1: Vec<u64> = []
+    let tilde2: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        let b = plain.byte(i)
+        if b == 96 {
+            let j = i + 1
+            let found: u64 = 0
+            while j < n {
+                if plain.byte(j) == 96 { found = j; break }
+                j += 1
+            }
+            if found > 0 {
+                actions[i] = A_PRESENT | S_MONO
+                actions[found] = A_PRESENT | A_CLOSE | S_MONO
+                i = found + 1
+                continue
+            }
+            i += 1
+            continue
+        }
+        if b == 42 || b == 95 {
+            let double = i + 1 < n && plain.byte(i + 1) == b
+            let len = if double { 2 } else { 1 }
+            let prev = if i > 0 { plain.byte(i - 1) } else { 32 }
+            let next = if i + len < n { plain.byte(i + len) } else { 32 }
+            let open_ok = !is_ws(next)
+            let close_ok = !is_ws(prev)
+            if b == 95 && is_word(prev) && is_word(next) {
+                open_ok = false
+                close_ok = false
+            }
+            let style = if double { S_BOLD } else { S_ITALIC }
+            if b == 42 {
+                if double { add_marker(mut actions, mut star2, i, style, true, open_ok, close_ok) }
+                else { add_marker(mut actions, mut star1, i, style, false, open_ok, close_ok) }
+            } else {
+                if double { add_marker(mut actions, mut under2, i, style, true, open_ok, close_ok) }
+                else { add_marker(mut actions, mut under1, i, style, false, open_ok, close_ok) }
+            }
+            i += len
+            continue
+        }
+        if b == 126 && i + 1 < n && plain.byte(i + 1) == 126 {
+            let len: u64 = 2
+            let prev = if i > 0 { plain.byte(i - 1) } else { 32 }
+            let next = if i + len < n { plain.byte(i + len) } else { 32 }
+            add_marker(mut actions, mut tilde2, i, 8, true, !is_ws(next), !is_ws(prev))
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    let start: u64 = 0
+    let bold_n: u64 = 0
+    let italic_n: u64 = 0
+    let mono_n: u64 = 0
+    let strike_n: u64 = 0
+    let bits: u8 = 0
+    i = 0
+    while i < n {
+        let a = actions[i]
+        if (a & A_PRESENT) != 0 {
+            if i > start { segs.push(MdSeg { start, end: i, bits }) }
+            let style = a & 15
+            let closing = (a & A_CLOSE) != 0
+            if style == S_BOLD {
+                if closing { if bold_n > 0 { bold_n -= 1 } } else { bold_n += 1 }
+            } else if style == S_ITALIC {
+                if closing { if italic_n > 0 { italic_n -= 1 } } else { italic_n += 1 }
+            } else if style == S_MONO {
+                if closing { if mono_n > 0 { mono_n -= 1 } } else { mono_n += 1 }
+            } else if style == 8 {
+                if closing { if strike_n > 0 { strike_n -= 1 } } else { strike_n += 1 }
+            }
+            bits = style_bits(bold_n, italic_n, mono_n, strike_n)
+            let len = if (a & A_DOUBLE) != 0 { 2 } else { 1 }
+            i += len
+            start = i
+            continue
+        }
+        i += 1
+    }
+    if start < n { segs.push(MdSeg { start, end: n, bits }) }
+    segs
+}
+
+priv fn same_style_value(a: Run, font: Font, underline: bool, strike: bool, shift: Shift) -> bool {
+    a.font == font && a.underline == underline && a.strike == strike && a.shift == shift
+}
+
+priv fn same_run(a: Run, b: Run) -> bool {
+    same_style_value(a, b.font, b.underline, b.strike, b.shift)
+}
+
+priv fn push_raw(mut parts: Vec<Run>, template: Run, text: str) {
+    if text.is_empty() { return }
+    if parts.len() > 0 {
+        let last = parts.len() - 1
+        if same_style_value(parts[last], template.font, template.underline, template.strike, template.shift) {
+            parts[last].text.push(text)
+            return
+        }
+    }
+    parts.push(Run {
+        text: text.clone(),
+        font: template.font,
+        width: 0.0,
+        underline: template.underline,
+        strike: template.strike,
+        shift: template.shift,
+    })
+}
+
+priv fn push_measured(mut parts: Vec<Run>, template: Run, text: str, width: f64) {
+    if text.is_empty() { return }
+    if parts.len() > 0 {
+        let last = parts.len() - 1
+        if same_style_value(parts[last], template.font, template.underline, template.strike, template.shift) {
+            parts[last].text.push(text)
+            parts[last].width += width
+            return
+        }
+    }
+    parts.push(Run {
+        text: text.clone(),
+        font: template.font,
+        width,
+        underline: template.underline,
+        strike: template.strike,
+        shift: template.shift,
+    })
+}
+
+priv fn add_run(mut runs: Vec<Run>, move r: Run) {
+    if r.text.is_empty() { return }
+    if runs.len() > 0 {
+        let last = runs.len() - 1
+        if same_run(runs[last], r) {
+            runs[last].text.push(r.text)
+            runs[last].width += r.width
+            return
+        }
+    }
+    runs.push(move r)
+}
+
+priv fn mask_run(move text: str, base: Font, bits: u8, shift: Shift) -> Run {
+    let size = if shift == .Normal { base.size } else { base.size / 1.2 }
+    let font = Font {
+        size,
+        bold: base.bold || (bits & S_BOLD) != 0,
+        italic: base.italic || (bits & S_ITALIC) != 0,
+        mono: base.mono || (bits & S_MONO) != 0,
+    }
+    Run {
+        text,
+        font,
+        width: 0.0,
+        underline: (bits & S_UNDER) != 0,
+        strike: (bits & S_STRIKE) != 0,
+        shift,
+    }
+}
+
+priv fn decode_push(mut runs: Vec<Run>, raw: str, base: Font, bits: u8, shift: Shift) {
+    let text = decode_entities(raw)
+    if text.is_empty() { return }
+    add_run(mut runs, mask_run(move text, base, bits, shift))
+}
+
+priv fn line_from_runs<M: Measure>(mut runs: Vec<Run>, m: M) -> LabelLine {
+    let text = ""
+    let width = 0.0
+    for i in 0..runs.len() {
+        let w = m.width(runs[i].text, runs[i].font)
+        runs[i].width = w
+        width += w
+    }
+    for i in 0..runs.len() {
+        text.push(runs[i].text)
+    }
+    LabelLine { runs: std.mem.take(mut runs), text, width }
+}
+
+priv fn copy_runs(input: Vec<Run>) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for r in input {
+        out.push(Run {
+            text: r.text.clone(), font: r.font, width: r.width,
+            underline: r.underline, strike: r.strike, shift: r.shift,
+        })
+    }
+    out
+}
+
+@derive(std.Default)
+priv struct Frag {
+    parts: Vec<Run> = [],
+    before: Vec<Run> = [],
+    before_width: f64 = 0.0,
+    width: f64 = 0.0,
+    chars: u64 = 0,
+    cjk: bool = false,
+}
+
+@derive(std.Default)
+priv struct WrapBuild {
+    frags: Vec<Frag> = [],
+    parts: Vec<Run> = [],
+    before: Vec<Run> = [],
+    pending: Vec<Run> = [],
+    chars: u64 = 0,
+    cjk: bool = false,
+    join_next: bool = false,
+}
+
+priv fn measure_parts<M: Measure>(mut parts: Vec<Run>, m: M) -> f64 {
+    let total = 0.0
+    for i in 0..parts.len() {
+        let w = m.width(parts[i].text, parts[i].font)
+        parts[i].width = w
+        total += w
+    }
+    total
+}
+
+priv fn W.start(mut b: WrapBuild) {
+    if b.parts.len() == 0 && b.pending.len() > 0 {
+        b.before = std.mem.take(mut b.pending)
+    }
+}
+
+priv fn is_cjk_cp(cp: u32) -> bool {
+    (cp >= 0x2e80 && cp <= 0x9fff) || (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0x20000 && cp <= 0x2fa1f)
+}
+
+priv fn is_open_punct(cp: u32) -> bool {
+    match cp {
+        0x28 | 0x5b | 0x7b | 0x2045 | 0x3008 | 0x300a | 0x300c | 0x300e | 0x3010 |
+        0x3014 | 0x3016 | 0x3018 | 0x301a | 0x301d | 0xff08 | 0xff3b | 0xff5b | 0xff5f => true,
+        _ => false,
+    }
+}
+
+priv fn is_close_punct(cp: u32) -> bool {
+    match cp {
+        0x29 | 0x5d | 0x7d | 0x2c | 0x2e | 0x3a | 0x3b | 0x21 | 0x3f | 0x3001 | 0x3002 |
+        0x3009 | 0x300b | 0x300d | 0x300f | 0x3011 | 0x3015 | 0x3017 | 0x3019 | 0x301b |
+        0xff0c | 0xff0e | 0xff1a | 0xff1b | 0xff01 | 0xff1f | 0xff09 | 0xff3d | 0xff5d |
+        0xff60 | 0x30fc | 0x2026 | 0x2025 | 0x30fb | 0x309d | 0x309e |
+        0x3041 | 0x3043 | 0x3045 | 0x3047 | 0x3049 | 0x3063 | 0x3083 | 0x3085 | 0x3087 |
+        0x308e | 0x30a1 | 0x30a3 | 0x30a5 | 0x30a7 | 0x30a9 | 0x30c3 | 0x30e3 | 0x30e5 |
+        0x30e7 | 0x30ee => true,
+        _ => false,
+    }
+}
+
+/// 0 space, 1 opening punctuation, 2 closing punctuation, 3 CJK, 4 other.
+priv fn cluster_kind(cp: u32) -> u8 {
+    if cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 0x3000 || cp == 160 { return 0 }
+    if is_open_punct(cp) { return 1 }
+    if is_close_punct(cp) { return 2 }
+    if is_cjk_cp(cp) { return 3 }
+    4
+}
+
+priv fn frag_append<M: Measure>(mut frag: Frag, template: Run, text: str, m: M) {
+    let w = m.width(text, template.font)
+    push_measured(mut frag.parts, template, text, w)
+    frag.width += w
+    frag.chars += 1
+}
+
+priv fn W.flush <M: Measure>(mut b: WrapBuild, m: M) {
+    if b.parts.len() == 0 {
+        b.chars = 0
+        b.cjk = false
+        b.join_next = false
+        return
+    }
+    let pw = measure_parts(mut b.parts, m)
+    let bw = measure_parts(mut b.before, m)
+    b.frags.push(Frag {
+        parts: std.mem.take(mut b.parts),
+        before: std.mem.take(mut b.before),
+        before_width: bw,
+        width: pw,
+        chars: b.chars,
+        cjk: b.cjk,
+    })
+    b.chars = 0
+    b.cjk = false
+    b.join_next = false
+}
+
+priv fn build_frags<M: Measure>(line: LabelLine, m: M) -> Vec<Frag> {
+    let b = WrapBuild {}
+    for run in line.runs {
+        let n = run.text.len()
+        let at: u64 = 0
+        while at < n {
+            let cl = std.text.cluster_at(run.text, at)
+            let end = if cl.end > at && cl.end <= n { cl.end } else { n }
+            let piece = run.text[at..end].clone()
+            let cp: u32 = std.text.decode_char(run.text, at).c
+            let kind = cluster_kind(cp)
+            if kind == 0 {
+                W.flush(mut b, m)
+                push_raw(mut b.pending, run, piece)
+            } else if kind == 1 {
+                W.flush(mut b, m)
+                W.start(mut b)
+                push_raw(mut b.parts, run, piece)
+                b.chars += 1
+                b.cjk = true
+                b.join_next = true
+            } else if kind == 2 {
+                if b.parts.len() > 0 {
+                    push_raw(mut b.parts, run, piece)
+                    b.chars += 1
+                    b.cjk = true
+                } else if b.pending.len() == 0 && b.frags.len() > 0 {
+                    let idx = b.frags.len() - 1
+                    let f = std.mem.take(mut b.frags[idx])
+                    frag_append(mut f, run, piece, m)
+                    b.frags[idx] = f
+                } else {
+                    W.start(mut b)
+                    push_raw(mut b.parts, run, piece)
+                    b.chars += 1
+                    b.cjk = true
+                }
+            } else if kind == 3 {
+                if b.join_next {
+                    if b.parts.len() == 0 { W.start(mut b) }
+                    push_raw(mut b.parts, run, piece)
+                    b.chars += 1
+                    b.cjk = true
+                    b.join_next = false
+                } else {
+                    W.flush(mut b, m)
+                    W.start(mut b)
+                    push_raw(mut b.parts, run, piece)
+                    b.chars += 1
+                    b.cjk = true
+                    b.join_next = false
+                }
+            } else {
+                if b.join_next {
+                    if b.parts.len() == 0 { W.start(mut b) }
+                    push_raw(mut b.parts, run, piece)
+                    b.chars += 1
+                    b.join_next = false
+                } else {
+                    if b.parts.len() > 0 && b.cjk { W.flush(mut b, m) }
+                    W.start(mut b)
+                    push_raw(mut b.parts, run, piece)
+                    b.chars += 1
+                }
+            }
+            at = end
+        }
+    }
+    W.flush(mut b, m)
+    std.mem.take(mut b.frags)
+}
+
+priv fn split_frag<M: Measure>(move f: Frag, m: M) -> Vec<Frag> {
+    let out: Vec<Frag> = []
+    if f.parts.len() == 0 { out.push(f); return out }
+    let plain = ""
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    for i in 0..f.parts.len() {
+        let s = plain.len()
+        plain.push(f.parts[i].text)
+        starts.push(s)
+        ends.push(plain.len())
+    }
+    let before = copy_runs(f.before)
+    let at: u64 = 0
+    let pi: u64 = 0
+    let first = true
+    let n = plain.len()
+    while at < n {
+        let cl = std.text.cluster_at(plain, at)
+        let end = if cl.end > at && cl.end <= n { cl.end } else { n }
+        let frag = Frag {}
+        if first {
+            frag.before = copy_runs(before)
+            frag.before_width = f.before_width
+        }
+        let cur = at
+        let q = pi
+        while cur < end && q < f.parts.len() {
+            let q_end = ends[q]
+            if q_end <= cur { q += 1; continue }
+            let q_start = starts[q]
+            if q_start >= end { break }
+            let take_end = if end < q_end { end } else { q_end }
+            let local_a = cur - q_start
+            let local_b = take_end - q_start
+            let piece = f.parts[q].text[local_a..local_b].clone()
+            let w = m.width(piece, f.parts[q].font)
+            push_measured(mut frag.parts, f.parts[q], piece, w)
+            frag.width += w
+            cur = take_end
+            if cur >= q_end { q += 1 }
+        }
+        pi = q
+        frag.chars = 1
+        let cp: u32 = std.text.decode_char(plain, at).c
+        frag.cjk = is_cjk_cp(cp)
+        out.push(frag)
+        first = false
+        at = end
+    }
+    out
+}
+
+priv fn wrap_line<M: Measure>(line: LabelLine, max_w: f64, m: M) -> Vec<LabelLine> {
+    let raw = build_frags(line, m)
+    let frags: Vec<Frag> = []
+    for f in move raw {
+        if f.width > max_w + 0.0001 && f.chars > 1 {
+            let pieces = split_frag(move f, m)
+            for p in move pieces { frags.push(move p) }
+        } else {
+            frags.push(move f)
+        }
+    }
+    let out: Vec<LabelLine> = []
+    if frags.len() == 0 {
+        out.push(LabelLine { runs: [], text: "", width: 0.0 })
+        return out
+    }
+    let line_idx: Vec<Vec<u64>> = []
+    let cur: Vec<u64> = []
+    let cur_w: f64 = 0.0
+    for fi in 0..frags.len() {
+        let need = if cur.len() == 0 { frags[fi].width } else { frags[fi].before_width + frags[fi].width }
+        if cur.len() > 0 && cur_w + need > max_w + 0.00001 {
+            line_idx.push(std.mem.take(mut cur))
+            cur_w = 0.0
+            cur.push(fi)
+            cur_w = frags[fi].width
+        } else {
+            cur_w += need
+            cur.push(fi)
+        }
+    }
+    if cur.len() > 0 { line_idx.push(cur) }
+    // Keep a line from ending with one or two CJK characters.
+    if line_idx.len() > 1 {
+        let li = line_idx.len() - 1
+        let lw = 0.0
+        let lc: u64 = 0
+        let lcjk = false
+        for pos in 0..line_idx[li].len() {
+            let fi = line_idx[li][pos]
+            if pos > 0 { lw += frags[fi].before_width }
+            lw += frags[fi].width
+            lc += frags[fi].chars
+            if frags[fi].cjk { lcjk = true }
+        }
+        let pi = li - 1
+        while lcjk && lc > 0 && lc <= 2 {
+            if line_idx[pi].len() <= 1 { break }
+            let lastpos = line_idx[pi].len() - 1
+            let fid = line_idx[pi][lastpos]
+            if !frags[fid].cjk || frags[fid].before.len() > 0 { break }
+            // Moving a fragment to the front reveals any space before the old first one.
+            let reveal = frags[line_idx[li][0]].before_width
+            if lw + frags[fid].width + reveal > max_w + 0.00001 { break }
+            let _ = line_idx[pi].pop() catch { NotFound => 0 }
+            let inserted = try line_idx[li].insert(0, fid)
+            if inserted.is_err() { break }
+            lw += frags[fid].width + reveal
+            lc += frags[fid].chars
+            if line_idx[pi].len() <= 1 { break }
+        }
+    }
+    for idxs in line_idx {
+        let runs: Vec<Run> = []
+        let text = ""
+        let width = 0.0
+        for pos in 0..idxs.len() {
+            let fi = idxs[pos]
+            if pos > 0 {
+                let before_parts = std.mem.take(mut frags[fi].before)
+                for p in move before_parts {
+                    width += p.width
+                    text.push(p.text)
+                    add_run(mut runs, move p)
+                }
+            }
+            let parts = std.mem.take(mut frags[fi].parts)
+            for p in move parts {
+                width += p.width
+                text.push(p.text)
+                add_run(mut runs, move p)
+            }
+        }
+        out.push(LabelLine { runs, text, width })
+    }
+    out
+}
+
+priv fn decode_chunks(chunks: Vec<Chunk>, base: Font, markdown: bool) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    if !markdown {
+        for c in chunks {
+            decode_push(mut runs, c.text, base, c.mask.bits, c.mask.shift)
+        }
+        return runs
+    }
+    let plain = ""
+    let hs: Vec<HtmlSeg> = []
+    for c in chunks {
+        let s = plain.len()
+        plain.push(c.text)
+        let e = plain.len()
+        if e > s {
+            if hs.len() > 0 && hs[hs.len() - 1].mask == c.mask && hs[hs.len() - 1].end == s {
+                let idx = hs.len() - 1
+                hs[idx].end = e
+            } else {
+                hs.push(HtmlSeg { start: s, end: e, mask: c.mask })
+            }
+        }
+    }
+    let md = markdown_pass(plain)
+    let hi: u64 = 0
+    let mi: u64 = 0
+    while mi < md.len() {
+        let seg = md[mi]
+        while hi < hs.len() && hs[hi].end <= seg.start { hi += 1 }
+        let pos = seg.start
+        let h = hi
+        let hp = h
+        let pp = pos
+        while pp < seg.end && hp < hs.len() {
+            let hsseg = hs[hp]
+            if pp < hsseg.start { pp = hsseg.start; continue }
+            let stop = if seg.end < hsseg.end { seg.end } else { hsseg.end }
+            if stop > pp {
+                let bits = hsseg.mask.bits | seg.bits
+                decode_push(mut runs, plain[pp..stop], base, bits, hsseg.mask.shift)
+                pp = stop
+            }
+            if pp >= hsseg.end { hp += 1 }
+        }
+        hi = hp
+        mi += 1
+    }
+    runs
+}
+
+priv fn push_chunk(mut chunks: Vec<Chunk>, text: str, mask: Mask) {
+    if text.is_empty() { return }
+    if chunks.len() > 0 && chunks[chunks.len() - 1].mask == mask {
+        chunks[chunks.len() - 1].text.push(text)
+        return
+    }
+    chunks.push(Chunk { text: text.clone(), mask })
+}
+
+priv struct LabBuild {
+    lines: Vec<LabelLine> = [],
+    width: f64 = 0.0,
+}
+
+priv fn finish_logical<M: Measure>(mut b: LabBuild, chunks: Vec<Chunk>, base: Font, markdown: bool, wrap: Option<f64>, m: M) {
+    let runs = decode_chunks(chunks, base, markdown)
+    let line = line_from_runs(mut runs, m)
+    if wrap is .Some(max) {
+        if line.width > max + 0.00001 {
+            let wrapped = wrap_line(line, max, m)
+            for l in move wrapped {
+                b.width = std.f64.max(b.width, l.width)
+                b.lines.push(move l)
+            }
+            return
+        }
+    }
+    b.width = std.f64.max(b.width, line.width)
+    b.lines.push(line)
+}
+
+priv fn apply_tag(mut h: HtmlState, raw: str, t: ParsedTag) {
+    if tag_name_is(raw, t, "b") || tag_name_is(raw, t, "strong") {
+        if t.closing { if h.bold > 0 { h.bold -= 1 } } else { h.bold += 1 }
+    } else if tag_name_is(raw, t, "i") || tag_name_is(raw, t, "em") {
+        if t.closing { if h.italic > 0 { h.italic -= 1 } } else { h.italic += 1 }
+    } else if tag_name_is(raw, t, "u") {
+        if t.closing { if h.under > 0 { h.under -= 1 } } else { h.under += 1 }
+    } else if tag_name_is(raw, t, "s") || tag_name_is(raw, t, "del") {
+        if t.closing { if h.strike > 0 { h.strike -= 1 } } else { h.strike += 1 }
+    } else if tag_name_is(raw, t, "code") {
+        if t.closing { if h.mono > 0 { h.mono -= 1 } } else { h.mono += 1 }
+    } else if tag_name_is(raw, t, "sub") {
+        if t.closing { if h.sub > 0 { h.sub -= 1 } } else { h.sub += 1; h.at += 1; h.sub_at = h.at }
+    } else if tag_name_is(raw, t, "sup") {
+        if t.closing { if h.sup > 0 { h.sup -= 1 } } else { h.sup += 1; h.at += 1; h.sup_at = h.at }
+    }
+}
+
+/// Lays out a label. `max_width` turns on wrapping; `markdown` reads emphasis markers.
+pub fn layout<M: Measure>(raw: str, font: Font, max_width: Option<f64>, markdown: bool, m: M) -> Label {
+    let lh = font.line_height()
+    if raw.is_empty() {
+        return Label { lines: [], width: 0.0, height: 0.0, line_height: lh, font }
+    }
+    let wrap: Option<f64> = match max_width {
+        .Some(w) => if w > 0.0 && std.f64.is_finite(w) { .Some(w) } else { .None },
+        .None => .None,
+    }
+    let state = HtmlState {}
+    let b = LabBuild {}
+    let chunks: Vec<Chunk> = []
+    let n = raw.len()
+    let at: u64 = 0
+    while at < n {
+        let c = raw.byte(at)
+        if c == 60 {
+            if parse_tag(raw, at) is .Some(t) {
+                if tag_name_is(raw, t, "script") || tag_name_is(raw, t, "style") {
+                    if !t.closing {
+                        at = skip_raw_element(raw, t.end, t.name_s, t.name_e)
+                    } else {
+                        at = t.end
+                    }
+                    continue
+                }
+                if tag_name_is(raw, t, "br") {
+                    if !t.closing {
+                        finish_logical(mut b, std.mem.take(mut chunks), font, markdown, wrap, m)
+                    }
+                    at = t.end
+                    continue
+                }
+                apply_tag(mut state, raw, t)
+                at = t.end
+                continue
+            }
+        } else if c == 10 {
+            finish_logical(mut b, std.mem.take(mut chunks), font, markdown, wrap, m)
+            at += 1
+            continue
+        } else if c == 92 && at + 1 < n && raw.byte(at + 1) == 110 {
+            finish_logical(mut b, std.mem.take(mut chunks), font, markdown, wrap, m)
+            at += 2
+            continue
+        }
+        let start = at
+        at += 1
+        while at < n {
+            let x = raw.byte(at)
+            if x == 60 || x == 10 || (x == 92 && at + 1 < n && raw.byte(at + 1) == 110) { break }
+            at += 1
+        }
+        push_chunk(mut chunks, raw[start..at].clone(), html_mask(state))
+    }
+    finish_logical(mut b, std.mem.take(mut chunks), font, markdown, wrap, m)
+    let height = lh * b.lines.len().to_f64()
+    Label { lines: b.lines, width: b.width, height, line_height: lh, font }
+}
+
+/// Adds a laid-out label to a scene, centred vertically on `cy`.
+pub fn put(mut sc: Scene, l: Label, x: f64, cy: f64, anchor: Anchor, paint: Paint) {
+    let n = l.lines.len()
+    let top = cy - l.height / 2.0
+    for i in 0..n {
+        let line = l.lines[i]
+        if line.runs.len() == 0 || line.width <= 0.0 { continue }
+        let slot = top + (i.to_f64() + 0.5) * l.line_height
+        let y = l.font.baseline(slot)
+        if line.runs.len() == 1 && !line.runs[0].underline && !line.runs[0].strike && line.runs[0].shift == .Normal {
+            let r = line.runs[0]
+            sc.text(Text {
+                text: r.text.clone(),
+                x,
+                y,
+                width: line.width,
+                font: r.font,
+                anchor,
+                paint,
+            })
+        } else {
+            let truns: Vec<TextRun> = []
+            let offset = 0.0
+            for r in line.runs {
+                truns.push(TextRun {
+                    text: r.text.clone(),
+                    x: offset,
+                    width: r.width,
+                    font: r.font,
+                    underline: r.underline,
+                    strike: r.strike,
+                    shift: r.shift,
+                })
+                offset += r.width
+            }
+            sc.text(Text {
+                text: line.text.clone(),
+                x,
+                y,
+                width: line.width,
+                font: l.font,
+                anchor,
+                paint,
+                runs: truns,
+            })
+        }
+    }
+}

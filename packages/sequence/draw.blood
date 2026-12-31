@@ -43,14 +43,6 @@ priv struct Conf {
     tight: bool,
 }
 
-priv struct Label {
-    lines: Vec<str> = []
-    widths: Vec<f64> = []
-    width: f64 = 0.0
-    height: f64 = 0.0
-    line_h: f64 = 0.0
-}
-
 @derive(Copy)
 priv struct ActorSize { w: f64, h: f64 }
 
@@ -58,7 +50,7 @@ priv struct Column {
     actor: u64,
     id: str,
     kind: str,
-    label: Label,
+    label: scene.Label,
     w: f64,
     h: f64,
     x: f64 = 0.0,
@@ -79,7 +71,7 @@ priv struct EntryView {
     is_self: bool = false,
     a: u64 = 0,
     b: u64 = 0,
-    label: Label = Label {},
+    label: scene.Label = scene.Label {},
     placement: Placement = .Over,
 }
 
@@ -87,7 +79,7 @@ priv struct BoxRun {
     box_id: u64 = 0,
     first: u64 = 0,
     last: u64 = 0,
-    title: Label = Label {},
+    title: scene.Label = scene.Label {},
     grow: f64 = 0.0,
     x0: f64 = 0.0,
     x1: f64 = 0.0,
@@ -100,8 +92,8 @@ priv struct FrameGeom {
     x0: f64 = 0.0,
     x1: f64 = 0.0,
     fill_color: Option<u32> = .None,
-    title: Label = Label {},
-    dividers: Vec<Label> = [],
+    title: scene.Label = scene.Label {},
+    dividers: Vec<scene.Label> = [],
     tab_w: f64 = 0.0,
     raws: Vec<(str, bool)> = [],
 }
@@ -228,179 +220,8 @@ priv fn tight_conf(base: Conf, cap: f64) -> Conf {
     }
 }
 
-priv fn copy_label(l: Label) -> Label {
-    let lines: Vec<str> = []
-    for s in l.lines { lines.push(s.clone()) }
-    let widths: Vec<f64> = []
-    for w in l.widths { widths.push(w) }
-    Label { lines, widths, width: l.width, height: l.height, line_h: l.line_h }
-}
-
-priv fn split_breaks(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let n = text.len()
-    if n == 0 { return out }
-    let start: u64 = 0
-    let at: u64 = 0
-    while at < n {
-        let b = text.byte(at)
-        if b == 92 && at + 1 < n && text.byte(at + 1) == 110 {
-            out.push(text[start..at].clone())
-            at += 2
-            start = at
-            continue
-        }
-        if b == 10 {
-            out.push(text[start..at].clone())
-            at += 1
-            start = at
-            continue
-        }
-        if b == 60 {
-            let skip: u64 = 0
-            if at + 3 < n && std.text.ascii_lower(text.byte(at + 1)) == 98 && std.text.ascii_lower(text.byte(at + 2)) == 114 && text.byte(at + 3) == 62 {
-                skip = 4
-            } else if at + 4 < n && std.text.ascii_lower(text.byte(at + 1)) == 98 && std.text.ascii_lower(text.byte(at + 2)) == 114 && text.byte(at + 3) == 47 && text.byte(at + 4) == 62 {
-                skip = 5
-            } else if at + 5 < n && std.text.ascii_lower(text.byte(at + 1)) == 98 && std.text.ascii_lower(text.byte(at + 2)) == 114 && text.byte(at + 3) == 32 && text.byte(at + 4) == 47 && text.byte(at + 5) == 62 {
-                skip = 6
-            }
-            if skip > 0 {
-                out.push(text[start..at].clone())
-                at += skip
-                start = at
-                continue
-            }
-        }
-        at += 1
-    }
-    out.push(text[start..n].clone())
-    out
-}
-
-priv fn break_word<M: scene.Measure>(word: str, font: scene.Font, max_w: f64, m: M) -> Vec<str> {
-    let out: Vec<str> = []
-    if m.width(word, font) <= max_w { out.push(word.clone()); return out }
-    let n = word.len()
-    let at: u64 = 0
-    let start: u64 = 0
-    let cur_w: f64 = 0.0
-    while at < n {
-        let c = std.text.cluster_at(word, at)
-        let next = if c.end > at && c.end <= n { c.end } else { n }
-        let piece = word[at..next].clone()
-        let cw = m.width(piece, font)
-        if at > start && cur_w + cw > max_w {
-            out.push(word[start..at].clone())
-            start = at
-            cur_w = 0.0
-        }
-        cur_w += cw
-        at = next
-    }
-    if start < n { out.push(word[start..n].clone()) }
-    if out.is_empty() { out.push("") }
-    out
-}
-
-priv fn wrap_paragraph<M: scene.Measure>(text: str, font: scene.Font, max_w: f64, m: M) -> Vec<str> {
-    let out: Vec<str> = []
-    if text.is_empty() { out.push(""); return out }
-    if m.width(text, font) <= max_w { out.push(text.clone()); return out }
-    let words: Vec<str> = []
-    let n = text.len()
-    let at: u64 = 0
-    while at < n {
-        while at < n && is_space_byte(text.byte(at)) { at += 1 }
-        if at >= n { break }
-        let start = at
-        while at < n && !is_space_byte(text.byte(at)) { at += 1 }
-        words.push(text[start..at].clone())
-    }
-    if words.is_empty() { out.push(""); return out }
-    let cur = ""
-    for word in words {
-        if cur.is_empty() {
-            if m.width(word, font) <= max_w {
-                cur = word.clone()
-            } else {
-                let pieces = break_word(word, font, max_w, m)
-                let k = pieces.len()
-                let j: u64 = 0
-                while j < k {
-                    if j + 1 < k { out.push(pieces[j].clone()) } else { cur = pieces[j].clone() }
-                    j += 1
-                }
-            }
-        } else {
-            let cand = "$cur $word"
-            if m.width(cand, font) <= max_w {
-                cur = cand
-            } else {
-                out.push(cur.clone())
-                if m.width(word, font) <= max_w {
-                    cur = word.clone()
-                } else {
-                    let pieces = break_word(word, font, max_w, m)
-                    let k = pieces.len()
-                    let j: u64 = 0
-                    while j < k {
-                        if j + 1 < k { out.push(pieces[j].clone()) } else { cur = pieces[j].clone() }
-                        j += 1
-                    }
-                }
-            }
-        }
-    }
-    out.push(cur)
-    out
-}
-
-priv fn layout_label<M: scene.Measure>(raw: str, font: scene.Font, wrap: bool, max_w: f64, m: M) -> Label {
-    let lh = font.line_height()
-    if raw.is_empty() {
-        return Label { lines: [], widths: [], width: 0.0, height: 0.0, line_h: lh }
-    }
-    let segs = split_breaks(raw)
-    let lines: Vec<str> = []
-    for seg in segs {
-        if wrap && max_w > 0.0 && std.f64.is_finite(max_w) {
-            let wrapped = wrap_paragraph(seg, font, max_w, m)
-            for line in wrapped { lines.push(line.clone()) }
-        } else {
-            lines.push(seg.clone())
-        }
-    }
-    let widths: Vec<f64> = []
-    let width = 0.0
-    for line in lines {
-        let w = m.width(line, font)
-        widths.push(w)
-        width = std.f64.max(width, w)
-    }
-    let height = lh * lines.len().to_f64()
-    Label { lines, widths, width, height, line_h: lh }
-}
-
-priv fn put_label<M: scene.Measure>(mut sc: scene.Scene, l: Label, cx: f64, cy: f64, font: scene.Font, anchor: scene.Anchor, paint: scene.Paint, m: M) {
-    let n = l.lines.len()
-    let i: u64 = 0
-    while i < n {
-        if l.widths[i] > 0.0 {
-            let slot = cy - l.height / 2.0 + (i.to_f64() + 0.5) * l.line_h
-            let line = l.lines[i]
-            sc.text(scene.Text {
-                text: line.clone(),
-                x: cx,
-                y: font.baseline(slot),
-                width: l.widths[i],
-                font,
-                anchor,
-                paint,
-            })
-        }
-        i += 1
-    }
+priv fn label_layout<M: scene.Measure>(raw: str, font: scene.Font, wrap: bool, max_w: f64, m: M) -> scene.Label {
+    scene.layout(raw, font, if wrap { .Some(max_w) } else { .None }, false, m)
 }
 
 priv fn add_box_shape(mut sc: scene.Scene, x: f64, y: f64, w: f64, h: f64, r: f64, fill: scene.Paint, stroke: scene.Paint) {
@@ -427,7 +248,7 @@ priv fn is_figure(kind: str) -> bool {
     kind == "actor" || kind == "boundary" || kind == "control" || kind == "entity" || kind == "database"
 }
 
-priv fn actor_size(kind: str, label: Label, min_w: f64, min_h: f64, pad_x: f64) -> ActorSize {
+priv fn actor_size(kind: str, label: scene.Label, min_w: f64, min_h: f64, pad_x: f64) -> ActorSize {
     if is_figure(kind) {
         return ActorSize { w: std.f64.max(40.0, label.width + 8.0), h: GLYPH + if label.height > 0.0 { GLYPH_GAP + label.height } else { 0.0 } }
     }
@@ -620,12 +441,12 @@ priv fn add_badge<M: scene.Measure>(mut layer: scene.Scene, cx: f64, cy: f64, w:
     layer.close()
 }
 
-priv fn add_message_label<M: scene.Measure>(mut labels: scene.Scene, label: Label, i: u64, cx: f64, cy: f64, lw: f64, lh: f64, crossing: bool, paint: scene.Paint, small: scene.Font, m: M) {
+priv fn add_message_label<M: scene.Measure>(mut labels: scene.Scene, label: scene.Label, i: u64, cx: f64, cy: f64, lw: f64, lh: f64, crossing: bool, paint: scene.Paint, small: scene.Font, m: M) {
     push_open(mut labels, .Plain, "edge-label", "i$i", .None, "", "")
     if crossing {
         add_box_shape(mut labels, cx - lw / 2.0 - 3.0, cy - lh / 2.0 + 2.0, lw + 6.0, lh - 4.0, 3.0, .Background, .None)
     }
-    put_label(mut labels, label, cx, cy, small, .Middle, paint, m)
+    scene.put(mut labels, label, cx, cy, .Middle, paint)
     labels.close()
 }
 
@@ -694,7 +515,21 @@ priv fn shifted_item(item: scene.Item, dx: f64, dy: f64) -> scene.Item {
         }
         .Close => .Close,
         .Shape(s) => .Shape(scene.Shape { geom: shifted_geom(s.geom, dx, dy), fill: s.fill, stroke: s.stroke, width: s.width, dash: s.dash }),
-        .Text(t) => .Text(scene.Text { text: t.text.clone(), x: t.x + dx, y: t.y + dy, width: t.width, font: t.font, anchor: t.anchor, paint: t.paint }),
+        .Text(t) => {
+            let truns: Vec<scene.TextRun> = []
+            for r in t.runs {
+                truns.push(scene.TextRun {
+                    text: r.text.clone(),
+                    x: r.x,
+                    width: r.width,
+                    font: r.font,
+                    underline: r.underline,
+                    strike: r.strike,
+                    shift: r.shift,
+                })
+            }
+            .Text(scene.Text { text: t.text.clone(), x: t.x + dx, y: t.y + dy, width: t.width, font: t.font, anchor: t.anchor, paint: t.paint, runs: truns })
+        },
     }
 }
 
@@ -763,7 +598,7 @@ priv fn draw_actor<M: scene.Measure>(mut layer: scene.Scene, col: Column, top: f
             add_line_path(mut layer, top_segs, .Border, 1.0, .Solid)
         }
         let label_top = top + GLYPH + GLYPH_GAP
-        put_label(mut layer, copy_label(col.label), cx, label_top + col.label.height / 2.0, font, .Middle, .Ink, m)
+        scene.put(mut layer, col.label, cx, label_top + col.label.height / 2.0, .Middle, .Ink)
     } else {
         let left = cx - col.w / 2.0
         if kind == "collections" {
@@ -771,7 +606,7 @@ priv fn draw_actor<M: scene.Measure>(mut layer: scene.Scene, col: Column, top: f
             let bh = col.h - 5.0
             add_box_shape(mut layer, left + 5.0, top, bw, bh, 4.0, .Surface, .Border)
             add_box_shape(mut layer, left, top + 5.0, bw, bh, 4.0, .Surface, .Border)
-            put_label(mut layer, copy_label(col.label), left + bw / 2.0, top + 5.0 + bh / 2.0, font, .Middle, .Ink, m)
+            scene.put(mut layer, col.label, left + bw / 2.0, top + 5.0 + bh / 2.0, .Middle, .Ink)
         } else if kind == "queue" {
             let l = left + 6.0
             let r = left + col.w - 6.0
@@ -785,10 +620,10 @@ priv fn draw_actor<M: scene.Measure>(mut layer: scene.Scene, col: Column, top: f
                 .Close,
             ]
             layer.shape(scene.Shape { geom: .Path { segs }, fill: .Surface, stroke: .Border })
-            put_label(mut layer, copy_label(col.label), cx - 3.0, top + col.h / 2.0, font, .Middle, .Ink, m)
+            scene.put(mut layer, col.label, cx - 3.0, top + col.h / 2.0, .Middle, .Ink)
         } else {
             add_box_shape(mut layer, left, top, col.w, col.h, 4.0, .Surface, .Border)
-            put_label(mut layer, copy_label(col.label), cx, top + col.h / 2.0, font, .Middle, .Ink, m)
+            scene.put(mut layer, col.label, cx, top + col.h / 2.0, .Middle, .Ink)
         }
     }
     layer.close()
@@ -819,7 +654,7 @@ priv fn draw_once<M: scene.Measure>(model: Sequence, options: scene.Options, con
     for actor in model.actors {
         if conf.hide_unused && !actor.used { continue }
         let kind = actor_kind(actor.kind)
-        let label = layout_label(actor.label, base, actor.wrap || conf.tight, conf.wrap_w, m)
+        let label = label_layout(actor.label, base, actor.wrap || conf.tight, conf.wrap_w, m)
         let sz = actor_size(kind, label, conf.min_w, conf.min_h, if conf.tight { 8.0 } else { PAD_X })
         let create_at: i64 = -1
         let destroy_at: i64 = -1
@@ -869,13 +704,13 @@ priv fn draw_once<M: scene.Measure>(model: Sequence, options: scene.Options, con
         match model.entries[vi] {
             .Note { left, right, placement, text, wrap, .. } => {
                 if col_at.lookup(left) is .Some(a) && col_at.lookup(right) is .Some(b) {
-                    let lab = layout_label(text, msg_font(conf), wrap || conf.tight, conf.wrap_w, m)
+                    let lab = label_layout(text, msg_font(conf), wrap || conf.tight, conf.wrap_w, m)
                     views[vi] = EntryView { valid: true, is_note: true, is_self: false, a, b, label: lab, placement }
                 }
             }
             .Message { from, to, text, wrap, .. } => {
                 if col_at.lookup(from) is .Some(a) && col_at.lookup(to) is .Some(b) {
-                    let lab = layout_label(text, msg_font(conf), wrap || conf.tight, conf.wrap_w, m)
+                    let lab = label_layout(text, msg_font(conf), wrap || conf.tight, conf.wrap_w, m)
                     views[vi] = EntryView { valid: true, is_note: false, is_self: a == b, a, b, label: lab, placement: .Over }
                 }
             }
@@ -936,7 +771,7 @@ priv fn draw_once<M: scene.Measure>(model: Sequence, options: scene.Options, con
                 if runs.len() > 0 && runs[runs.len() - 1].box_id == bid && runs[runs.len() - 1].last + 1 == ci {
                     runs[runs.len() - 1].last = ci
                 } else {
-                    let title = layout_label(model.boxes[bid].name, small, model.boxes[bid].wrap || conf.tight, conf.wrap_w, m)
+                    let title = label_layout(model.boxes[bid].name, small, model.boxes[bid].wrap || conf.tight, conf.wrap_w, m)
                     let fill_color = parse_color(model.boxes[bid].fill)
                     runs.push(BoxRun { box_id: bid, first: ci, last: ci, title, fill_color })
                 }
@@ -1078,9 +913,9 @@ priv fn draw_once<M: scene.Measure>(model: Sequence, options: scene.Options, con
                         let tab = if k == 0 { fg.tab_w + 8.0 } else { 0.0 }
                         let room = fg.x1 - fg.x0 - 16.0 - tab
                         let label = if raw_text.is_empty() {
-                            Label {}
+                            scene.Label {}
                         } else {
-                            layout_label("[$raw_text]", small, true, std.f64.max(room, cap), m)
+                            label_layout("[$raw_text]", small, true, std.f64.max(room, cap), m)
                         }
                         if label.width > room { fg.x1 += label.width - room }
                         if k == 0 {
@@ -1248,13 +1083,13 @@ priv fn draw_once<M: scene.Measure>(model: Sequence, options: scene.Options, con
                             let dy = rt.divider_y[dk]
                             let segs: Vec<scene.Seg> = [.Move { x: x0, y: dy }, .Line { x: x1, y: dy }]
                             add_line_path(mut frames_layer, segs, .Border, 1.0, .Dashed)
-                            let lab = copy_label(frame_at[frame].dividers[dk])
+                            let lab = scene.copy_label(frame_at[frame].dividers[dk])
                             let lw = lab.width
                             let cx = x0 + 8.0 + lw / 2.0
                             let cy = dy + 2.0 + lab.height / 2.0
                             if lw > 0.0 {
                                 add_box_shape(mut frames_layer, cx - lw / 2.0 - 3.0, cy - lab.height / 2.0 + 2.0, lw + 6.0, lab.height - 4.0, 3.0, .Background, .None)
-                                put_label(mut frames_layer, lab, cx, cy, small, .Middle, .Muted, m)
+                                scene.put(mut frames_layer, lab, cx, cy, .Middle, .Muted)
                             }
                         }
                         dk += 1
@@ -1272,13 +1107,13 @@ priv fn draw_once<M: scene.Measure>(model: Sequence, options: scene.Options, con
                         anchor: .Middle,
                         paint: .Muted,
                     })
-                    let title = copy_label(frame_at[frame].title)
+                    let title = scene.copy_label(frame_at[frame].title)
                     if title.width > 0.0 {
                         let th = std.f64.max(TAB_H, title.height)
                         let cx = x0 + tab_w + 8.0 + title.width / 2.0
                         let cy = top + th / 2.0
                         add_box_shape(mut frames_layer, cx - title.width / 2.0 - 3.0, cy - title.height / 2.0 + 2.0, title.width + 6.0, title.height - 4.0, 3.0, .Background, .None)
-                        put_label(mut frames_layer, title, cx, cy, small, .Middle, .Muted, m)
+                        scene.put(mut frames_layer, title, cx, cy, .Middle, .Muted)
                     }
                     frames_layer.close()
                 }
@@ -1309,7 +1144,7 @@ priv fn draw_once<M: scene.Measure>(model: Sequence, options: scene.Options, con
                     let top = y + 10.0
                     push_open(mut notes_layer, .Node, "node note", "i$i", .Some(scene.Rect { x, y: top, w, h }), "", "")
                     add_box_shape(mut notes_layer, x, top, w, h, 4.0, .SurfaceAlt, .Border)
-                    put_label(mut notes_layer, copy_label(views[i].label), x + w / 2.0, top + h / 2.0, msg_font(conf), .Middle, .Ink, m)
+                    scene.put(mut notes_layer, views[i].label, x + w / 2.0, top + h / 2.0, .Middle, .Ink)
                     notes_layer.close()
                     min_x = std.f64.min(min_x, x)
                     max_x = std.f64.max(max_x, x + w)
@@ -1392,7 +1227,7 @@ priv fn draw_once<M: scene.Measure>(model: Sequence, options: scene.Options, con
                                     .None => scene.Paint.Ink,
                                 }
                             }
-                            add_message_label(mut labels_layer, copy_label(views[i].label), i, cx, cy, lw, lh, crossing, text_paint, msg_font(conf), m)
+                            add_message_label(mut labels_layer, scene.copy_label(views[i].label), i, cx, cy, lw, lh, crossing, text_paint, msg_font(conf), m)
                             min_x = std.f64.min(min_x, lx0)
                             max_x = std.f64.max(max_x, lx1)
                         }
@@ -1484,7 +1319,7 @@ priv fn draw_once<M: scene.Measure>(model: Sequence, options: scene.Options, con
                                     .None => scene.Paint.Ink,
                                 }
                             }
-                            add_message_label(mut labels_layer, copy_label(views[i].label), i, cx, cy, lw, lh, crossing, text_paint, msg_font(conf), m)
+                            add_message_label(mut labels_layer, scene.copy_label(views[i].label), i, cx, cy, lw, lh, crossing, text_paint, msg_font(conf), m)
                             min_x = std.f64.min(min_x, lx0)
                             max_x = std.f64.max(max_x, lx1)
                         }
@@ -1597,7 +1432,7 @@ priv fn draw_once<M: scene.Measure>(model: Sequence, options: scene.Options, con
         push_open(mut boxes_layer, .Cluster, "cluster box", bid, .Some(scene.Rect { x: x0, y: 0.0, w, h }), "", "")
         let fill: scene.Paint = match runs[br].fill_color { .Some(c) => .Fixed(c), .None => .Surface }
         add_box_shape(mut boxes_layer, x0, 0.0, w, h, 4.0, fill, .Border)
-        let title = copy_label(runs[br].title)
+        let title = scene.copy_label(runs[br].title)
         if title.width > 0.0 {
             let cx = (x0 + x1) / 2.0
             let cy = conf.box_pad / 2.0 + 2.0 + title.height / 2.0
@@ -1605,7 +1440,7 @@ priv fn draw_once<M: scene.Measure>(model: Sequence, options: scene.Options, con
                 .Some(c) => contrast_paint(c),
                 .None => scene.Paint.Muted,
             }
-            put_label(mut boxes_layer, title, cx, cy, small, .Middle, text_paint, m)
+            scene.put(mut boxes_layer, title, cx, cy, .Middle, text_paint)
         }
         boxes_layer.close()
         br += 1
@@ -1648,19 +1483,25 @@ priv fn draw_once<M: scene.Measure>(model: Sequence, options: scene.Options, con
         } else {
             4000.0
         }
-        let tlabel = layout_label(t, title_font, conf.tight, room, m)
+        let tlabel = label_layout(t, title_font, conf.tight, room, m)
         if tlabel.width > 0.0 {
             let cx = (min_x + max_x) / 2.0
             min_x = std.f64.min(min_x, cx - tlabel.width / 2.0)
             max_x = std.f64.max(max_x, cx + tlabel.width / 2.0)
             min_y = -tlabel.height - 12.0
-            put_label(mut title_layer, tlabel, cx, min_y + tlabel.height / 2.0, title_font, .Middle, .Ink, m)
+            scene.put(mut title_layer, tlabel, cx, min_y + tlabel.height / 2.0, .Middle, .Ink)
         }
     }
 
     let width = std.f64.ceil(max_x - min_x + 2.0 * conf.pad)
     let height = std.f64.ceil(box_bottom - min_y + 2.0 * conf.pad)
-    let accessible_title: Option<str> = if model.acc_title is .Some(t) { .Some(t.clone()) } else { model.title.clone() }
+    let accessible_title: Option<str> = if model.acc_title is .Some(t) {
+        .Some(t.clone())
+    } else if model.title is .Some(t) {
+        .Some(scene.decode_entities(t))
+    } else {
+        .None
+    }
     let main = scene.Scene {
         kind: "sequence",
         width,

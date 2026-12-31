@@ -163,14 +163,51 @@ priv fn write_shape(mut out: std.bytes.Bytes, s: Shape, colors: Colors) {
     out.push_str("/>")
 }
 
+priv fn tspan_style(mut out: std.bytes.Bytes, r: TextRun, base_font: Font) {
+    if r.font.size != base_font.size { attr(mut out, "font-size", r.font.size) }
+    if r.font.bold != base_font.bold {
+        out.push_str(if r.font.bold { " font-weight=\"bold\"" } else { " font-weight=\"normal\"" })
+    }
+    if r.font.italic != base_font.italic {
+        out.push_str(if r.font.italic { " font-style=\"italic\"" } else { " font-style=\"normal\"" })
+    }
+    if r.font.mono != base_font.mono {
+        out.push_str(if r.font.mono {
+            " font-family=\"var(--pele-font-mono,monospace)\""
+        } else {
+            " font-family=\"var(--pele-font,Helvetica,Arial,sans-serif)\""
+        })
+    }
+    if r.underline || r.strike {
+        out.push_str(" text-decoration=\"")
+        if r.underline && r.strike {
+            out.push_str("underline line-through")
+        } else if r.underline {
+            out.push_str("underline")
+        } else {
+            out.push_str("line-through")
+        }
+        out.push_byte('"')
+    }
+    if r.shift == .Sub {
+        out.push_str(" baseline-shift=\"sub\"")
+    } else if r.shift == .Sup {
+        out.push_str(" baseline-shift=\"super\"")
+    }
+}
+
 priv fn write_text(mut out: std.bytes.Bytes, t: Text, base: f64, colors: Colors) {
     out.push_str("<text")
     attr(mut out, "x", t.x)
     attr(mut out, "y", t.y)
-    match t.anchor {
-        .Start => {}
-        .Middle => out.push_str(" text-anchor=\"middle\""),
-        .End => out.push_str(" text-anchor=\"end\""),
+    if t.runs.len() > 0 {
+        out.push_str(" text-anchor=\"start\" xml:space=\"preserve\"")
+    } else {
+        match t.anchor {
+            .Start => {}
+            .Middle => out.push_str(" text-anchor=\"middle\""),
+            .End => out.push_str(" text-anchor=\"end\""),
+        }
     }
     if t.font.size != base { attr(mut out, "font-size", t.font.size) }
     if t.font.bold { out.push_str(" font-weight=\"bold\"") }
@@ -178,7 +215,24 @@ priv fn write_text(mut out: std.bytes.Bytes, t: Text, base: f64, colors: Colors)
     if t.font.mono { out.push_str(" font-family=\"var(--pele-font-mono,monospace)\"") }
     if t.paint != .Ink { text_attr(mut out, "fill", paint(t.paint, colors)) }
     out.push_byte('>')
-    xml.escape_text(mut out, t.text)
+    if t.runs.len() == 0 {
+        xml.escape_text(mut out, t.text)
+    } else {
+        let left = match t.anchor {
+            .Start => t.x,
+            .Middle => t.x - t.width / 2.0,
+            .End => t.x - t.width,
+        }
+        for r in t.runs {
+            out.push_str("<tspan")
+            attr(mut out, "x", left + r.x)
+            attr(mut out, "y", t.y)
+            tspan_style(mut out, r, t.font)
+            out.push_byte('>')
+            xml.escape_text(mut out, r.text)
+            out.push_str("</tspan>")
+        }
+    }
     out.push_str("</text>")
 }
 

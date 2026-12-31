@@ -127,16 +127,18 @@ priv fn wedge(cx: f64, cy: f64, start: f64, end: f64, outer: f64, inner: f64) ->
     segs
 }
 
-/// Shortens `text` with an ellipsis until it fits `room`.
-priv fn fit<M: scene.Measure>(text: str, font: scene.Font, room: f64, m: M) -> str {
-    if m.width(text, font) <= room { return text.clone() }
-    let end = text.len()
+/// Shortens `raw` with an ellipsis until its laid-out label fits `room`.
+priv fn fitted<M: scene.Measure>(raw: str, font: scene.Font, room: f64, m: M) -> scene.Label {
+    let full = scene.layout(raw, font, .None, false, m)
+    if full.width <= room { return full }
+    let end = raw.len()
     while end > 0 {
-        end = text.floor_char_boundary(end - 1)
-        let short = "${text[0..end].trim()}…"
-        if m.width(short, font) <= room { return short }
+        end = std.text.floor_char_boundary(raw, end - 1)
+        let short = "${raw[0..end].trim()}…"
+        let lab = scene.layout(short, font, .None, false, m)
+        if lab.width <= room { return lab }
     }
-    "…"
+    scene.layout("…", font, .None, false, m)
 }
 
 pub fn draw<M: scene.Measure>(p: Pie, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
@@ -163,26 +165,27 @@ pub fn draw<M: scene.Measure>(p: Pie, src: scene.Source, options: scene.Options,
     let inner = if hole > 0.0 && hole <= 0.9 { hole * radius } else { 0.0 }
     let across = 2.0 * (radius + margin)
 
-    let labels: Vec<str> = []
+    let labels: Vec<scene.Label> = []
     let legend_w = 0.0
     for i in 0..p.slices.len() {
         let s = p.slices[i]
         let value = ""
         std.text.push_f64_trimmed(mut value, s.value, 6)
         let full = if p.show_data { "${s.label} [$value]" } else if share[i] > 0.0 && share[i] < 0.01 { "${s.label} (<1%)" } else { s.label.clone() }
-        let text = fit(full, small, room - SWATCH - 8.0, m)
-        legend_w = std.f64.max(legend_w, SWATCH + 8.0 + m.width(text, small))
-        labels.push(move text)
+        let lab = fitted(full, small, room - SWATCH - 8.0, m)
+        legend_w = std.f64.max(legend_w, SWATCH + 8.0 + lab.width)
+        labels.push(move lab)
     }
     let legend_h = labels.len().to_f64() * ROW
     let place = src.text("pie.legendPosition") ?? "right"
     let beside = place != "top" && place != "bottom" && across + GAP + legend_w <= room
-    let title = if p.title is .Some(t) && !t.is_empty() { fit(t, bold, room, m) } else { "" }
-    let title_h = if title.is_empty() { 0.0 } else { bold.line_height() + 16.0 }
+    let title_label = if p.title is .Some(t) && !t.is_empty() { fitted(t, bold, room, m) } else { scene.Label {} }
+    let title_w = title_label.width
+    let title_h = if title_w <= 0.0 { 0.0 } else { bold.line_height() + 16.0 }
 
     let body_w = if beside && !labels.is_empty() { across + GAP + legend_w } else { std.f64.max(across, legend_w) }
     let body_h = if beside { std.f64.max(across, legend_h) } else if labels.is_empty() { across } else { across + 20.0 + legend_h }
-    let inner_w = std.f64.max(body_w, m.width(title, bold))
+    let inner_w = std.f64.max(body_w, title_w)
     let width = std.f64.ceil(inner_w + 2.0 * pad)
     if options.max_width is .Some(w) { width = std.f64.min(width, std.f64.max(w, inner_w + 2.0 * pad)) }
     let height = std.f64.ceil(body_h + title_h + 2.0 * pad)
@@ -192,11 +195,17 @@ pub fn draw<M: scene.Measure>(p: Pie, src: scene.Source, options: scene.Options,
     let cx = if !beside { width / 2.0 } else if place == "left" { left + legend_w + GAP + across / 2.0 } else { left + across / 2.0 }
     let cy = if beside { top + body_h / 2.0 } else if place == "top" { top + legend_h + 20.0 + across / 2.0 } else { top + across / 2.0 }
 
-    let name = if p.acc_title is .Some(t) { Option.Some(t.clone()) } else { p.title.clone() }
-    let s = scene.Scene { kind: "pie", width, height, title: name, descr: p.acc_descr.clone() }
-    if !title.is_empty() {
-        let w = m.width(title, bold)
-        s.text(scene.Text { text: title.clone(), x: width / 2.0, y: bold.baseline(pad + bold.line_height() / 2.0), width: w, font: bold })
+    let name: Option<str> = if p.acc_title is .Some(t) {
+        .Some(scene.decode_entities(t))
+    } else if p.title is .Some(t) {
+        .Some(scene.decode_entities(t))
+    } else {
+        .None
+    }
+    let descr: Option<str> = if p.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let s = scene.Scene { kind: "pie", width, height, title: name, descr }
+    if title_w > 0.0 {
+        scene.put(mut s, title_label, width / 2.0, pad + title_label.height / 2.0, .Middle, .Ink)
     }
 
     s.open(scene.Group { class: "slices" })
@@ -256,9 +265,7 @@ pub fn draw<M: scene.Measure>(p: Pie, src: scene.Source, options: scene.Options,
             geom: .Box { rect: scene.Rect { x: lx, y: y - SWATCH / 2.0, w: SWATCH, h: SWATCH }, radius: 2.0 },
             fill: .Series(i.to_u32()),
         })
-        s.text(scene.Text {
-            text: labels[i].clone(), x: lx + SWATCH + 8.0, y: small.baseline(y), width: m.width(labels[i], small), font: small, anchor: .Start,
-        })
+        scene.put(mut s, labels[i], lx + SWATCH + 8.0, y, .Start, .Ink)
         s.close()
     }
     s.close()
