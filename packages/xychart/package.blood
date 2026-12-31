@@ -1,0 +1,8 @@
+/// XY charts: bar and line series over category or numeric axes.
+Package {
+    name: "xychart"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scene" }]
+}

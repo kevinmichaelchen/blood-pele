@@ -1,0 +1,275 @@
+namespace radar
+
+priv fn drawn_radar<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)
+}
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn_radar(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_class(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.class == class { n += 1 } }
+    n
+}
+
+priv fn corpus_radar_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("---\ntitle: \"Grades\"\n---\nradar-beta\n  axis m[\"Math\"], s[\"Science\"], e[\"English\"]\n  axis h[\"History\"], g[\"Geography\"], a[\"Art\"]\n  curve a[\"Alice\"]{85, 90, 80, 70, 75, 90}\n  curve b[\"Bob\"]{70, 75, 85, 80, 90, 85}\n\n  max 100\n  min 0\n")
+    out.push("radar-beta\n  title Restaurant Comparison\n  axis food[\"Food Quality\"], service[\"Service\"], price[\"Price\"]\n  axis ambiance[\"Ambiance\"]\n\n  curve a[\"Restaurant A\"]{4, 3, 2, 4}\n  curve b[\"Restaurant B\"]{3, 4, 3, 3}\n  curve c[\"Restaurant C\"]{2, 3, 4, 2}\n  curve d[\"Restaurant D\"]{2, 2, 4, 3}\n\n  graticule polygon\n  max 5\n\n")
+    out.push("---\nconfig:\n  radar:\n    axisScaleFactor: 0.25\n    curveTension: 0.1\n  theme: base\n  themeVariables:\n    cScale0: \"#FF0000\"\n    cScale1: \"#00FF00\"\n    cScale2: \"#0000FF\"\n    radar:\n      curveOpacity: 0\n---\nradar-beta\n  axis A, B, C, D, E\n  curve c1{1,2,3,4,5}\n  curve c2{5,4,3,2,1}\n  curve c3{3,3,3,3,3}\n")
+    out
+}
+
+test "every radar corpus example draws and passes the checker" {
+    let inputs = corpus_radar_inputs()
+    assert inputs.len() == 3
+    for i in 0..inputs.len() {
+        let s = drawn_table(inputs[i].clone()) catch {
+            e => { dbg("radar corpus $i failed: ${e.message()}"); assert false; scene.Scene { kind: "radar", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("radar corpus $i: ${faults[0]}") }
+        assert faults.is_empty()
+    }
+}
+
+test "axes, labels, min, max and ticks are read" {
+    let m = model_of("radar-beta\naxis a[\"Alpha\"], b\nmax 10\nmin 2\nticks 4\ngraticule polygon\nshowLegend false\n")?
+    assert m.axes.len() == 2
+    assert m.axes[0].label == "Alpha"
+    assert m.axes[1].name == "b" && m.axes[1].label == "b"
+    assert m.max == .Some(10.0)
+    assert m.min == 2.0
+    assert m.ticks == 4
+    assert m.polygon
+    assert !m.show_legend
+}
+
+test "curve values can be given by axis name" {
+    let m = model_of("radar-beta\naxis a[\"A\"], b[\"B\"], c[\"C\"]\ncurve x[\"X\"]{c: 3, a: 1, b: 2}\n")?
+    assert m.curves[0].entries.len() == 3
+    assert m.curves[0].entries[0] == 1.0
+    assert m.curves[0].entries[1] == 2.0
+    assert m.curves[0].entries[2] == 3.0
+    let bad = try { let _ = model_of("radar-beta\naxis a, b\ncurve x{a: 1}")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert bad == 3
+}
+
+test "min, max and ticks change the drawn grid and points" {
+    let text = "radar-beta\naxis a, b, c, d\ncurve x{10, 0, 5, 0}\nmin 0\nmax 10\ngraticule polygon\nshowLegend false\n"
+    let s = drawn_table(text)?
+    assert count_class(s, "radar-curve") == 1
+    // 4 graticule polygons
+    let grids = count_class(s, "graticule")
+    assert grids == 1
+    let pts: Vec<(f64, f64)> = []
+    let in_curve = false
+    for item in s.items {
+        if item is .Open(g) {
+            if g.class == "radar-curve" { in_curve = true }
+        } else if item is .Close {
+            in_curve = false
+        } else if in_curve && item is .Shape(sh) {
+            if sh.geom is .Path { segs } {
+                for seg in segs {
+                    if seg is .Move { x, y } { pts.push((x, y)) }
+                    else if seg is .Line { x, y } { pts.push((x, y)) }
+                }
+            }
+        }
+    }
+    assert pts.len() == 4
+    // Axis 0 is top, axis 2 is bottom; values 10 and 5 put them 160 and 80 below centre.
+    assert std.f64.abs((pts[2].1 - pts[0].1) - 240.0) < 0.01
+    assert std.f64.abs(pts[0].0 - pts[2].0) < 0.01
+}
+
+test "circle graticule uses curved paths and polygons use straight lines" {
+    let poly = drawn_table("radar-beta\naxis a, b, c\ncurve x{1, 2, 3}\ngraticule polygon\n")?
+    let circ = drawn_table("radar-beta\naxis a, b, c\ncurve x{1, 2, 3}\ngraticule circle\n")?
+    let poly_lines = 0u64
+    let poly_curves = 0u64
+    let circ_lines = 0u64
+    let circ_curves = 0u64
+    for item in poly.items {
+        if item is .Shape(sh) && sh.geom is .Path { segs } {
+            for seg in segs {
+                if seg is .Line { .. } { poly_lines += 1 }
+                if seg is .Cubic { .. } { poly_curves += 1 }
+            }
+        }
+    }
+    for item in circ.items {
+        if item is .Shape(sh) && sh.geom is .Path { segs } {
+            for seg in segs {
+                if seg is .Line { .. } { circ_lines += 1 }
+                if seg is .Cubic { .. } { circ_curves += 1 }
+            }
+        }
+    }
+    assert poly_lines > 0 && poly_curves == 0
+    assert circ_curves > 0
+}
+
+test "legend can be hidden and stays in the drawing" {
+    let on = drawn_table("radar-beta\naxis a, b, c\ncurve x[\"Curve One\"]{1,2,3}\n")?
+    let off = drawn_table("radar-beta\naxis a, b, c\ncurve x[\"Curve One\"]{1,2,3}\nshowLegend false\n")?
+    assert count_class(on, "legend-item") == 1
+    assert count_class(off, "legend-item") == 0
+    assert scene.check(on).is_empty()
+    assert scene.check(off).is_empty()
+}
+
+test "max_width is respected and the legend moves below" {
+    let text = "radar-beta\ntitle A longer radar title that needs room\naxis a[\"Very long axis label one\"], b[\"Very long axis label two\"], c[\"Three\"]\ncurve x[\"A fairly long legend name\"]{1,2,3}\n"
+    let s = drawn_table(text, scene.Options { max_width: .Some(220.0) })?
+    assert s.width <= 220.0
+    let faults = scene.check(s)
+    if !faults.is_empty() { dbg("radar narrow: ${faults[0]}") }
+    assert faults.is_empty()
+}
+
+test "hostile values and ranges fail clearly or draw safely" {
+    let nan = try { let _ = model_of("radar-beta\naxis a\ncurve x{NaN}")?; 0u64 } catch { scene.Error.Syntax { .. } => 1, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 2 }
+    assert nan == 1
+    let inf = try { let _ = model_of("radar-beta\naxis a\ncurve x{inf}")?; 0u64 } catch { scene.Error.Syntax { .. } => 1, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 2 }
+    assert inf == 1
+    let huge = try { let _ = model_of("radar-beta\naxis a\ncurve x{1e308}")?; 0u64 } catch { scene.Error.Syntax { .. } => 1, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 2 }
+    assert huge == 1
+    let zero = try { let _ = model_of("radar-beta\naxis a\ncurve x{1}\nmin 5\nmax 5")?; 0u64 } catch { scene.Error.Syntax { .. } => 1, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 2 }
+    assert zero == 1
+    let rev = try { let _ = model_of("radar-beta\naxis a\ncurve x{1}\nmin 5\nmax 1")?; 0u64 } catch { scene.Error.Syntax { .. } => 1, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 2 }
+    assert rev == 1
+    let ticks = model_of("radar-beta\naxis a\ncurve x{1}\nticks 9999")?
+    assert ticks.ticks == 32
+    let s = drawn_table("radar-beta\naxis a, b\ncurve x{1e20, -1e20}\nmin -1e21\nmax 1e21\n")?
+    assert scene.check(s).is_empty()
+}
+
+test "Pele shared issue 123 emoji labels still fit" {
+    let s = drawn_table("radar-beta\naxis a[\"🚀 Launch\"], b[\"Sales & growth\"], c[\"Cost\"]\ncurve x[\"🚀 Rocket\"]{1,2,3}\n")?
+    assert scene.to_svg(s).contains("🚀")
+    assert scene.check(s).is_empty()
+}
+
+test "cScale palette colours the curves and legend" {
+    let s = drawn_table(corpus_radar_inputs()[2].clone())?
+    let svg = scene.to_svg(s)
+    assert svg.contains("#ff0000") && svg.contains("#00ff00") && svg.contains("#0000ff")
+    assert scene.check(s).is_empty()
+}
+
+test "radar width, height, margins and label factors are applied" {
+    let text = "---\nconfig:\n  radar:\n    width: 400\n    height: 300\n    marginLeft: 30\n    marginRight: 30\n    marginTop: 30\n    marginBottom: 30\n    axisLabelFactor: 1.2\n    axisScaleFactor: 0.8\n    curveTension: 0.3\n---\nradar-beta\n  title Sized\n  axis a[\"A\"], b[\"B\"], c[\"C\"]\n  curve x{1, 2, 3}\n"
+    let s = drawn_table(text)?
+    assert s.width > 460.0 && s.height > 360.0
+    assert scene.check(s).is_empty()
+}
+
+test "diagram text cannot emit scripts or links" {
+    let s = drawn_table("radar-beta\n  title <script>alert(1)</script>\n  axis a[\"<a href=\\\"javascript:alert(1)\\\">x</a>\"]\n  curve x{1}\n")?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<script") && !svg.contains("<a href")
+    assert scene.check(s).is_empty()
+}
+
+test "random valid radars parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let names = ["Math", "Science", "Art", "History", "Long subject name", "X"]
+    let rounds: u64 = 20
+    let iter: u64 = 0
+    while iter < rounds {
+        let n = random.pick(8) + 3
+        let text = "radar-beta\n"
+        let axis_line = "axis "
+        for i in 0..n {
+            if i > 0 { axis_line.push(", ") }
+            let nm = names[random.pick(names.len())]
+            axis_line.push("a${i}[\"${nm} ${i}\"]")
+        }
+        axis_line.push("\n")
+        text.push(axis_line)
+        let nc = random.pick(4) + 1
+        for c in 0..nc {
+            let vals = ""
+            for i in 0..n {
+                if i > 0 { vals.push(", ") }
+                vals.push("${random.pick(100)}")
+            }
+            text.push("curve c${c}[\"Curve ${c}\"]{${vals}}\n")
+        }
+        if random.pick(2) == 0 { text.push("graticule polygon\n") }
+        if random.pick(2) == 0 { text.push("showLegend false\n") }
+        if random.pick(2) == 0 { text.push("limits\n") }
+        text = text.replace("limits\n", "max 150\nmin 0\nticks ${random.pick(8) + 1}\n")
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(140.0 + random.pick(600).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            e => { dbg("random radar failed: ${e.message()} for $text"); assert false; scene.Scene { kind: "radar", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("radar fault: ${faults[0]} for $text") }
+        assert faults.is_empty()
+        if opts.max_width is .Some(mw) { assert s.width <= mw }
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "mutated radar text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_radar_inputs()
+    let fragments = ["[", "]", "{", "}", ",", ":", "\"", "curve x", "axis ", "max ", "min ", "ticks ", "graticule ", "title ", "999999999", "NaN", "1e308", "showLegend "]
+    let rounds: u64 = 25
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(8)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

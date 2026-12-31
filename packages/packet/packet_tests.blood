@@ -1,0 +1,227 @@
+namespace packet
+
+priv fn drawn_packet<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)?
+}
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn_packet(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn corpus_packet_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("---\ntitle: \"TCP Packet\"\n---\npacket\n0-15: \"Source Port\"\n16-31: \"Destination Port\"\n32-63: \"Sequence Number\"\n64-95: \"Acknowledgment Number\"\n96-99: \"Data Offset\"\n100-105: \"Reserved\"\n106: \"URG\"\n107: \"ACK\"\n108: \"PSH\"\n109: \"RST\"\n110: \"SYN\"\n111: \"FIN\"\n112-127: \"Window\"\n128-143: \"Checksum\"\n144-159: \"Urgent Pointer\"\n160-191: \"(Options and Padding)\"\n192-255: \"Data (variable length)\"\n")
+    out.push("packet\ntitle UDP Packet\n+16: \"Source Port\"\n+16: \"Destination Port\"\n32-47: \"Length\"\n48-63: \"Checksum\"\n64-95: \"Data (variable length)\"\n")
+    out.push("---\nconfig:\n  packet:\n    showBits: true\n    bitOrder: descending\n    bitsPerRow: 16\n---\npacket\n0-7: \"DATA\"\n8-11: \"TYPE\"\n12: \"EN\"\n13-15: \"RESERVED\"\n")
+    out.push("---\nconfig:\n  packet:\n    showBits: true\n  themeVariables:\n    packet:\n      startByteColor: red\n---\npacket\n0-15: \"Source Port\"\n16-31: \"Destination Port\"\n32-63: \"Sequence Number\"\n")
+    out
+}
+
+test "every packet corpus example draws and passes the checker" {
+    let inputs = corpus_packet_inputs()
+    assert inputs.len() == 4
+    for i in 0..inputs.len() {
+        let s = drawn_table(inputs[i].clone()) catch {
+            e => { dbg("packet corpus $i failed: ${e.message()}"); assert false; scene.Scene { kind: "packet", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("packet corpus $i: ${faults[0]}") }
+        assert faults.is_empty()
+    }
+}
+
+test "ranges, single bits and +N widths are read" {
+    let m = model_of("packet\n+16: \"A\"\n+16: \"B\"\n32: \"C\"\n+2: \"D\"")?
+    assert m.blocks.len() == 4
+    assert m.blocks[0].start == 0 && m.blocks[0].end == 15
+    assert m.blocks[1].start == 16 && m.blocks[1].end == 31
+    assert m.blocks[2].start == 32 && m.blocks[2].end == 32
+    assert m.blocks[3].start == 33 && m.blocks[3].end == 34
+    let s = drawn_table("packet\n+16: \"A\"\n+16: \"B\"\n32: \"C\"\n+2: \"D\"")?
+    assert count_role(s, .Node) == 4
+    assert scene.check(s).is_empty()
+}
+
+test "fields wrap at the configured width" {
+    let text = "---\nconfig:\n  packet:\n    bitsPerRow: 16\n---\npacket\n0-31: \"Wide field\"\n"
+    let s = drawn_table(text)?
+    assert count_role(s, .Node) == 2
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("Wide field")
+}
+
+test "descending bit order puts high bits on the left" {
+    let text = "---\nconfig:\n  packet:\n    bitOrder: descending\n    bitsPerRow: 8\n---\npacket\n0-3: \"A\"\n4-7: \"B\"\n"
+    let s = drawn_table(text)?
+    let rects: Vec<scene.Rect> = []
+    for item in s.items {
+        if item is .Open(g) && g.role == .Node && g.bounds is .Some(r) { rects.push(r) }
+    }
+    assert rects.len() == 2
+    assert rects[0].x > rects[1].x
+    assert scene.check(s).is_empty()
+}
+
+test "labels shrink or wrap to fit their field" {
+    let long = "packet\n0-3: \"a very long label that cannot fit in four bits\"\n4-7: \"ok\"\n"
+    let s = drawn_table(long)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("a very long")
+}
+
+test "max_width wraps rows and is respected" {
+    let text = "packet\n0-63: \"Sixty four bits of payload\"\n"
+    let s = drawn_table(text, scene.Options { max_width: .Some(220.0) })?
+    assert s.width <= 220.0
+    assert scene.check(s).is_empty()
+}
+
+test "broken fields give clear errors with line numbers" {
+    let e1 = try { let _ = model_of("packet\n0-7: \"a\"\n9-15: \"b\"")?; 0 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 999 }
+    assert e1 == 3
+    let e2 = try { let _ = model_of("packet\n0-7: \"a\"\n8-4: \"b\"")?; 0 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 999 }
+    assert e2 == 3
+    let e3 = try { let _ = model_of("packet\n+0: \"a\"")?; 0 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 999 }
+    assert e3 == 2
+    let e4 = try { let _ = model_of("packet\n0: plain")?; 0 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 999 }
+    assert e4 == 2
+}
+
+test "huge ranges fail clearly and finish at once" {
+    let huge: u64 = try {
+        let _ = drawn_table("packet\n0-999999999: \"x\"")?
+        0
+    } catch { scene.Error.Limit { .. } => 1, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => 2 }
+    assert huge == 1
+    let bad: u64 = try {
+        let _ = drawn_table("packet\n0-184467440737095516159: \"x\"")?
+        0
+    } catch { scene.Error.Syntax { .. } | scene.Error.Limit { .. } => 1, scene.Error.Empty | scene.Error.Unsupported { .. } => 2 }
+    assert bad == 1
+}
+
+test "Pele issue 123 text with emoji still fits inside its box" {
+    let s = drawn_table("packet\n0-15: \"🚀🚀🚀 a long launch label\"\n16-31: \"ok\"\n")?
+    assert scene.to_svg(s).contains("🚀")
+    assert scene.check(s).is_empty()
+}
+
+test "title, accessible text and packet config options are read" {
+    let text = "---\nconfig:\n  packet:\n    showBits: false\n    bitWidth: 20\n    rowHeight: 40\n    paddingX: 4\n    paddingY: 6\n---\npacket\ntitle Small\naccTitle: Packet label\naccDescr {\nTwo lines\nof description\n}\n0-7: \"A\"\n8-15: \"B\"\n"
+    let src = scene.read(text)?
+    let m = parse(src)?
+    assert m.title == .Some("Small")
+    assert m.acc_title == .Some("Packet label")
+    assert m.acc_descr is .Some(_)
+    let s = draw(m, src, scene.Options {}, scene.TableMeasure {})?
+    let bits = false
+    for item in s.items { if item is .Open(g) && g.class == "packet-bits" { bits = true } }
+    assert !bits
+    assert scene.check(s).is_empty()
+}
+
+test "diagram text cannot emit scripts or links" {
+    let s = drawn_table("packet\ntitle <script>alert(1)</script>\n0-7: \"<a href=\\\"javascript:alert(1)\\\">x</a>\"\n")?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<script") && !svg.contains("<a href")
+    assert scene.check(s).is_empty()
+}
+
+test "random valid packets parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let words = ["Data", "Port", "Sequence Number", "Flags", "a longer field name", "x"]
+    let rounds: u64 = 20
+    let iter: u64 = 0
+    while iter < rounds {
+        let n = random.pick(8) + 1
+        let text = "packet\n"
+        let bit: u64 = 0
+        for _ in 0..n {
+            let width = random.pick(16) + 1
+            let label = words[random.pick(words.len())]
+            if width == 1 {
+                text.push("${bit}: \"${label}\"\n")
+            } else {
+                text.push("${bit}-${bit + width - 1}: \"${label}\"\n")
+            }
+            bit += width
+        }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(140.0 + random.pick(500).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            e => { dbg("random packet failed: ${e.message()} for $text"); assert false; scene.Scene { kind: "packet", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("packet fault: ${faults[0]} for $text") }
+        assert faults.is_empty()
+        if opts.max_width is .Some(mw) { assert s.width <= mw }
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {}) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "mutated packet text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_packet_inputs()
+    let fragments = ["-", "+", ":", "\"", "0", "999999999999", "title ", "accDescr {", "}", "packet-beta\n", "foo"]
+    let rounds: u64 = 25
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(8)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

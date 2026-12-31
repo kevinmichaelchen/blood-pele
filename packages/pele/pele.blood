@@ -11,6 +11,10 @@ pub fn layout<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scen
         "stateDiagram" | "stateDiagram-v2" => state.draw(state.parse(src, options)?, src, options, m)?,
         "classDiagram" | "classDiagram-v2" => class.draw(class.parse(src, options)?, src, options, m)?,
         "erDiagram" => er.draw(er.parse(src, options)?, src, options, m)?,
+        "packet" | "packet-beta" => packet.draw(packet.parse(src, options)?, src, options, m)?,
+        "radar-beta" => radar.draw(radar.parse(src, options)?, src, options, m),
+        "quadrantChart" => quadrant.draw(quadrant.parse(src, options)?, src, options, m),
+        "xychart" | "xychart-beta" => xychart.draw(xychart.parse(src, options)?, src, options, m)?,
         other => fail .Unsupported { header: other.clone() },
     }
 }
