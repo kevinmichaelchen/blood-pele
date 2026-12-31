@@ -718,6 +718,25 @@ priv fn rank_items(items: u64, given: Oriented, extra: [OrientedEdge]) -> Vec<u3
             idx += 1
         }
     }
+    // Everything now sits as high as it can. An item with more lines out than in is better off just
+    // above what it leads to. Going backwards, what an item leads to has already moved.
+    let pull: Vec<i64> = Vec.filled(ni, 0)
+    for ed in given.edges {
+        pull[ed.from.to_u64()] += 1
+        pull[ed.to.to_u64()] -= 1
+    }
+    while qh > 0 {
+        qh -= 1
+        let u = queue[qh].to_u64()
+        if pull[u] <= 0 { continue }
+        let low = std.u32.MAX
+        for idx in out_off[u]..out_off[u + 1] {
+            let ed = oe.edges[out_edges[idx].to_u64()]
+            let most = ranks[ed.to.to_u64()] - ed.span
+            if most < low { low = most }
+        }
+        if low != std.u32.MAX { ranks[u] = low }
+    }
     ranks
 }
 

@@ -1040,3 +1040,15 @@ test "a line into or out of a group passes the boxes in its way without turning 
     for k in 1..pts.len() { assert pts[k].y >= pts[k - 1].y }
     assert pts.len() <= 10
 }
+
+test "a late input sits next to what it feeds" {
+    // 0 -> 1 -> 2 -> 3, and 4 -> 3. The input belongs beside 2, not up beside 0.
+    let nodes: Vec<Node> = []
+    for _ in 0..5 { nodes.push(Node { width: 40.0, height: 30.0 }) }
+    let edges: Vec<Edge> = [
+        Edge { from: .Node(0), to: .Node(1) }, Edge { from: .Node(1), to: .Node(2) },
+        Edge { from: .Node(2), to: .Node(3) }, Edge { from: .Node(4), to: .Node(3) },
+    ]
+    let l = layout(nodes, [], edges, Options {})?
+    assert l.nodes[4].y == l.nodes[2].y
+}
