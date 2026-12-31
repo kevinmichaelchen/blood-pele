@@ -1,0 +1,8 @@
+/// Event modeling diagrams: time frames, lanes, commands, events, views and data.
+Package {
+    name: "eventmodeling"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scene" }]
+}

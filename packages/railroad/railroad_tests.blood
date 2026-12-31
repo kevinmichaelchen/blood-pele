@@ -1,0 +1,416 @@
+namespace railroad
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, scene.TableMeasure {})
+}
+
+priv fn model_of(text: str, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let src = scene.read(text, options)?
+    parse(src, options)?
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn count_kind(m: Model, kind: NodeKind) -> u64 {
+    let n: u64 = 0
+    for node in m.nodes { if node.kind == kind { n += 1 } }
+    n
+}
+
+priv fn has_node_text(m: Model, kind: NodeKind, text: str) -> bool {
+    for node in m.nodes { if node.kind == kind && node.text == text { return true } }
+    false
+}
+
+priv fn has_repeat(m: Model, min_v: u64, max_v: u64, has_max: bool) -> bool {
+    for node in m.nodes {
+        if node.kind == .Repetition && node.min == min_v && node.has_max == has_max {
+            if !has_max || node.max == max_v { return true }
+        }
+    }
+    false
+}
+
+priv fn count_class(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.class == class { n += 1 } }
+    n
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn count_shapes(s: scene.Scene) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Shape(_) { n += 1 } }
+    n
+}
+
+priv fn count_ellipses(s: scene.Scene) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Shape(sh) && sh.geom is .Ellipse { .. } { n += 1 } }
+    n
+}
+
+priv fn has_text(s: scene.Scene, text: str) -> bool {
+    for item in s.items { if item is .Text(t) && t.text == text { return true } }
+    false
+}
+
+priv fn corpus_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("railroad-ebnf-beta\ntitle \"Digit Definition\"\n\ndigit = \"0\" | \"1\" | \"2\" | \"3\" | \"4\" | \"5\" | \"6\" | \"7\" | \"8\" | \"9\" ;\n")
+    out.push("railroad-ebnf-beta\nletter = \"a\" | \"b\" | \"c\" ;\nidentifier = letter ;\n")
+    out.push("railroad-ebnf-beta\ngreeting = \"Hello\" \" \" \"World\" ;\n")
+    out.push("railroad-ebnf-beta\nsign = \"+\" | \"-\" ;\n")
+    out.push("railroad-ebnf-beta\ntitle \"Optional Sign\"\n\nsign = \"+\" | \"-\" ;\nnumber = sign? digit+ ;\ndigit = \"0\" | \"1\" | \"2\" | \"3\" | \"4\" | \"5\" | \"6\" | \"7\" | \"8\" | \"9\" ;\n")
+    out.push("railroad-ebnf-beta\ntitle \"Identifier with Repetition\"\n\nidentifier = letter ( letter | digit | \"_\" )* ;\nletter = \"a\" | \"b\" | \"c\" | \"d\" | \"e\" ;\ndigit = \"0\" | \"1\" | \"2\" ;\n")
+    out.push("railroad-ebnf-beta\nexpression = term ( ( \"+\" | \"-\" ) term )* ;\nterm = \"number\" ;\n")
+    out.push("railroad-ebnf-beta\ntitle \"Arithmetic Expression Grammar\"\n\nexpression = term ( ( \"+\" | \"-\" ) term )* ;\nterm = factor ( ( \"*\" | \"/\" ) factor )* ;\nfactor = number | \"(\" expression \")\" ;\nnumber = digit+ ;\ndigit = \"0\" | \"1\" | \"2\" | \"3\" | \"4\" | \"5\" | \"6\" | \"7\" | \"8\" | \"9\" ;\n")
+    out.push("railroad-ebnf-beta\ntitle \"JSON Grammar\"\n\njson = element ;\nelement = object | array | string | number | \"true\" | \"false\" | \"null\" ;\nobject = \"{\" [ member ( \",\" member )* ] \"}\" ;\narray = \"[\" [ element ( \",\" element )* ] \"]\" ;\nmember = string \":\" element ;\n")
+    out.push("railroad-abnf-beta\ntitle \"Email Address\"\n\naddress = local-part \"@\" domain ;\nlocal-part = 1*( ALPHA / DIGIT / \".\" / \"-\" ) ;\ndomain = label *( \".\" label ) ;\nlabel = 1*( ALPHA / DIGIT / \"-\" ) ;\n")
+    out.push("railroad-abnf-beta\ntitle \"Phone Number\"\n\nphone = [ \"+\" country-code ] subscriber ;\ncountry-code = 1*DIGIT ;\nsubscriber = 1*( DIGIT / \"-\" / \" \" ) ;\n")
+    out.push("railroad-peg-beta\ntitle \"Calculator Grammar\"\n\nExpression <- Term ((\"+\" / \"-\") Term)* ;\nTerm <- Factor ((\"*\" / \"/\") Factor)* ;\nFactor <- Number / \"(\" Expression \")\" ;\nNumber <- Digit+ ;\nDigit <- \"0\" / \"1\" / \"2\" / \"3\" / \"4\" / \"5\" / \"6\" / \"7\" / \"8\" / \"9\" ;\n")
+    out.push("railroad-peg-beta\ntitle \"Identifiers (keywords excluded)\"\n\nIdentifier <- !Keyword Letter Letter* ;\nKeyword <- \"if\" / \"else\" / \"while\" ;\nLetter <- \"a\" / \"b\" / \"c\" / \"_\" ;\n")
+    out.push("railroad-beta\ntitle Expression Grammar\n\nexpression = sequence(\n    nonterminal(\"term\"),\n    zeroOrMore(sequence(\n        choice(terminal(\"+\"), terminal(\"-\")),\n        nonterminal(\"term\")\n    ))\n) ;\nterm = sequence(\n    nonterminal(\"factor\"),\n    zeroOrMore(sequence(\n        choice(terminal(\"*\"), terminal(\"/\")),\n        nonterminal(\"factor\")\n    ))\n) ;\nfactor = choice(\n    nonterminal(\"number\"),\n    sequence(terminal(\"(\"), nonterminal(\"expression\"), terminal(\")\"))\n) ;\nnumber = oneOrMore(nonterminal(\"digit\")) ;\ndigit = choice(terminal(\"0\"), terminal(\"1\"), terminal(\"2\"), terminal(\"3\"), terminal(\"4\"), terminal(\"5\"), terminal(\"6\"), terminal(\"7\"), terminal(\"8\"), terminal(\"9\")) ;\n")
+    out
+}
+
+test "every railroad corpus example draws and passes the checker" {
+    let inputs = corpus_inputs()
+    assert inputs.len() == 14
+    for i in 0..inputs.len() {
+        let s = drawn_table(inputs[i].clone()) catch {
+            e => { dbg("railroad corpus $i failed: ${e.message()}"); assert false; scene.Scene { kind: "railroad", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("railroad corpus $i: ${faults[0]}") }
+        assert faults.is_empty()
+    }
+}
+
+test "IR grammar builds sequences, choices, options and repetitions" {
+    let m = model_of("railroad-beta\ntitle Expr\naccTitle: Access\naccDescr: Desc\nstart = sequence(nonterminal(\"term\"), zeroOrMore(sequence(choice(terminal(\"+\"), terminal(\"-\")), nonterminal(\"term\")))) ;\n/* comment */ term = choice(terminal(\"a\"), optional(nonterminal(\"x\"))) ;\n")?
+    assert m.title == .Some("Expr")
+    assert m.acc_title == .Some("Access") && m.acc_descr == .Some("Desc")
+    assert m.notation == "railroad"
+    assert m.rules.len() == 2 && m.rules[0].name == "start" && m.rules[1].name == "term"
+    assert m.nodes[m.rules[0].root].kind == .Sequence && m.nodes[m.rules[0].root].kids.len() == 2
+    assert count_kind(m, .Terminal) == 3
+    assert count_kind(m, .NonTerminal) == 3
+    assert count_kind(m, .Optional) == 1
+    assert count_kind(m, .Repetition) == 1
+    assert has_repeat(m, 0, 0, false)
+    assert has_node_text(m, .Terminal, "+") && has_node_text(m, .NonTerminal, "x")
+    let s = drawn_table("railroad-beta\nr = sequence(terminal(\"a\"), oneOrMore(nonterminal(\"b\"))) ;")?
+    assert count_role(s, .Node) == 2
+    assert count_class(s, "edge track") == 1
+    assert scene.check(s).is_empty()
+}
+
+test "EBNF grammar reads choices, groups, brackets, braces, postfixes and exceptions" {
+    let m = model_of("railroad-ebnf-beta\ntitle Ebnf\nrule ::= \"a\" \"b\" | [ \"c\" ] | { \"d\" } | ( \"e\" | \"f\" )? ;\nexcept = \"x\" - \"y\" ;\nspecial = ? any text ? ;\n(* ISO comment *)")?
+    assert m.notation == "ebnf" && m.rules.len() == 3
+    assert count_kind(m, .Terminal) >= 6
+    assert count_kind(m, .Optional) == 2
+    assert count_kind(m, .Repetition) == 1
+    assert count_kind(m, .Choice) >= 1
+    assert has_repeat(m, 0, 0, false)
+    assert has_node_text(m, .Special, "any text")
+    let exc = m.rules[1].root
+    assert m.nodes[exc].kind == .Sequence && m.nodes[exc].kids.len() == 3
+    assert has_node_text(m, .Terminal, "-")
+    let s = drawn_table("railroad-ebnf-beta\nr ::= \"hello\" | \"world\" ;")?
+    assert count_class(s, "rule") == 1
+    assert has_text(s, "hello") && has_text(s, "world")
+    assert scene.check(s).is_empty()
+}
+
+test "ABNF grammar reads alternation, repeat prefixes, literals and comments" {
+    let m = model_of("railroad-abnf-beta\ntitle Abnf\naddress = local-part \"@\" domain ;\nlocal-part = 1*( ALPHA / DIGIT / \".\" / \"-\" ) ;\nexact = 2\"ab\" ;\nopt = [ \"x\" ] ;\nrep = 2*3\"y\" / *5\"w\" ;\nhexnum = %x41-5A ;\n")?
+    assert m.notation == "abnf" && m.rules.len() == 6
+    assert count_kind(m, .Optional) == 1
+    assert has_repeat(m, 1, 0, false)
+    assert has_repeat(m, 2, 2, true)
+    assert has_repeat(m, 2, 3, true)
+    assert has_repeat(m, 0, 5, true)
+    assert has_node_text(m, .Terminal, "%x41-5A")
+    let s = drawn_table("railroad-abnf-beta\nr = 2*3\"a\" / \"b\" ;\n")?
+    assert has_text(s, "2–3×")
+    assert scene.check(s).is_empty()
+}
+
+test "ABNF semicolon comments and closing semicolons are told apart" {
+    let m = model_of("railroad-abnf-beta\nr = \"a\" ;\ns = \"b\" ;\n")?
+    assert m.rules.len() == 2
+    assert_syntax_err("railroad-abnf-beta\nr = \"a\" ; note\n", 2)
+}
+
+test "PEG grammar reads ordered choice, prefixes, suffixes and dot" {
+    let m = model_of("railroad-peg-beta\ntitle Peg\nExpression <- Term ((\"+\" / \"-\") Term)* ;\nNotKeyword <- !Keyword ;\nKeyword <- \"if\" / \"else\" ;\nAny <- . ;\nCheck <- &\"a\" ;\nOpt <- \"a\"? ;\n# comment\n")?
+    assert m.notation == "peg" && m.rules.len() == 6
+    assert has_node_text(m, .Special, "!Keyword")
+    assert has_node_text(m, .Special, ".")
+    assert has_node_text(m, .Special, "&\"a\"")
+    assert count_kind(m, .Repetition) >= 1
+    assert count_kind(m, .Optional) >= 1
+    let s = drawn_table("railroad-peg-beta\nr <- \"a\" / \"b\" ;")?
+    assert has_text(s, "a") && has_text(s, "b")
+    assert scene.check(s).is_empty()
+}
+
+test "settings control markers, strokes, spacing and sizes" {
+    let base = "railroad-ebnf-beta\ntitle Head\nr = \"alpha\" \"beta\"? | { \"gamma\" } ;\n"
+    let s = drawn_table(base)?
+    assert scene.check(s).is_empty()
+    assert count_ellipses(s) == 2
+    assert count_role(s, .Node) == 3
+    assert count_role(s, .Edge) >= 1
+    let no_markers = drawn_table("%%{init: {\"railroad\": {\"showMarkers\": false}}}%%\n${base}")?
+    assert count_ellipses(no_markers) == 0
+    let thick = drawn_table("%%{init: {\"railroad\": {\"strokeWidth\": 3, \"fontSize\": 18, \"padding\": 6, \"horizontalSeparation\": 40, \"verticalSeparation\": 24, \"arcRadius\": 16, \"markerRadius\": 7}}}%%\n${base}")?
+    assert scene.check(thick).is_empty()
+    assert thick.width != s.width || thick.height != s.height
+    let svg = scene.to_svg(thick)
+    assert svg.contains("stroke-width=\"3\"")
+    let front = drawn_table("---\nconfig:\n  railroad:\n    showMarkers: false\n    fontSize: 12\n---\n${base}")?
+    assert count_ellipses(front) == 0
+    assert scene.check(front).is_empty()
+}
+
+test "repetition counts are labelled" {
+    let s = drawn_table("railroad-abnf-beta\nr = 2\"a\" / 2*3\"b\" / *4\"c\" ;\n")?
+    assert has_text(s, "2×")
+    assert has_text(s, "2–3×")
+    assert has_text(s, "≤4×")
+    assert scene.check(s).is_empty()
+}
+
+test "duplicate rule names are both drawn" {
+    let m = model_of("railroad-ebnf-beta\na = \"x\" ;\na = \"y\" ;\n")?
+    assert m.rules.len() == 2
+    let s = drawn_table("railroad-ebnf-beta\na = \"x\" ;\na = \"y\" ;\n")?
+    assert count_class(s, "rule") == 2
+    assert has_text(s, "x") && has_text(s, "y")
+    assert scene.check(s).is_empty()
+}
+
+test "narrow width tightens long rules" {
+    let text = "railroad-ebnf-beta\ntitle A fairly long title for the diagram\nr = \"one\" \"two\" \"three\" \"four\" \"five\" \"six\" \"seven\" \"eight\" \"nine\" \"ten\" ;\n"
+    let loose = drawn_table(text)?
+    let tight = drawn_table(text, scene.Options { max_width: .Some(320.0) })?
+    assert tight.width < loose.width
+    assert tight.height > loose.height
+    assert scene.check(tight).is_empty()
+}
+
+test "safe literal text and emoji boxes pass the checker" {
+    let s = drawn_table("railroad-ebnf-beta\ntitle <b>Title</b> 🚀\nr = \"<script>alert(1)</script>\" | \"🚀 wide label\" ;\n")?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<script") && !svg.contains("<b>")
+    assert svg.contains("&lt;script&gt;") && svg.contains("🚀")
+    assert svg.contains("Title")
+    assert scene.check(s).is_empty()
+}
+
+test "deep nesting and hostile numbers finish or fail clearly" {
+    let parens = "railroad-ebnf-beta\nr = "
+    for _ in 0..2500 { parens.push("(") }
+    parens.push("\"a\"")
+    for _ in 0..2500 { parens.push(")") }
+    parens.push(" ;\n")
+    let deep = drawn_table(parens)?
+    assert deep.width > 0.0
+    assert scene.check(deep).is_empty()
+    let braces = "railroad-ebnf-beta\nr = "
+    for _ in 0..2000 { braces.push("[") }
+    braces.push("\"a\"")
+    for _ in 0..2000 { braces.push("]") }
+    braces.push(" ;\n")
+    let nested = drawn_table(braces) catch {
+        scene.Error.Limit { .. } => scene.Scene { kind: "railroad", width: 1.0, height: 1.0 }
+        e => { dbg("deep braces failed: ${e.message()}"); scene.Scene { kind: "railroad", width: 1.0, height: 1.0 } }
+    }
+    assert nested.width > 0.0
+    let ir = "railroad-beta\nr = "
+    for _ in 0..6000 { ir.push("sequence(terminal(\"a\"), ") }
+    ir.push("terminal(\"b\")")
+    for _ in 0..6000 { ir.push(")") }
+    ir.push(" ;\n")
+    let limited = try { let _ = model_of(ir)?; 0u64 } catch {
+        scene.Error.Limit { .. } => 1u64,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => 2,
+    }
+    assert limited == 1
+    assert_syntax_err("railroad-abnf-beta\nr = 999999999999999999999999999*\"a\" ;\n", 2)
+    let huge = drawn_table("railroad-abnf-beta\nr = 1000000000*\"a\" ;\n")?
+    assert huge.width > 0.0
+    assert scene.check(huge).is_empty()
+    let long = "railroad-ebnf-beta\nr = \""
+    for _ in 0..2000 { long.push("abcdefghij") }
+    long.push("\" ;\n")
+    let long_s = drawn_table(long)?
+    assert long_s.width > 0.0
+    assert scene.check(long_s).is_empty()
+}
+
+test "broken grammar syntax reports its line" {
+    assert_syntax_err("not-a-grammar\n", 1)
+    assert_syntax_err("railroad-ebnf-beta\na = \"x\" ;\nb = ( \"y\" ;\n", 3)
+    assert_syntax_err("railroad-ebnf-beta\na = \"x\"\n", 2)
+    assert_syntax_err("railroad-ebnf-beta\na = \"unclosed ;\n", 2)
+    assert_syntax_err("railroad-ebnf-beta\na = ? unclosed ;\n", 2)
+    assert_syntax_err("railroad-ebnf-beta\n= \"x\" ;\n", 2)
+    assert_syntax_err("railroad-beta\na = terminal(\"x\") ;\nb = bogus(\"y\") ;\n", 3)
+    assert_syntax_err("railroad-abnf-beta\na = \"x\" ; note\n", 2)
+    assert_syntax_err("railroad-peg-beta\na <- \"x\" ;\nb \"y\" ;\n", 3)
+    assert_syntax_err("railroad-peg-beta\na <- \"x\" ;\nb <- ;\n", 3)
+    assert_syntax_err("railroad-ebnf-beta\na = @ ;\n", 2)
+}
+
+test "random valid railroad grammars draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let notations = ["railroad-beta", "railroad-ebnf-beta", "railroad-abnf-beta", "railroad-peg-beta"]
+    let words = ["a", "hello", "a b", "🚀", "<b>", "42", "x-y", "long terminal value"]
+    let names = ["Expr", "Term", "Factor", "Ident", "Value", "Item"]
+    let rounds: u64 = 10
+    let iter: u64 = 0
+    while iter < rounds {
+        let notation = notations[random.pick(notations.len())]
+        let text = "${notation}\n"
+        if random.pick(2) == 0 { text.push("title Random ${seed % 89} ${iter}\n") }
+        if random.pick(5) == 0 { text.push("accTitle: Access ${iter}\n") }
+        let nrules = random.pick(3) + 1
+        for ri in 0..nrules {
+            let rname = "${names[ri]}${random.pick(9)}"
+            let word = words[random.pick(words.len())]
+            let other = words[random.pick(words.len())]
+            let nm = names[random.pick(names.len())]
+            if notation == "railroad-beta" {
+                let expr = "terminal(\"${word}\")"
+                let wraps = random.pick(3) + 1
+                for w in 0..wraps {
+                    let pickw = random.pick(5)
+                    if pickw == 0 { expr = "sequence(${expr}, nonterminal(\"${nm}\"))" }
+                    else if pickw == 1 { expr = "choice(${expr}, terminal(\"${other}\"))" }
+                    else if pickw == 2 { expr = "optional(${expr})" }
+                    else if pickw == 3 { expr = "oneOrMore(${expr})" }
+                    else { expr = "zeroOrMore(${expr})" }
+                    let _ = w
+                }
+                text.push("${rname} = ${expr} ;\n")
+            } else if notation == "railroad-ebnf-beta" {
+                let expr = "\"${word}\""
+                let wraps = random.pick(3) + 1
+                for _ in 0..wraps {
+                    let pickw = random.pick(6)
+                    if pickw == 0 { expr = "(${expr})" }
+                    else if pickw == 1 { expr = "[${expr}]" }
+                    else if pickw == 2 { expr = "{${expr}}" }
+                    else if pickw == 3 { expr = "(${expr} | \"${other}\")" }
+                    else if pickw == 4 { expr = "(${expr})*" }
+                    else { expr = "(${expr})+" }
+                }
+                text.push("${rname} = ${expr} ;\n")
+            } else if notation == "railroad-abnf-beta" {
+                let expr = "\"${word}\""
+                let wraps = random.pick(3) + 1
+                for _ in 0..wraps {
+                    let pickw = random.pick(5)
+                    if pickw == 0 { expr = "${expr} \"${other}\"" }
+                    else if pickw == 1 { expr = "(${expr} / \"${other}\")" }
+                    else if pickw == 2 { expr = "[${expr}]" }
+                    else if pickw == 3 { expr = "2(${expr})" }
+                    else { expr = "1*(${expr})" }
+                }
+                text.push("${rname} = ${expr} ;\n")
+            } else {
+                let expr = "\"${word}\""
+                let wraps = random.pick(3) + 1
+                for _ in 0..wraps {
+                    let pickw = random.pick(5)
+                    if pickw == 0 { expr = "${expr} \"${other}\"" }
+                    else if pickw == 1 { expr = "(${expr} / \"${other}\")" }
+                    else if pickw == 2 { expr = "(${expr})*" }
+                    else if pickw == 3 { expr = "!${nm}" }
+                    else { expr = "(${expr})?" }
+                }
+                text.push("${rname} <- ${expr} ;\n")
+            }
+        }
+        let opts = if random.pick(3) == 0 { scene.Options { max_width: .Some(240.0 + random.pick(360).to_f64()) } } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            e => { dbg("random railroad failed: ${e.message()} for $text"); assert false; scene.Scene { kind: "railroad", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("railroad fault: ${faults[0]} for $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "mutated railroad text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_inputs()
+    let fragments = ["\n", "(", ")", "[", "]", "{", "}", "\"", "'", "|", "/", ";", "=", "::=", "<-", "?", "*", "+", "-", "->", "sequence(", "terminal(", "special(", "? x ?", "/*", "(*", "#", "%% x\n", "1e308", "999999999999999999999*", "🚀", "  "]
+    let rounds: u64 = 25
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(8)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

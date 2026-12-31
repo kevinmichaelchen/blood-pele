@@ -1,0 +1,8 @@
+/// Railroad diagrams: syntax diagrams in four grammar notations.
+Package {
+    name: "railroad"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scene" }]
+}

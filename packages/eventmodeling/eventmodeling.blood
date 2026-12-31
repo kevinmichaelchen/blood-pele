@@ -1,0 +1,1525 @@
+/// Event modeling diagrams: time frames, lanes, commands, events, views and data.
+namespace eventmodeling
+
+pub struct EmLane {
+    pub index: u32,
+    pub label: str,
+    pub group: str,
+    pub ns: Option<str> = .None,
+}
+
+pub struct EmBox {
+    pub id: str,
+    pub kind: str,
+    pub entity: str,
+    pub name: str,
+    pub ns: Option<str> = .None,
+    pub reset: bool = false,
+    pub lane_index: u32 = 0,
+    pub data: Option<str> = .None,
+    pub data_type: Option<str> = .None,
+    pub line: u64 = 0,
+}
+
+@derive(Copy)
+pub struct EmRelation {
+    /// Indexes into Model.boxes.
+    pub source: u64,
+    pub target: u64,
+}
+
+pub struct EmNote {
+    pub frame: str,
+    pub text: str,
+    pub data_type: Option<str> = .None,
+}
+
+pub struct EmSpec {
+    pub frame: str,
+    pub given: Vec<str> = [],
+    pub when: Vec<str> = [],
+    pub then: Vec<str> = [],
+}
+
+pub struct Model {
+    pub title: Option<str> = .None,
+    pub acc_title: Option<str> = .None,
+    pub acc_descr: Option<str> = .None,
+    pub boxes: Vec<EmBox> = [],
+    pub lanes: Vec<EmLane> = [],
+    pub relations: Vec<EmRelation> = [],
+    pub notes: Vec<EmNote> = [],
+    pub specs: Vec<EmSpec> = [],
+    pub entities: Vec<str> = [],
+}
+
+@derive(Copy, Eq)
+enum TokKind { Word, Id, Fid, Sym, Inline, Block, MetaTitle, MetaAccTitle, MetaAccDescr }
+
+struct Tok {
+    kind: TokKind,
+    text: str,
+    line: u64,
+}
+
+struct FrameAst {
+    is_reset: bool,
+    name: str,
+    entity_type: str,
+    entity_id: str,
+    sources: Vec<str>,
+    data_ref: Option<str>,
+    data_type: Option<str>,
+    inline: Option<str>,
+    line: u64,
+}
+
+struct DataAst { name: str, data_type: Option<str>, block: str, line: u64 }
+struct NoteAst { frame: str, data_type: Option<str>, block: str, line: u64 }
+struct GwtAst { frame: str, given: Vec<str>, when: Vec<str>, then: Vec<str>, line: u64 }
+struct DataEntityAst { name: str, block: str }
+
+priv fn is_word_byte(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+priv fn is_ident_start(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+priv fn is_ident_byte(b: u8) -> bool { is_word_byte(b) }
+priv fn is_ws(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+priv fn is_keyword(s: str) -> bool {
+    match s {
+        "eventmodeling" | "resetframe" | "readmodel" | "processor" | "timeframe" | "command" |
+        "entity" | "event" | "jsobj" | "figma" | "given" | "json" | "salt" | "html" | "text" |
+        "data" | "note" | "when" | "then" | "rmo" | "cmd" | "evt" | "pcr" | "uri" | "gwt" |
+        "ui" | "md" | "tf" | "rf" => true,
+        _ => false,
+    }
+}
+
+priv fn is_entity_type(s: str) -> bool {
+    match s {
+        "ui" | "pcr" | "processor" | "rmo" | "readmodel" | "cmd" | "command" | "evt" | "event" => true,
+        _ => false,
+    }
+}
+
+priv fn is_data_type(s: str) -> bool {
+    match s { "json" | "jsobj" | "figma" | "salt" | "uri" | "md" | "html" | "text" => true, _ => false }
+}
+
+priv fn collapse_spaces(raw: str) -> str {
+    let out = ""
+    let space = false
+    let at: u64 = 0
+    let n = raw.len()
+    while at < n {
+        let d = std.text.decode_char(raw, at)
+        if d.len == 0 { break }
+        let c = d.c
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if space { at += d.len; continue }
+            space = true
+            if out.len() > 0 { std.text.push_scalar(mut out, 32) }
+        } else {
+            space = false
+            std.text.push_scalar(mut out, c)
+        }
+        at += d.len
+    }
+    out.trim().clone()
+}
+
+priv fn normalize_descr(raw: str) -> str {
+    let out = ""
+    for line in raw.split("\n") {
+        let clean = collapse_spaces(line.trim().clone())
+        if out.len() > 0 {
+            if clean.len() > 0 || !out.ends_with("\n") { out.push("\n") }
+        }
+        out.push(clean)
+    }
+    out
+}
+
+priv fn line_for(starts: Vec<u64>, ats: Vec<u64>, pos: u64) -> u64 {
+    let lo = 0u64
+    let hi = starts.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if starts[mid] <= pos { lo = mid } else { hi = mid }
+    }
+    if starts.len() == 0 { return 1 }
+    ats[lo]
+}
+
+priv fn skip_line_comments(code: str, pos0: u64, starts: Vec<u64>, ats: Vec<u64>) -> (u64, bool) fails { scene.Error } {
+    let pos = pos0
+    let n = code.len()
+    while pos < n {
+        let b = code.byte(pos)
+        if is_ws(b) { pos += 1; continue }
+        if b == 37 && pos + 1 < n && code.byte(pos + 1) == 37 {
+            pos += 2
+            while pos < n && code.byte(pos) != 10 && code.byte(pos) != 13 { pos += 1 }
+            continue
+        }
+        if b == 47 && pos + 1 < n {
+            let b2 = code.byte(pos + 1)
+            if b2 == 47 {
+                pos += 2
+                while pos < n && code.byte(pos) != 10 && code.byte(pos) != 13 { pos += 1 }
+                continue
+            }
+            if b2 == 42 {
+                let start_line = line_for(starts, ats, pos)
+                pos += 2
+                let closed = false
+                while pos + 1 < n {
+                    if code.byte(pos) == 42 && code.byte(pos + 1) == 47 { pos += 2; closed = true; break }
+                    pos += 1
+                }
+                if !closed { fail .Syntax { line: start_line, message: "The block comment has no closing */." } }
+                continue
+            }
+        }
+        break
+    }
+    (pos, true)
+}
+
+priv fn tokenize(code: str, starts: Vec<u64>, ats: Vec<u64>) -> Vec<Tok> fails { scene.Error } {
+    let toks: Vec<Tok> = []
+    let pos = 0u64
+    let n = code.len()
+    while true {
+        let (next_pos, _) = skip_line_comments(code, pos, starts, ats)?
+        pos = next_pos
+        if pos >= n { break }
+        let line = line_for(starts, ats, pos)
+        let b = code.byte(pos)
+        // Metadata lines are only read where a statement token can start.
+        if code[pos..n].starts_with("accTitle") && has_boundary(code, pos + 8) {
+            let mut_p = pos + 8
+            while mut_p < n && (code.byte(mut_p) == 32 || code.byte(mut_p) == 9) { mut_p += 1 }
+            if mut_p >= n || code.byte(mut_p) != 58 { fail .Syntax { line, message: "Expected a colon after accTitle." } }
+            mut_p += 1
+            let s = mut_p
+            while mut_p < n && code.byte(mut_p) != 10 && code.byte(mut_p) != 13 { mut_p += 1 }
+            toks.push(Tok { kind: .MetaAccTitle, text: code[s..mut_p].trim().clone(), line })
+            pos = mut_p
+            continue
+        }
+        if code[pos..n].starts_with("accDescr") && has_boundary(code, pos + 8) {
+            let mut_p = pos + 8
+            while mut_p < n && (code.byte(mut_p) == 32 || code.byte(mut_p) == 9) { mut_p += 1 }
+            if mut_p < n && code.byte(mut_p) == 58 {
+                mut_p += 1
+                let s = mut_p
+                while mut_p < n && code.byte(mut_p) != 10 && code.byte(mut_p) != 13 { mut_p += 1 }
+                toks.push(Tok { kind: .MetaAccDescr, text: code[s..mut_p].trim().clone(), line })
+                pos = mut_p
+                continue
+            }
+            while mut_p < n && is_ws(code.byte(mut_p)) { mut_p += 1 }
+            if mut_p >= n || code.byte(mut_p) != 123 { fail .Syntax { line, message: "Expected a colon or a brace block after accDescr." } }
+            let open = mut_p
+            let close = code[open + 1..n].find("}") catch { NotFound => fail .Syntax { line, message: "accDescr has no closing brace." } }
+            let close_at = open + 1 + close
+            toks.push(Tok { kind: .MetaAccDescr, text: code[open + 1..close_at].clone(), line })
+            pos = close_at + 1
+            continue
+        }
+        if code[pos..n].starts_with("title") && has_boundary(code, pos + 5) {
+            let s = pos + 5
+            let mut_p = s
+            while mut_p < n && code.byte(mut_p) != 10 && code.byte(mut_p) != 13 { mut_p += 1 }
+            toks.push(Tok { kind: .MetaTitle, text: code[s..mut_p].trim().clone(), line })
+            pos = mut_p
+            continue
+        }
+        if b == 45 && pos + 2 < n && code.byte(pos + 1) == 62 && code.byte(pos + 2) == 62 {
+            toks.push(Tok { kind: .Sym, text: "->>", line }); pos += 3; continue
+        }
+        if b == 91 && pos + 1 < n && code.byte(pos + 1) == 91 {
+            toks.push(Tok { kind: .Sym, text: "[[", line }); pos += 2; continue
+        }
+        if b == 93 && pos + 1 < n && code.byte(pos + 1) == 93 {
+            toks.push(Tok { kind: .Sym, text: "]]", line }); pos += 2; continue
+        }
+        if b == 96 || b == 46 {
+            toks.push(Tok { kind: .Sym, text: code[pos..pos + 1].clone(), line }); pos += 1; continue
+        }
+        if b == 34 || b == 39 {
+            let i = pos + 1
+            let closed = false
+            while i < n && code.byte(i) != 10 && code.byte(i) != 13 {
+                if code.byte(i) == 92 && i + 1 < n { i += 2; continue }
+                if code.byte(i) == b {
+                    toks.push(Tok { kind: .Inline, text: code[pos..i + 1].clone(), line })
+                    pos = i + 1; closed = true; break
+                }
+                i += 1
+            }
+            if !closed { fail .Syntax { line, message: "The quoted value has no closing quote." } }
+            continue
+        }
+        if b == 123 {
+            // Braces on one line are inline data; a brace opening a multiline block is a block.
+            let last_close: u64 = 0
+            let line_end = code[pos..n].find("\n") catch { NotFound => n }
+            let stop = pos + line_end
+            let k = pos + 1
+            while k < stop {
+                if code.byte(k) == 125 { last_close = k + 1 }
+                k += 1
+            }
+            if last_close > 0 {
+                toks.push(Tok { kind: .Inline, text: code[pos..last_close].clone(), line })
+                pos = last_close
+                continue
+            }
+            // Find a closing brace at the start of a line.
+            let mut_p = stop + 1
+            let closed = false
+            while mut_p <= n {
+                if mut_p >= n { break }
+                let mut_s = mut_p
+                while mut_s < n && (code.byte(mut_s) == 32 || code.byte(mut_s) == 9) { mut_s += 1 }
+                if mut_s < n && code.byte(mut_s) == 125 {
+                    toks.push(Tok { kind: .Block, text: code[pos..mut_s + 1].clone(), line })
+                    pos = mut_s + 1
+                    closed = true
+                    break
+                }
+                if mut_p >= n { break }
+                let nl = code[mut_p..n].find("\n") catch { NotFound => n }
+                if mut_p + nl >= n { break }
+                mut_p = mut_p + nl + 1
+            }
+            if !closed { fail .Syntax { line, message: "The data block has no closing }." } }
+            continue
+        }
+        if b >= 48 && b <= 57 {
+            let count: u64 = 1
+            let i = pos + 1
+            while i < n && count < 3 && code.byte(i) >= 48 && code.byte(i) <= 57 {
+                i += 1; count += 1
+            }
+            toks.push(Tok { kind: .Fid, text: code[pos..i].clone(), line })
+            pos = i
+            continue
+        }
+        if is_ident_start(b) {
+            let i = pos + 1
+            while i < n && is_ident_byte(code.byte(i)) { i += 1 }
+            let raw = code[pos..i].clone()
+            let kind: TokKind = if is_keyword(raw) { .Word } else { .Id }
+            toks.push(Tok { kind, text: raw, line })
+            pos = i
+            continue
+        }
+        fail .Syntax { line, message: "Unexpected character in event modeling text." }
+    }
+    toks
+}
+
+priv fn has_boundary(code: str, at: u64) -> bool {
+    if at >= code.len() { return true }
+    let b = code.byte(at)
+    return !(is_word_byte(b) || b == 34 || b == 39 || b == 96 || b == 91 || b == 40)
+}
+
+struct Parser { toks: Vec<Tok>, i: u64 }
+
+priv fn cur_line(p: Parser) -> u64 {
+    if p.i < p.toks.len() { return p.toks[p.i].line }
+    if p.toks.len() > 0 { return p.toks[p.toks.len() - 1].line }
+    1
+}
+
+priv fn peek(p: Parser) -> Option<Tok> {
+    if p.i < p.toks.len() { .Some(p.toks[p.i].clone()) } else { .None }
+}
+
+priv fn expect_kind(mut p: Parser, kind: TokKind, what: str) -> Tok fails { scene.Error } {
+    if p.i >= p.toks.len() { fail .Syntax { line: cur_line(p), message: "Expected $what." } }
+    let t = p.toks[p.i]
+    if t.kind != kind {
+        fail .Syntax { line: t.line, message: "Expected $what." }
+    }
+    p.i += 1
+    t.clone()
+}
+
+priv fn expect_word(mut p: Parser, text: str, what: str) -> Tok fails { scene.Error } {
+    if p.i >= p.toks.len() { fail .Syntax { line: cur_line(p), message: "Expected $what." } }
+    let t = p.toks[p.i]
+    if t.kind != .Word || t.text != text {
+        fail .Syntax { line: t.line, message: "Expected $what." }
+    }
+    p.i += 1
+    t.clone()
+}
+
+priv fn expect_sym(mut p: Parser, text: str, what: str) -> Tok fails { scene.Error } {
+    if p.i >= p.toks.len() { fail .Syntax { line: cur_line(p), message: "Expected $what." } }
+    let t = p.toks[p.i]
+    if t.kind != .Sym || t.text != text {
+        fail .Syntax { line: t.line, message: "Expected $what." }
+    }
+    p.i += 1
+    t.clone()
+}
+
+priv fn expect_type_word(mut p: Parser, what: str) -> str fails { scene.Error } {
+    if p.i >= p.toks.len() { fail .Syntax { line: cur_line(p), message: "Expected $what." } }
+    let t = p.toks[p.i]
+    if t.kind != .Word || !is_entity_type(t.text) {
+        fail .Syntax { line: t.line, message: "Expected $what." }
+    }
+    p.i += 1
+    t.text.clone()
+}
+
+priv fn expect_data_type(mut p: Parser) -> str fails { scene.Error } {
+    if p.i >= p.toks.len() { fail .Syntax { line: cur_line(p), message: "Expected a data type after `." } }
+    let t = p.toks[p.i]
+    if t.kind != .Word || !is_data_type(t.text) {
+        fail .Syntax { line: t.line, message: "Expected a data type after `." }
+    }
+    p.i += 1
+    t.text.clone()
+}
+
+priv fn qualified_name(mut p: Parser) -> str fails { scene.Error } {
+    let first = expect_kind(mut p, .Id, "an entity name")?
+    let out = first.text.clone()
+    while peek(p) is .Some(t) && t.kind == .Sym && t.text == "." {
+        let _dot = expect_sym(mut p, ".", ".")?
+        let piece = expect_kind(mut p, .Id, "a name after .")?
+        out.push(".")
+        out.push(piece.text)
+    }
+    out
+}
+
+priv fn parse_statements(mut p: Parser) -> Vec<str> fails { scene.Error } {
+    let out: Vec<str> = []
+    let first = expect_type_word(mut p, "an entity type")?
+    out.push(expect_kind(mut p, .Id, "an entity name")?.text.clone())
+    while true {
+        if p.i >= p.toks.len() { break }
+        let t = p.toks[p.i]
+        if t.kind == .Word && is_entity_type(t.text) {
+            p.i += 1
+            out.push(expect_kind(mut p, .Id, "an entity name")?.text.clone())
+            continue
+        }
+        break
+    }
+    let _ = first
+    out
+}
+
+priv fn expect_data_type_opt(mut p: Parser) -> Option<str> fails { scene.Error } {
+    if peek(p) is .Some(t) && t.kind == .Sym && t.text == "`" {
+        let _ = expect_sym(mut p, "`", "`")?
+        let ty = expect_data_type(mut p)?
+        let _ = expect_sym(mut p, "`", "`")?
+        return .Some(ty)
+    }
+    .None
+}
+
+/// The text between a data block's outer braces, with shared indentation removed.
+priv fn block_text(raw: str) -> str {
+    let n = raw.len()
+    let open = raw.find("{") catch { NotFound => std.u64.MAX }
+    let last = raw.rfind("}") catch { NotFound => std.u64.MAX }
+    let inner = if open != std.u64.MAX && last != std.u64.MAX && last > open {
+        raw[open + 1..last].clone()
+    } else if open == std.u64.MAX && n >= 2 {
+        raw[1..n - 1].clone()
+    } else {
+        ""
+    }
+    let clean = inner.replace("\r", "")
+    let lines0 = clean.split("\n")
+    let lines: Vec<str> = []
+    for l in lines0 { lines.push(l.clone()) }
+    let start = 0u64
+    let end = lines.len()
+    while start < end && lines[start].trim().is_empty() { start += 1 }
+    while end > start && lines[end - 1].trim().is_empty() { end -= 1 }
+    if start >= end { return "" }
+    let indent = 1000000000u64
+    for i in start..end {
+        let line = lines[i].clone()
+        if line.trim().is_empty() { continue }
+        let leading = line.len() - line.trim_start().len()
+        if leading < indent { indent = leading }
+    }
+    let indent_f = if indent == 1000000000u64 { 0u64 } else { indent }
+    let out: Vec<str> = []
+    for i in start..end {
+        let line = lines[i].clone()
+        let cut = if line.len() >= indent_f { indent_f } else { line.len() }
+        out.push(line[cut..line.len()].trim_end().clone())
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    if src.lines.len() == 0 { fail .Syntax { line: 1, message: "Expected eventmodeling on the first line." } }
+    // Rebuild the source with original line numbers, keeping indentation for data blocks.
+    let code = ""
+    let starts: Vec<u64> = []
+    let ats: Vec<u64> = []
+    for line in src.lines {
+        starts.push(code.len())
+        ats.push(line.at)
+        for _ in 0..line.indent { code.push(" ") }
+        code.push(line.text)
+        code.push("\n")
+    }
+    let toks = tokenize(code, starts, ats)?
+    let p = Parser { toks, i: 0 }
+    // The header must be the eventmodeling keyword itself.
+    if p.toks.len() == 0 || p.toks[0].text != "eventmodeling" {
+        fail .Syntax { line: src.lines[0].at, message: "Expected eventmodeling on the first line." }
+    }
+    p.i = 1
+    let m_title: Option<str> = .None
+    let m_acc_title: Option<str> = .None
+    let m_acc_descr: Option<str> = .None
+    let frames: Vec<FrameAst> = []
+    let data_entities: Vec<DataEntityAst> = []
+    let note_asts: Vec<NoteAst> = []
+    let gwts: Vec<GwtAst> = []
+    let entity_names: Vec<str> = []
+    while p.i < p.toks.len() {
+        let t = p.toks[p.i].clone()
+        if t.kind == .MetaTitle { p.i += 1; let v = collapse_spaces(t.text); if !v.is_empty() { m_title = .Some(v) }; continue }
+        if t.kind == .MetaAccTitle { p.i += 1; m_acc_title = .Some(collapse_spaces(t.text)); continue }
+        if t.kind == .MetaAccDescr { p.i += 1; m_acc_descr = .Some(normalize_descr(t.text)); continue }
+        if t.kind != .Word {
+            fail .Syntax { line: t.line, message: "Expected a frame, an entity, a data block, a note, or a specification." }
+        }
+        let word = t.text.clone()
+        if word == "eventmodeling" {
+            fail .Syntax { line: t.line, message: "Unexpected eventmodeling after the first line." }
+        }
+        if word == "entity" {
+            p.i += 1
+            entity_names.push(qualified_name(mut p)?)
+            continue
+        }
+        if word == "tf" || word == "timeframe" || word == "rf" || word == "resetframe" {
+            let is_reset = word == "rf" || word == "resetframe"
+            let line = t.line
+            p.i += 1
+            let name_tok = expect_kind(mut p, .Fid, "a frame number")?
+            let type_tok = expect_type_word(mut p, "an entity type")?
+            let entity_id = qualified_name(mut p)?
+            let sources: Vec<str> = []
+            while peek(p) is .Some(a) && a.kind == .Sym && a.text == "->>" {
+                let _ = expect_sym(mut p, "->>", "->>")?
+                sources.push(expect_kind(mut p, .Fid, "a source frame number")?.text.clone())
+            }
+            let data_ref: Option<str> = .None
+            if peek(p) is .Some(o) && o.kind == .Sym && o.text == "[[" {
+                let _ = expect_sym(mut p, "[[", "[[")?
+                data_ref = .Some(expect_kind(mut p, .Id, "a data block name")?.text)
+                let _ = expect_sym(mut p, "]]", "]]")?
+            }
+            let data_type: Option<str> = .None
+            let inline: Option<str> = .None
+            if peek(p) is .Some(x) && ((x.kind == .Sym && x.text == "`") || x.kind == .Inline) {
+                if x.kind == .Sym {
+                    let _ = expect_sym(mut p, "`", "`")?
+                    data_type = .Some(expect_data_type(mut p)?)
+                    let _ = expect_sym(mut p, "`", "`")?
+                }
+                let val = expect_kind(mut p, .Inline, "an inline data value")?
+                inline = .Some(val.text)
+            }
+            frames.push(FrameAst { is_reset, name: name_tok.text.clone(), entity_type: type_tok.clone(), entity_id, sources, data_ref, data_type, inline, line })
+            if frames.len() > options.max_nodes { fail .Limit { what: "frames", max: options.max_nodes } }
+            continue
+        }
+        if word == "data" {
+            let line = t.line
+            p.i += 1
+            let name = expect_kind(mut p, .Id, "a data block name")?.text
+            let _data_type = expect_data_type_opt(mut p)?
+            let block = expect_kind(mut p, .Block, "a data block in braces")?.text
+            data_entities.push(DataEntityAst { name, block })
+            if data_entities.len() > options.max_nodes { fail .Limit { what: "data blocks", max: options.max_nodes } }
+            let _ = line
+            continue
+        }
+        if word == "note" {
+            let line = t.line
+            p.i += 1
+            let frame = expect_kind(mut p, .Fid, "a frame number")?.text
+            let data_type = expect_data_type_opt(mut p)?
+            let block = expect_kind(mut p, .Block, "a note block in braces")?.text
+            note_asts.push(NoteAst { frame, data_type, block, line })
+            if note_asts.len() > options.max_nodes { fail .Limit { what: "notes", max: options.max_nodes } }
+            continue
+        }
+        if word == "gwt" {
+            let line = t.line
+            p.i += 1
+            let frame = expect_kind(mut p, .Fid, "a frame number")?.text
+            let _ = expect_word(mut p, "given", "given")?
+            let given = parse_statements(mut p)?
+            let when: Vec<str> = []
+            if peek(p) is .Some(w) && w.kind == .Word && w.text == "when" {
+                p.i += 1
+                when = parse_statements(mut p)?
+            }
+            let _ = expect_word(mut p, "then", "then")?
+            let then = parse_statements(mut p)?
+            gwts.push(GwtAst { frame, given, when, then, line })
+            if gwts.len() > options.max_nodes { fail .Limit { what: "specifications", max: options.max_nodes } }
+            continue
+        }
+        fail .Syntax { line: t.line, message: "Unexpected word \"$word\"." }
+    }
+
+    // Duplicate frame ids are semantic errors with the line of the repeated frame.
+    for i in 0..frames.len() {
+        let name = frames[i].name.clone()
+        for j in 0..i {
+            if frames[j].name == name {
+                fail .Syntax { line: frames[i].line, message: "Duplicate event modeling frame ID \"$name\"." }
+            }
+        }
+    }
+    let data: Vec<DataEntityAst> = []
+    for d in data_entities {
+        let mut_seen = for e in data { if e.name == d.name { break true } } else { false }
+        if !mut_seen { data.push(d.clone()) }
+    }
+
+    let model = Model {
+        title: m_title,
+        acc_title: m_acc_title,
+        acc_descr: m_acc_descr,
+        entities: entity_names,
+        notes: [],
+        specs: [],
+    }
+    if model.title is .None && src.title is .Some(t) { model.title = .Some(t.clone()) }
+    let lanes: Vec<EmLane> = []
+    let boxes: Vec<EmBox> = []
+    let relations: Vec<EmRelation> = []
+    for fi in 0..frames.len() {
+        let frame = frames[fi]
+        let kind = kind_of(frame.entity_type)
+        let parts = frame.entity_id.split(".")
+        let ns: Option<str> = if parts.len() == 2 { .Some(parts[0].trim().clone()) } else { .None }
+        let name = if parts.len() == 2 { parts[1].trim().clone() } else { frame.entity_id.clone() }
+        let lane_index = lane_for(mut lanes, kind, ns)
+        // Resolve data before pushing the box so a missing reference names the frame's line.
+        let data_text: Option<str> = if frame.data_ref is .Some(ref_name) {
+            let found = find_data(data, ref_name)
+            match found {
+                .Some(raw) => .Some(block_text(raw)),
+                .None => fail .Syntax { line: frame.line, message: "Data reference \"${ref_name}\" has no matching data block." },
+            }
+        } else if frame.inline is .Some(raw) {
+            .Some(block_text(raw))
+        } else { .None }
+        let new_idx = boxes.len()
+        let box = EmBox {
+            id: frame.name.clone(), kind, entity: frame.entity_id.clone(), name, ns,
+            reset: frame.is_reset, lane_index, data: data_text, data_type: frame.data_type.clone(), line: frame.line,
+        }
+        boxes.push(box)
+        if frame.sources.len() > 0 {
+            for k in 0..boxes.len() {
+                let source_id = boxes[k].id.clone()
+                for wanted in frame.sources {
+                    if wanted == source_id {
+                        relations.push(EmRelation { source: k, target: new_idx })
+                        break
+                    }
+                }
+            }
+        } else if fi > 0 && !frame.is_reset {
+            let mut_j = fi.to_i64() - 1
+            while mut_j >= 0 {
+                let k = mut_j.to_u64()
+                if boxes[k].lane_index != lane_index {
+                    relations.push(EmRelation { source: k, target: new_idx })
+                    break
+                }
+                mut_j -= 1
+            }
+        }
+    }
+    // Sort lanes by their ordering index (stable insertion sort).
+    let sorted_lanes: Vec<EmLane> = []
+    for l in lanes {
+        let pos = sorted_lanes.len()
+        for j in 0..sorted_lanes.len() {
+            if l.index < sorted_lanes[j].index { pos = j; break }
+        }
+        if pos == sorted_lanes.len() { sorted_lanes.push(l.clone()) } else {
+            sorted_lanes.push(l.clone())
+            let q = sorted_lanes.len() - 1
+            while q > pos {
+                let prev = sorted_lanes[q - 1].clone()
+                sorted_lanes[q] = prev
+                q -= 1
+            }
+            sorted_lanes[pos] = l.clone()
+        }
+    }
+    model.lanes = std.mem.take(mut sorted_lanes)
+    model.boxes = std.mem.take(mut boxes)
+    model.relations = std.mem.take(mut relations)
+    for n in note_asts {
+        model.notes.push(EmNote { frame: n.frame.clone(), text: block_text(n.block), data_type: n.data_type.clone() })
+    }
+    for g in gwts {
+        model.specs.push(EmSpec { frame: g.frame.clone(), given: g.given.clone(), when: g.when.clone(), then: g.then.clone() })
+    }
+    model
+}
+
+priv fn kind_of(entity_type: str) -> str {
+    match entity_type {
+        "ui" => "ui",
+        "pcr" | "processor" => "processor",
+        "rmo" | "readmodel" => "readmodel",
+        "cmd" | "command" => "command",
+        "evt" | "event" => "event",
+        _ => "event",
+    }
+}
+
+priv fn group_of(kind: str) -> str {
+    if kind == "ui" || kind == "processor" { "trigger" } else if kind == "event" { "stream" } else { "state" }
+}
+
+priv fn same_namespace(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn lane_for(mut lanes: Vec<EmLane>, kind: str, ns: Option<str>) -> u32 {
+    let group = group_of(kind)
+    for l in lanes {
+        if l.group == group && same_namespace(l.ns, ns) { return l.index }
+    }
+    let first: u32 = if group == "trigger" { 0 } else if group == "state" { 100 } else { 200 }
+    let base_label = if group == "trigger" { "UI/Automation" } else if group == "state" { "Command/Read Model" } else { "Events" }
+    let prefix = if group == "trigger" { "UI/A: " } else if group == "state" { "C/RM: " } else { "Stream: " }
+    let index: u32 = match ns {
+        .None => first,
+        .Some(_) => {
+            let count = 1u32
+            for l in lanes {
+                if l.group == group && l.ns is .Some(_) { count += 1 }
+            }
+            first + count
+        },
+    }
+    let label = match ns {
+        .Some(ns_val) => "${prefix}${ns_val}",
+        .None => base_label,
+    }
+    lanes.push(EmLane { index, label, group: group.clone(), ns: ns.clone() })
+    index
+}
+
+priv fn find_data(data: Vec<DataEntityAst>, name: str) -> Option<str> {
+    for d in data { if d.name == name { return .Some(d.block.clone()) } }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+
+priv const BOX_PAD_X: f64 = 12.0
+priv const BOX_PAD_Y: f64 = 10.0
+priv const BOX_MIN_WIDTH: f64 = 96.0
+priv const BOX_GAP: f64 = 16.0
+priv const STAGGER: f64 = 80.0
+priv const LANE_PAD: f64 = 12.0
+priv const LANE_GAP: f64 = 8.0
+priv const DATA_COLUMNS: u64 = 48
+priv const NOTE_COLUMNS: u64 = 80
+priv const CARD_GAP: f64 = 8.0
+priv const RAIL_GAP: f64 = 8.0
+priv const CARD_MIN: f64 = 120.0
+priv const ARROW_ROOM: f64 = 20.0
+
+priv fn inset_w(w: f64) -> f64 { std.f64.min(24.0, w / 4.0) }
+
+priv fn series_of(kind: str) -> u32 {
+    match kind {
+        "command" => 0,
+        "event" => 1,
+        "readmodel" => 2,
+        "processor" => 6,
+        _ => 99,
+    }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n = 0u64
+    let at = 0u64
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if d.len == 0 { break }
+        at += d.len
+        n += 1
+    }
+    n
+}
+
+priv fn wrap_chars(line: str, columns: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if char_count(line) <= columns { out.push(line.clone()); return out }
+    let cur = ""
+    let count = 0u64
+    let at = 0u64
+    while at < line.len() {
+        let d = std.text.decode_char(line, at)
+        if d.len == 0 { break }
+        std.text.push_scalar(mut cur, d.c)
+        at += d.len
+        count += 1
+        if count == columns { out.push(cur.clone()); cur = ""; count = 0 }
+    }
+    if cur.len() > 0 { out.push(cur) }
+    out
+}
+
+priv fn hard_wrap(raw: str, columns: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let decoded = scene.decode_entities(raw)
+    for line in decoded.split("\n") {
+        for piece in wrap_chars(line, columns) { out.push(piece.clone()) }
+    }
+    out
+}
+
+priv fn text_width<M: scene.Measure>(rows: Vec<str>, font: scene.Font, m: M) -> f64 {
+    let w = 0.0
+    for row in rows {
+        let width = m.width(row, font)
+        if width > w { w = width }
+    }
+    w
+}
+
+priv fn layout_text<M: scene.Measure>(raw: str, font: scene.Font, max_w: f64, m: M) -> scene.Label {
+    if raw.is_empty() { return scene.Label {} }
+    scene.layout(raw, font, .Some(std.f64.max(1.0, max_w)), false, m)
+}
+
+priv fn put_label<M: scene.Measure>(mut s: scene.Scene, l: scene.Label, cx: f64, cy: f64, anchor: scene.Anchor, paint: scene.Paint, role: scene.Role, class: str, id: str) {
+    if l.height <= 0.0 { return }
+    let x0 = match anchor { .Start => cx, .Middle => cx - l.width / 2.0, .End => cx - l.width }
+    let r = scene.Rect { x: x0 - 1.0, y: cy - l.height / 2.0 - 1.0, w: l.width + 2.0, h: l.height + 2.0 }
+    if role == .Label {
+        s.open(scene.Group { role: .Label, class: class.clone(), id: id.clone(), bounds: .Some(r) })
+        scene.put(mut s, l, cx, cy, anchor, paint)
+        s.close()
+    } else {
+        scene.put(mut s, l, cx, cy, anchor, paint)
+    }
+}
+
+priv fn wrap_emit<M: scene.Measure>(mut s: scene.Scene, rows: Vec<str>, x: f64, baseline0: f64, step: f64, font: scene.Font, m: M) {
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        if row.is_empty() { continue }
+        let w = m.width(row.clone(), font)
+        s.text(scene.Text { text: row, x, y: baseline0 + i.to_f64() * step, width: w, font, anchor: .Start, paint: .Ink })
+    }
+}
+
+priv fn arrow_segs(tip_x: f64, tip_y: f64, dx: f64, dy: f64) -> Vec<scene.Seg> {
+    let len = std.f64.hypot(dx, dy)
+    let ux = if len > 0.000001 { dx / len } else { 1.0 }
+    let uy = if len > 0.000001 { dy / len } else { 0.0 }
+    let nx = -uy
+    let ny = ux
+    let bx = tip_x - ux * 8.0
+    let by = tip_y - uy * 8.0
+    let half = 8.0 * 0.42
+    let segs: Vec<scene.Seg> = []
+    segs.push(.Move { x: tip_x, y: tip_y })
+    segs.push(.Line { x: bx + nx * half, y: by + ny * half })
+    segs.push(.Line { x: bx - nx * half, y: by - ny * half })
+    segs.push(.Close)
+    segs
+}
+
+priv fn find_lane(lanes: Vec<EmLane>, index: u32) -> EmLane {
+    for l in lanes { if l.index == index { return l.clone() } }
+    EmLane { index, label: "Events", group: "stream" }
+}
+
+struct Placed {
+    box_index: u64,
+    name: scene.Label,
+    data: Vec<str>,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+struct Band {
+    lane_index: u32,
+    label: scene.Label,
+    right: f64,
+    y: f64,
+    h: f64,
+}
+
+priv fn find_band(bands: Vec<Band>, lane_index: u32) -> u64 {
+    for i in 0..bands.len() { if bands[i].lane_index == lane_index { return i } }
+    0
+}
+
+priv fn seg_crosses_rect(ax: f64, ay: f64, bx: f64, by: f64, r: scene.Rect) -> bool {
+    if r.w <= 0.0 || r.h <= 0.0 { return false }
+    let lo = 0.0
+    let hi = 1.0
+    let dx = bx - ax
+    if std.f64.abs(dx) < 0.000001 {
+        if ax <= r.x || ax >= r.right() { return false }
+    } else {
+        let t1 = (r.x - ax) / dx
+        let t2 = (r.right() - ax) / dx
+        let a = std.f64.min(t1, t2)
+        let b = std.f64.max(t1, t2)
+        if a > lo { lo = a }
+        if b < hi { hi = b }
+    }
+    let dy = by - ay
+    if std.f64.abs(dy) < 0.000001 {
+        if ay <= r.y || ay >= r.bottom() { return false }
+    } else {
+        let t1 = (r.y - ay) / dy
+        let t2 = (r.bottom() - ay) / dy
+        let a = std.f64.min(t1, t2)
+        let b = std.f64.max(t1, t2)
+        if a > lo { lo = a }
+        if b < hi { hi = b }
+    }
+    lo < hi
+}
+
+priv fn path_hits_node(points: Vec<(f64, f64)>, skip_a: u64, skip_b: u64, placed: Vec<Placed>) -> bool {
+    for k in 0..placed.len() {
+        if k == skip_a || k == skip_b { continue }
+        let p = placed[k]
+        let body = scene.Rect { x: p.x + 1.0, y: p.y + 1.0, w: p.w - 2.0, h: p.h - 2.0 }
+        for i in 0..points.len() - 1 {
+            if seg_crosses_rect(points[i].0, points[i].1, points[i + 1].0, points[i + 1].1, body) { return true }
+        }
+    }
+    false
+}
+
+pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let across = draw_horizontal(model.clone(), src.clone(), options, m)
+    let available = options.max_width
+    let .Some(avail) = available else { return across }
+    if !(avail > 0.0) || !std.f64.is_finite(avail) || across.width <= avail || avail >= 640.0 { return across }
+    let down = draw_vertical(model, src, options, m)
+    if down.width < across.width { down } else { across }
+}
+
+priv fn draw_horizontal<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let size = options.font_size
+    let name_size = std.f64.round(size * 0.875)
+    let small = std.f64.round(size * 0.8125)
+    let mono = std.f64.round(size * 0.75)
+    let mono_step = std.f64.round(mono * 1.4)
+    let small_step = std.f64.round(small * 1.5)
+    let pad = options.padding
+    let ui_font = scene.Font { size: name_size, bold: true }
+    let small_font = scene.Font { size: small }
+    let small_bold = scene.Font { size: small, bold: true }
+    let mono_font = scene.Font { size: mono, mono: true }
+
+    let bands: Vec<Band> = []
+    let label_column = 0.0
+    for lane in model.lanes {
+        let label = layout_text(lane.label.clone(), small_bold, 4000.0, m)
+        if label.width > label_column { label_column = label.width }
+        bands.push(Band { lane_index: lane.index, label, right: -1000000000.0, y: 0.0, h: 0.0 })
+    }
+    let label_column = label_column + 2.0 * LANE_PAD
+
+    let placed: Vec<Placed> = []
+    let previous: Option<u64> = .None
+    for bi in 0..model.boxes.len() {
+        let b = model.boxes[bi]
+        let band_i = find_band(bands, b.lane_index)
+        let name = layout_text(b.name.clone(), ui_font, 4000.0, m)
+        let data: Vec<str> = match b.data.clone() {
+            .Some(raw) => if raw.is_empty() { [] } else { hard_wrap(raw, DATA_COLUMNS) },
+            .None => [],
+        }
+        let data_w = text_width(data.clone(), mono_font, m)
+        let w = std.f64.max(BOX_MIN_WIDTH, std.f64.max(name.width, data_w) + 2.0 * BOX_PAD_X)
+        let h = 2.0 * BOX_PAD_Y + name.height + (if data.len() > 0 { 6.0 + data.len().to_f64() * mono_step } else { 0.0 })
+        let mut_x = 0.0
+        if previous is .Some(prev_i) {
+            let prev = placed[prev_i]
+            let stagger = prev.x + std.f64.max(prev.w / 2.0, prev.w - STAGGER)
+            let across_band = bands[band_i].right + BOX_GAP
+            if prev.box_index < model.boxes.len() && model.boxes[prev.box_index].lane_index == b.lane_index {
+                mut_x = across_band
+            } else {
+                mut_x = std.f64.max(stagger, across_band)
+            }
+        }
+        bands[band_i].right = mut_x + w
+        if h > bands[band_i].h { bands[band_i].h = h }
+        let idx = placed.len()
+        placed.push(Placed { box_index: bi, name, data, x: mut_x, y: 0.0, w, h })
+        previous = .Some(idx)
+    }
+    let _ = previous
+    let content_right = 0.0
+    for p in placed { let r = p.x + p.w; if r > content_right { content_right = r } }
+    let lane_width = label_column + content_right + LANE_PAD
+
+    let title_text = match model.title { .Some(t) => t.clone(), .None => "" }
+    let title = layout_text(title_text, scene.Font { size, bold: true }, 4000.0, m)
+    let title_h = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let left = pad
+    let top = pad + title_h
+
+    let name: Option<str> = if model.acc_title is .Some(t) { .Some(scene.decode_entities(t)) } else if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let s = scene.Scene { kind: "eventmodeling", width: 1.0, height: 1.0, title: name, descr }
+
+    // Lanes.
+    let mut_y = top
+    let mut_bottom = top
+    for bi in 0..bands.len() {
+        bands[bi].y = mut_y
+        bands[bi].h += 2.0 * LANE_PAD
+        let rect = scene.Rect { x: left, y: mut_y, w: lane_width, h: bands[bi].h }
+        s.open(scene.Group { role: .Cluster, class: "cluster em-lane", id: bands[bi].label.lines[0].text.clone(), bounds: .Some(rect) })
+        s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill: .Surface, stroke: .None })
+        let label = bands[bi].label
+        scene.put(mut s, label, left + LANE_PAD + label.width / 2.0, mut_y + bands[bi].h / 2.0, .Middle, .Muted)
+        s.close()
+        mut_y += bands[bi].h + LANE_GAP
+        mut_bottom = mut_y - LANE_GAP
+    }
+    if bands.len() == 0 { mut_bottom = top }
+
+    // Place boxes inside lanes.
+    for pi in 0..placed.len() {
+        let band_i = find_band(bands, model.boxes[placed[pi].box_index].lane_index)
+        placed[pi].x += left + label_column
+        placed[pi].y = bands[band_i].y + (bands[band_i].h - placed[pi].h) / 2.0
+    }
+
+    // Nodes.
+    for pi in 0..placed.len() {
+        let p = placed[pi]
+        let b = model.boxes[p.box_index]
+        let rect = scene.Rect { x: p.x, y: p.y, w: p.w, h: p.h }
+        let series = series_of(b.kind)
+        let mut_class = "node em-${b.kind}"
+        if b.reset { mut_class = "${mut_class} em-reset" }
+        s.open(scene.Group { role: .Node, class: mut_class, id: b.id.clone(), bounds: .Some(rect) })
+        if series == 99u32 {
+            s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill: .Background, stroke: .Border, width: 1.0 })
+        } else {
+            s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill: .Background })
+            s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill: .Tint(series), stroke: .Series(series), width: 1.0 })
+        }
+        let name_y = p.y + BOX_PAD_Y + p.name.height / 2.0
+        scene.put(mut s, p.name, p.x + p.w / 2.0, name_y, .Middle, .Ink)
+        let baseline0 = p.y + BOX_PAD_Y + p.name.height + 6.0 + mono_step / 2.0 + mono * 0.35
+        wrap_emit(mut s, p.data.clone(), p.x + BOX_PAD_X, baseline0, mono_step, mono_font, m)
+        s.close()
+    }
+
+    // Edges.
+    let mut_max_right = 0.0
+    for p in placed { let r = p.x + p.w; if r > mut_max_right { mut_max_right = r } }
+    for rel in model.relations {
+        let s_idx = rel.source
+        let t_idx = rel.target
+        if s_idx == t_idx || s_idx >= placed.len() || t_idx >= placed.len() { continue }
+        let sp = placed[s_idx]
+        let tp = placed[t_idx]
+        let s_lane = model.boxes[sp.box_index].lane_index
+        let t_lane = model.boxes[tp.box_index].lane_index
+        let s_id = model.boxes[sp.box_index].id.clone()
+        let t_id = model.boxes[tp.box_index].id.clone()
+        s.open(scene.Group { role: .Edge, class: "edge", id: "${s_id}-${t_id}", from: s_id.clone(), to: t_id.clone() })
+        if s_lane == t_lane {
+            let forward = tp.x >= sp.x
+            let sx = if forward { sp.x + sp.w } else { sp.x }
+            let tx = if forward { tp.x } else { tp.x + tp.w }
+            let sy = sp.y + sp.h / 2.0
+            let ty = tp.y + tp.h / 2.0
+            let dir = if tx >= sx { 1.0 } else { -1.0 }
+            let line_end = tx - dir * 7.0
+            let pts: Vec<(f64, f64)> = []
+            pts.push((sx, sy)); pts.push((line_end, ty))
+            let blocked = path_hits_node(pts, s_idx, t_idx, placed)
+            if !blocked {
+                s.shape(scene.Shape {
+                    geom: .Path { segs: [.Move { x: sx, y: sy }, .Line { x: line_end, y: ty }] },
+                    stroke: .Line, width: 1.0,
+                })
+                s.shape(scene.Shape { geom: .Path { segs: arrow_segs(tx, ty, dir, 0.0) }, fill: .Line })
+            } else {
+                let b_i = find_band(bands, s_lane)
+                let route_y = bands[b_i].y + 4.0
+                let rx = sp.x + sp.w / 2.0
+                let tx2 = tp.x + tp.w / 2.0
+                let tip_y = tp.y
+                let fe: Vec<scene.Seg> = []
+                fe.push(.Move { x: rx, y: sp.y })
+                fe.push(.Line { x: rx, y: route_y })
+                fe.push(.Line { x: tx2, y: route_y })
+                fe.push(.Line { x: tx2, y: tip_y - 7.0 })
+                s.shape(scene.Shape { geom: .Path { segs: fe }, stroke: .Line, width: 1.0 })
+                s.shape(scene.Shape { geom: .Path { segs: arrow_segs(tx2, tip_y, 0.0, 1.0) }, fill: .Line })
+            }
+        } else {
+            let down = tp.y > sp.y
+            let from = std.f64.max(sp.x, tp.x)
+            let to = std.f64.min(sp.x + sp.w, tp.x + tp.w)
+            let sx = if to - from >= 16.0 { (from + to) / 2.0 } else if tp.x > sp.x { sp.x + sp.w - inset_w(sp.w) } else { sp.x + inset_w(sp.w) }
+            let tx = if to - from >= 16.0 { sx } else if tp.x > sp.x { tp.x + inset_w(tp.w) } else { tp.x + tp.w - inset_w(tp.w) }
+            let sy = if down { sp.y + sp.h } else { sp.y }
+            let ty = if down { tp.y } else { tp.y + tp.h }
+            let dir = if down { 1.0 } else { -1.0 }
+            let end = ty - dir * 7.0
+            let mid = (sy + end) / 2.0
+            let pts: Vec<(f64, f64)> = []
+            pts.push((sx, sy))
+            if sx == tx {
+                pts.push((tx, end))
+            } else {
+                for step in 1..=16u64 {
+                    let t = step.to_f64() / 16.0
+                    let u = 1.0 - t
+                    let x = u * u * u * sx + 3.0 * u * u * t * sx + 3.0 * u * t * t * tx + t * t * t * tx
+                    let y = u * u * u * sy + 3.0 * u * u * t * mid + 3.0 * u * t * t * mid + t * t * t * end
+                    pts.push((x, y))
+                }
+            }
+            let blocked = path_hits_node(pts, s_idx, t_idx, placed)
+            if !blocked {
+                if sx == tx {
+                    s.shape(scene.Shape { geom: .Path { segs: [.Move { x: sx, y: sy }, .Line { x: tx, y: end }] }, stroke: .Line, width: 1.0 })
+                } else {
+                    s.shape(scene.Shape {
+                        geom: .Path { segs: [.Move { x: sx, y: sy }, .Cubic { ax: sx, ay: mid, bx: tx, by: mid, x: tx, y: end }] },
+                        stroke: .Line, width: 1.0,
+                    })
+                }
+                s.shape(scene.Shape { geom: .Path { segs: arrow_segs(tx, ty, 0.0, dir) }, fill: .Line })
+            } else {
+                let bs_i = find_band(bands, s_lane)
+                let bt_i = find_band(bands, t_lane)
+                let sb = bands[bs_i]
+                let tb = bands[bt_i]
+                let cx_s = sp.x + sp.w / 2.0
+                let cx_t = tp.x + tp.w / 2.0
+                let fe: Vec<scene.Seg> = []
+                if !down {
+                    let start_y = sp.y
+                    let tip_y = tp.y + tp.h
+                    let gs_y = sb.y - LANE_GAP / 2.0
+                    let gt_y = tb.y + tb.h + LANE_GAP / 2.0
+                    let end_y = tip_y + 7.0
+                    if std.f64.abs(gs_y - gt_y) < 0.5 {
+                        fe.push(.Move { x: cx_s, y: start_y })
+                        fe.push(.Line { x: cx_s, y: gs_y })
+                        fe.push(.Line { x: cx_t, y: gs_y })
+                        fe.push(.Line { x: cx_t, y: end_y })
+                    } else {
+                        let channel = mut_max_right + 6.0
+                        fe.push(.Move { x: cx_s, y: start_y })
+                        fe.push(.Line { x: cx_s, y: gs_y })
+                        fe.push(.Line { x: channel, y: gs_y })
+                        fe.push(.Line { x: channel, y: gt_y })
+                        fe.push(.Line { x: cx_t, y: gt_y })
+                        fe.push(.Line { x: cx_t, y: end_y })
+                    }
+                    s.shape(scene.Shape { geom: .Path { segs: fe }, stroke: .Line, width: 1.0 })
+                    s.shape(scene.Shape { geom: .Path { segs: arrow_segs(cx_t, tip_y, 0.0, -1.0) }, fill: .Line })
+                } else {
+                    let start_y = sp.y + sp.h
+                    let tip_y = tp.y
+                    let gs_y = sb.y + sb.h + LANE_GAP / 2.0
+                    let gt_y = tb.y - LANE_GAP / 2.0
+                    let end_y = tip_y - 7.0
+                    if std.f64.abs(gs_y - gt_y) < 0.5 {
+                        fe.push(.Move { x: cx_s, y: start_y })
+                        fe.push(.Line { x: cx_s, y: gs_y })
+                        fe.push(.Line { x: cx_t, y: gs_y })
+                        fe.push(.Line { x: cx_t, y: end_y })
+                    } else {
+                        let channel = mut_max_right + 6.0
+                        fe.push(.Move { x: cx_s, y: start_y })
+                        fe.push(.Line { x: cx_s, y: gs_y })
+                        fe.push(.Line { x: channel, y: gs_y })
+                        fe.push(.Line { x: channel, y: gt_y })
+                        fe.push(.Line { x: cx_t, y: gt_y })
+                        fe.push(.Line { x: cx_t, y: end_y })
+                    }
+                    s.shape(scene.Shape { geom: .Path { segs: fe }, stroke: .Line, width: 1.0 })
+                    s.shape(scene.Shape { geom: .Path { segs: arrow_segs(cx_t, tip_y, 0.0, 1.0) }, fill: .Line })
+                }
+            }
+        }
+        s.close()
+    }
+
+    // Notes and Given/When/Then cards under the lanes.
+    let names: Vec<(str, str)> = []
+    for b in model.boxes { names.push((b.id.clone(), b.name.clone())) }
+    let mut_cards_right = 0.0
+    let has_cards = false
+    let mut_bottom_y = mut_bottom
+    for note in model.notes {
+        let rows = hard_wrap(note.text, NOTE_COLUMNS)
+        let (cy0, heads, rws, w, h) = card_metrics(heading_text("Note", note.frame, names), rows.clone(), small_bold, small_font, m)
+        let cyy = mut_bottom_y + (if !has_cards && bands.len() == 0 { 0.0 } else { CARD_GAP })
+        draw_card(mut s, left, cyy, kind_text("note"), note.frame.clone(), heads, rws, w, h, small, small_step, m)
+        mut_bottom_y = cyy + h
+        if w > mut_cards_right { mut_cards_right = w }
+        has_cards = true
+        let _ = cy0
+    }
+    for spec in model.specs {
+        let rows0: Vec<str> = []
+        let mut_given = "Given  ${std.text.join(spec.given, ", ")}"
+        rows0.push(mut_given)
+        if spec.when.len() > 0 { rows0.push("When  ${std.text.join(spec.when, ", ")}") }
+        rows0.push("Then  ${std.text.join(spec.then, ", ")}")
+        let wrapped: Vec<str> = []
+        for row in rows0 { for piece in hard_wrap(row, NOTE_COLUMNS) { wrapped.push(piece.clone()) } }
+        let (cy0, heads, rows, w, h) = card_metrics(heading_text("Given / When / Then", spec.frame, names), wrapped.clone(), small_bold, small_font, m)
+        let cyy = mut_bottom_y + (if !has_cards && bands.len() == 0 { 0.0 } else { CARD_GAP })
+        draw_card(mut s, left, cyy, kind_text("specification"), spec.frame.clone(), heads, rows, w, h, small, small_step, m)
+        mut_bottom_y = cyy + h
+        if w > mut_cards_right { mut_cards_right = w }
+        has_cards = true
+        let _ = cy0
+    }
+
+    let content_w = if bands.len() > 0 { lane_width } else { 0.0 }
+    let width = std.f64.max(std.f64.max(content_w, mut_cards_right), title.width)
+    let total_w = std.f64.ceil(width + 2.0 * pad)
+    let total_h = std.f64.ceil(mut_bottom_y + pad)
+    s.width = total_w
+    s.height = total_h
+    if title.height > 0.0 {
+        s.open(scene.Group { class: "title" })
+        scene.put(mut s, title, total_w / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+        s.close()
+    }
+    s
+}
+
+priv fn kind_text(k: str) -> str { k.clone() }
+
+priv fn heading_text(heading: str, frame: str, names: Vec<(str, str)>) -> str {
+    let out = "${heading} · ${frame}"
+    for n in names {
+        if n.0 == frame { out.push(" "); out.push(n.1); break }
+    }
+    out
+}
+
+priv fn card_metrics<M: scene.Measure>(head_raw: str, rows: Vec<str>, head_font: scene.Font, row_font: scene.Font, m: M) -> (f64, scene.Label, Vec<str>, f64, f64) {
+    let head = layout_text(head_raw, head_font, 4000.0, m)
+    let w = std.f64.max(head.width, text_width(rows.clone(), row_font, m)) + 2.0 * BOX_PAD_X
+    let small_step = std.f64.round(row_font.size * 1.5)
+    let h = 2.0 * BOX_PAD_Y + head.height + rows.len().to_f64() * small_step
+    (0.0, head, rows.clone(), w, h)
+}
+
+priv fn draw_card<M: scene.Measure>(mut s: scene.Scene, left: f64, cy: f64, kind: str, frame: str, head: scene.Label, rows: Vec<str>, w: f64, h: f64, small: f64, small_step: f64, m: M) {
+    let rect = scene.Rect { x: left, y: cy, w, h }
+    let mut_class = "em-${kind}"
+    s.open(scene.Group { role: .Node, class: mut_class, id: "${kind}-${frame}", bounds: .Some(rect) })
+    s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill: .Background, stroke: .Border, width: 1.0 })
+    let head_font = scene.Font { size: small, bold: true }
+    scene.put(mut s, head, left + BOX_PAD_X + head.width / 2.0, cy + BOX_PAD_Y + head.height / 2.0, .Middle, .Ink)
+    let row_font = scene.Font { size: small }
+    let baseline0 = cy + BOX_PAD_Y + head.height + small_step / 2.0 + small * 0.35
+    wrap_emit(mut s, rows, left + BOX_PAD_X, baseline0, small_step, row_font, m)
+    let _ = head_font
+    s.close()
+}
+
+priv fn break_lines<M: scene.Measure>(raw: str, font: scene.Font, room: f64, m: M) -> scene.Label {
+    if raw.is_empty() { return scene.Label {} }
+    let l = scene.layout(raw, font, .Some(std.f64.max(1.0, room)), false, m)
+    if l.width <= room { l } else {
+        // scene.layout already breaks words when needed, so shortening here is only a guard.
+        scene.shorten(l, std.f64.max(1.0, room), m)
+    }
+}
+
+priv fn draw_vertical<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let size = options.font_size
+    let small = std.f64.round(size * 0.875)
+    let mono = std.f64.round(size * 0.75)
+    let pad = options.padding
+    let room0 = match options.max_width { .Some(w) => if w > 0.0 { w } else { 320.0 }, .None => 320.0 }
+    let room = std.f64.max(160.0, room0 - 2.0 * pad)
+    let name: Option<str> = match model.acc_title { .Some(t) => .Some(scene.decode_entities(t)), .None => match model.title { .Some(t) => .Some(scene.decode_entities(t)), .None => .None } }
+    let descr: Option<str> = match model.acc_descr { .Some(d) => .Some(scene.decode_entities(d)), .None => .None }
+    let s = scene.Scene { kind: "eventmodeling", width: 1.0, height: 1.0, title: name, descr }
+    let box_count = model.boxes.len()
+
+    let passed: Vec<bool> = Vec.filled(box_count, false)
+    let runs: Vec<(u64, u64, u64)> = [] // target, from, to
+    for rel in model.relations {
+        let s_i = rel.source
+        let t_i = rel.target
+        if s_i == t_i { continue }
+        let abs_diff = if s_i > t_i { s_i - t_i } else { t_i - s_i }
+        if abs_diff < 2 {
+            let lower = if s_i > t_i { s_i } else { t_i }
+            passed[lower] = true
+            continue
+        }
+        let lo = if s_i < t_i { s_i } else { t_i }
+        let hi = if s_i > t_i { s_i } else { t_i }
+        let found = for i in 0..runs.len() {
+            if runs[i].0 == t_i {
+                if lo < runs[i].1 { runs[i].1 = lo }
+                if hi > runs[i].2 { runs[i].2 = hi }
+                break true
+            }
+        } else { false }
+        if !found { runs.push((t_i, lo, hi)) }
+    }
+    // Stable sort runs by their first index.
+    let sorted_runs: Vec<(u64, u64, u64)> = []
+    for r in runs {
+        let pos = sorted_runs.len()
+        for j in 0..sorted_runs.len() {
+            if r.1 < sorted_runs[j].1 { pos = j; break }
+        }
+        if pos == sorted_runs.len() { sorted_runs.push(r) } else {
+            sorted_runs.push(r)
+            let q = sorted_runs.len() - 1
+            while q > pos { let prev = sorted_runs[q - 1]; sorted_runs[q] = prev; q -= 1 }
+            sorted_runs[pos] = r
+        }
+    }
+    let rail_ends: Vec<u64> = []
+    let rail_of: Vec<Option<u64>> = Vec.filled(box_count, .None)
+    for (target, from, to) in sorted_runs {
+        let rail = rail_ends.len()
+        let found_rail = for ri in 0..rail_ends.len() {
+            if rail_ends[ri] < from { rail = ri; break true }
+        } else { false }
+        if !found_rail { rail = rail_ends.len(); rail_ends.push(to) } else { rail_ends[rail] = to }
+        rail_of[target] = .Some(rail)
+    }
+    let mut_rail_count = rail_ends.len()
+    let gutter = 24.0 + RAIL_GAP * (if mut_rail_count > 0 { (mut_rail_count - 1).to_f64() } else { 0.0 })
+    let card_width = std.f64.max(CARD_MIN, room - gutter)
+    let text_room = card_width - 2.0 * BOX_PAD_X
+
+    let title_text = match model.title { .Some(t) => t.clone(), .None => "" }
+    let title = layout_text(title_text, scene.Font { size, bold: true }, room, m)
+    let mut_y = pad + (if title.height > 0.0 { title.height + 12.0 } else { 0.0 })
+    let mut_bottom = pad + title.height
+    let mut_width = std.f64.max(title.width, card_width + gutter)
+
+    let small_font = scene.Font { size: small }
+    let small_bold = scene.Font { size: small, bold: true }
+    let mono_font = scene.Font { size: mono, mono: true }
+    let mut_lane_w: Vec<f64> = Vec.filled(box_count, 0.0)
+    // Place cards and draw them, keeping their geometry for edges.
+    let card_y: Vec<f64> = Vec.filled(box_count, 0.0)
+    let card_h: Vec<f64> = Vec.filled(box_count, 0.0)
+    let card_w: Vec<f64> = Vec.filled(box_count, 0.0)
+    for bi in 0..box_count {
+        let b = model.boxes[bi]
+        let lane = find_lane(model.lanes, b.lane_index)
+        let lane_room = if passed[bi] { text_room - ARROW_ROOM } else { text_room }
+        let lane_label = break_lines(lane.label.clone(), small_bold, lane_room, m)
+        let name_label = layout_text(b.name.clone(), small_bold, text_room - 36.0, m)
+        let data_label: Option<scene.Label> = match b.data.clone() {
+            .Some(raw) => if raw.is_empty() { .None } else { .Some(layout_text(scene.decode_entities(raw), mono_font, text_room, m)) },
+            .None => .None,
+        }
+        let data_w = match data_label { .Some(d) => d.width, .None => 0.0 }
+        let w = std.f64.max(std.f64.max(card_width, lane_label.width + 2.0 * BOX_PAD_X), std.f64.max(name_label.width + 2.0 * BOX_PAD_X + 36.0, data_w + 2.0 * BOX_PAD_X))
+        let head_h = lane_label.height + 12.0
+        let h = 2.0 * BOX_PAD_Y + name_label.height + (match data_label { .Some(d) => d.height + 6.0, .None => 0.0 })
+        mut_lane_w[bi] = lane_label.width
+        let cy = mut_y + head_h
+        // Lane heading above the card.
+        s.open(scene.Group { class: "cluster em-lane", id: lane.label.clone() })
+        let lane_x = pad + BOX_PAD_X
+        let lh = lane_label
+        let lane_top = mut_y
+        if lh.lines.len() > 0 {
+            let first_base = lane_top + lh.line_height / 2.0 + lh.font.size * 0.35
+            // Draw each line start-aligned.
+            let text_w = lh.width
+            let lr = scene.Rect { x: lane_x - 1.0, y: lane_top - 1.0, w: text_w + 2.0, h: lh.height + 2.0 }
+            s.open(scene.Group { role: .Label, class: "cluster-label", id: lane.label.clone(), bounds: .Some(lr) })
+            for li in 0..lh.lines.len() {
+                let line = lh.lines[li]
+                let baseline = lane_top + (li.to_f64() + 0.5) * lh.line_height + lh.font.size * 0.35
+                let ww = m.width(line.text.clone(), lh.font)
+                s.text(scene.Text { text: line.text.clone(), x: lane_x, y: baseline, width: ww, font: lh.font, anchor: .Start, paint: .Muted })
+            }
+            s.close()
+            let _ = first_base
+        }
+        s.close()
+        let rect = scene.Rect { x: pad, y: cy, w, h }
+        let mut_class = "node em-${b.kind}"
+        if b.reset { mut_class = "${mut_class} em-reset" }
+        s.open(scene.Group { role: .Node, class: mut_class, id: b.id.clone(), bounds: .Some(rect) })
+        let series = series_of(b.kind)
+        if series == 99u32 {
+            s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill: .Background, stroke: .Border, width: 1.0 })
+        } else {
+            s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill: .Background })
+            s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill: .Tint(series), stroke: .Series(series), width: 1.0 })
+        }
+        scene.put(mut s, name_label, pad + BOX_PAD_X + name_label.width / 2.0, cy + BOX_PAD_Y + name_label.height / 2.0, .Middle, .Ink)
+        // Frame number, right aligned at the top of the card.
+        let num_w = m.width(b.id.clone(), mono_font)
+        s.text(scene.Text { text: b.id.clone(), x: pad + w - BOX_PAD_X, y: cy + BOX_PAD_Y + small, width: num_w, font: mono_font, anchor: .End, paint: .Muted })
+        if data_label is .Some(d) {
+            let top = cy + BOX_PAD_Y + name_label.height + 6.0
+            for li in 0..d.lines.len() {
+                let line = d.lines[li]
+                let baseline = top + (li.to_f64() + 0.5) * d.line_height + d.font.size * 0.35
+                let ww = m.width(line.text.clone(), d.font)
+                s.text(scene.Text { text: line.text.clone(), x: pad + BOX_PAD_X, y: baseline, width: ww, font: d.font, anchor: .Start, paint: .Ink })
+            }
+        }
+        s.close()
+        card_y[bi] = cy
+        card_h[bi] = h
+        card_w[bi] = w
+        mut_width = std.f64.max(mut_width, w + gutter)
+        mut_bottom = cy + h
+        mut_y = mut_bottom + 28.0
+    }
+
+    // Relations.
+    for rel in model.relations {
+        let s_i = rel.source
+        let t_i = rel.target
+        if s_i == t_i || s_i >= box_count || t_i >= box_count { continue }
+        let s_id = model.boxes[s_i].id.clone()
+        let t_id = model.boxes[t_i].id.clone()
+        let sy_top = card_y[s_i]
+        let sh = card_h[s_i]
+        let ty_top = card_y[t_i]
+        let th = card_h[t_i]
+        let down = ty_top > sy_top
+        let dir = if down { 1.0 } else { -1.0 }
+        let sy = if down { sy_top + sh } else { sy_top }
+        let ty = if down { ty_top } else { ty_top + th }
+        s.open(scene.Group { role: .Edge, class: "edge", id: "${s_id}-${t_id}", from: s_id.clone(), to: t_id.clone() })
+        let diff = if s_i > t_i { s_i - t_i } else { t_i - s_i }
+        if diff == 1 {
+            let mut_x = pad + std.f64.max(std.f64.min(card_w[s_i], card_w[t_i]) / 2.0, BOX_PAD_X + (if down { mut_lane_w[t_i] } else { mut_lane_w[s_i] }) + 16.0)
+            s.shape(scene.Shape { geom: .Path { segs: [.Move { x: mut_x, y: sy }, .Line { x: mut_x, y: ty - dir * 7.0 }] }, stroke: .Line, width: 1.0 })
+            s.shape(scene.Shape { geom: .Path { segs: arrow_segs(mut_x, ty, 0.0, dir) }, fill: .Line })
+        } else {
+            let rail_i = match rail_of[t_i] { .Some(r) => r, .None => 0u64 }
+            let rail = pad + mut_width - gutter + 12.0 + RAIL_GAP * rail_i.to_f64()
+            let from_y = card_y[s_i] + sh / 2.0 - 5.0
+            let to_y = card_y[t_i] + th / 2.0 + 5.0
+            let from_x = pad + card_w[s_i]
+            let target_x = pad + card_w[t_i]
+            let segs: Vec<scene.Seg> = []
+            segs.push(.Move { x: from_x, y: from_y })
+            segs.push(.Line { x: rail, y: from_y })
+            segs.push(.Line { x: rail, y: to_y })
+            segs.push(.Line { x: target_x + 7.0, y: to_y })
+            s.shape(scene.Shape { geom: .Path { segs }, stroke: .Line, width: 1.0 })
+            s.shape(scene.Shape { geom: .Path { segs: arrow_segs(target_x, to_y, -1.0, 0.0) }, fill: .Line })
+        }
+        s.close()
+    }
+
+    // Cards for notes and specifications.
+    let names: Vec<(str, str)> = []
+    for b in model.boxes { names.push((b.id.clone(), b.name.clone())) }
+    let mut_y2 = mut_y
+    for note in model.notes {
+        let head_raw = heading_text("Note", note.frame, names)
+        let head = layout_text(head_raw, small_bold, text_room, m)
+        let body = layout_text(scene.decode_entities(note.text), small_font, text_room, m)
+        let w = std.f64.max(card_width, std.f64.max(head.width + 2.0 * BOX_PAD_X, body.width + 2.0 * BOX_PAD_X))
+        let h = 2.0 * BOX_PAD_Y + head.height + body.height
+        draw_card(mut s, pad, mut_y2, "note", note.frame.clone(), head, body_rows(body, small), w, h, small, std.f64.round(small * 1.5), m)
+        mut_bottom = mut_y2 + h
+        mut_y2 = mut_bottom + CARD_GAP
+        mut_width = std.f64.max(mut_width, w)
+    }
+    for spec in model.specs {
+        let head_raw = heading_text("Given / When / Then", spec.frame, names)
+        let head = layout_text(head_raw, small_bold, text_room, m)
+        let rows0: Vec<str> = []
+        rows0.push("Given  ${std.text.join(spec.given, ", ")}")
+        if spec.when.len() > 0 { rows0.push("When  ${std.text.join(spec.when, ", ")}") }
+        rows0.push("Then  ${std.text.join(spec.then, ", ")}")
+        let rows: Vec<str> = []
+        for row in rows0 {
+            let lbl = layout_text(row, small_font, text_room, m)
+            for l in body_rows(lbl, small) { rows.push(l.clone()) }
+        }
+        let body_text = std.text.join(rows, "\n")
+        let body = layout_text(body_text, small_font, text_room, m)
+        let w_rows = text_width(rows.clone(), small_font, m)
+        let w = std.f64.max(card_width, std.f64.max(head.width + 2.0 * BOX_PAD_X, w_rows + 2.0 * BOX_PAD_X))
+        let h = 2.0 * BOX_PAD_Y + head.height + body.height
+        draw_card(mut s, pad, mut_y2, "specification", spec.frame.clone(), head, body_rows(body, small), w, h, small, std.f64.round(small * 1.5), m)
+        mut_bottom = mut_y2 + h
+        mut_y2 = mut_bottom + CARD_GAP
+        mut_width = std.f64.max(mut_width, w)
+    }
+
+    let total_w = std.f64.ceil(mut_width + 2.0 * pad)
+    let total_h = std.f64.ceil(mut_bottom + pad)
+    s.width = total_w
+    s.height = total_h
+    if title.height > 0.0 {
+        s.open(scene.Group { class: "title" })
+        scene.put(mut s, title, total_w / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+        s.close()
+    }
+    let _ = src
+    s
+}
+
+priv fn body_rows(l: scene.Label, small: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in l.lines { out.push(line.text.clone()) }
+    out
+}

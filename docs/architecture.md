@@ -70,7 +70,7 @@ Building it needs LLVM's `clang` and `wasm-ld`, because Apple's `clang` cannot t
 2. **Layered layout and sequence diagrams.** The two hardest and most used parts. *Done.*
 3. **Styled text in labels:** bold, italic, HTML tags and entities such as `&lt;`. Shared by every type. *Done.*
 4. **Flowchart, state, class and entity diagrams.** *Done.*
-5. **The remaining types,** simplest first (done: packet, radar, quadrant, XY chart, Gantt, timeline, journey, mindmap, kanban, tree view, ishikawa, info, git graph, sankey, treemap, venn), following [parity.md](parity.md).
+5. **The remaining types,** simplest first (done: packet, radar, quadrant, XY chart, Gantt, timeline, journey, mindmap, kanban, tree view, ishikawa, info, git graph, sankey, treemap, venn, railroad, Wardley, Cynefin, event modeling), following [parity.md](parity.md).
 6. **Browser viewer,** designed around the seven zoom bugs.
 7. **PNG and extras:** folding, square corners, custom layouts.
 
