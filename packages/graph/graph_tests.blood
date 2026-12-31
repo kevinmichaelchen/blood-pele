@@ -1024,3 +1024,19 @@ test "boxes after the same box share a level whether or not their arrows have la
     no_faults(nodes, [], edges, Options {}, l)
     assert l.nodes[1].y == l.nodes[2].y && l.nodes[2].y == l.nodes[3].y
 }
+
+test "a line into or out of a group passes the boxes in its way without turning back" {
+    let nodes: Vec<Node> = []
+    for i in 0..5u32 {
+        nodes.push(Node { width: 60.0, height: 30.0, parent: if i < 2 { .Some(0) } else { .Some(1) } })
+    }
+    let clusters: Vec<Cluster> = []
+    for d in [Direction.Down, Direction.Down] { clusters.push(Cluster { title_width: 30.0, title_height: 16.0, padding: 10.0, direction: .Some(d) }) }
+    let edges: Vec<Edge> = []
+    for (a, b) in [(0u32, 1u32), (2u32, 3u32), (3u32, 4u32), (0u32, 4u32)] { edges.push(Edge { from: .Node(a), to: .Node(b) }) }
+    let l = layout(nodes, clusters, edges, Options {})?
+    no_faults(nodes, clusters, edges, Options {}, l)
+    let pts = l.edges[3].points
+    for k in 1..pts.len() { assert pts[k].y >= pts[k - 1].y }
+    assert pts.len() <= 10
+}

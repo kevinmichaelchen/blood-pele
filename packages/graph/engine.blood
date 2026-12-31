@@ -52,7 +52,17 @@ priv struct Expanded {
     seg_u: Vec<u32>
     seg_v: Vec<u32>
     crep: Vec<u32>
+    /// The lanes, whose chains follow those of the edges.
+    lanes: Vec<LaneIn>
 }
+
+/// An edge that enters or leaves a block and ends at one of its items. It needs a way through
+/// the block's other items to the border that it crosses.
+@derive(Copy)
+priv struct LaneIn { edge_id: u32, item: u32, side: Side, to_end: bool }
+
+/// The way found for it: a chain through one level, from the border to the item.
+priv struct Lane { level: u32, chain: Vec<u32> }
 
 @derive(Copy)
 priv struct OrdItem {
@@ -90,6 +100,9 @@ priv struct EdgeInfo {
     to_item: u32
     from_child: u32
     to_child: u32
+    /// Innermost level first.
+    from_lanes: Vec<Lane>
+    to_lanes: Vec<Lane>
 }
 
 priv fn new_edge_info() -> EdgeInfo {
@@ -102,6 +115,8 @@ priv fn new_edge_info() -> EdgeInfo {
         to_item: 0
         from_child: NO_U32
         to_child: NO_U32
+        from_lanes: Vec.new<Lane>()
+        to_lanes: Vec.new<Lane>()
     }
 }
 
@@ -717,6 +732,8 @@ priv fn expand_level(
     cluster_parent: [u32],
     scope_root: u32,
     work0: u64,
+    wanted: [LaneIn],
+    lane_reserve: u64,
 ) -> (Expanded, u64) {
     let work = work0
     let ni = items.len()
@@ -803,6 +820,32 @@ priv fn expand_level(
             }
         }
     }
+    let maxr: u32 = 0
+    for i in 0..ni { if ranks[i] > maxr { maxr = ranks[i] } }
+    let lanes: Vec<LaneIn> = []
+    for want in wanted {
+        let r = ranks[want.item.to_u64()]
+        let first = want.side == primary_side(dir, false)
+        if !first && want.side != primary_side(dir, true) { continue }
+        let need = (if first { r } else { maxr - r }).to_u64()
+        // An item already at the border has nothing in the way.
+        if need == 0 || work < need + lane_reserve { continue }
+        work -= need
+        let ch: Vec<u32> = []
+        if !first { ch.push(want.item) }
+        for j in 0..need.to_u32() {
+            ch.push(vr.len().to_u32())
+            vr.push(if first { j } else { r + 1 + j })
+            vcw.push(0.0)
+            vph.push(0.0)
+            vkind.push(1)
+            vhome.push(scope_root)
+        }
+        if first { ch.push(want.item) }
+        for i in 1..ch.len() { seg_u.push(ch[i - 1]); seg_v.push(ch[i]) }
+        chains.push(ch)
+        lanes.push(want)
+    }
     let ccount = cluster_parent.len()
     let crep: Vec<u32> = Vec.filled(ccount, NO_U32)
     for v in 0..vr.len() {
@@ -817,7 +860,7 @@ priv fn expand_level(
         }
     }
     let ex = Expanded {
-        vr, vcw, vph, vkind, vhome, chains, has_chain, label_vids, edge_ids, seg_u, seg_v, crep
+        vr, vcw, vph, vkind, vhome, chains, has_chain, label_vids, edge_ids, seg_u, seg_v, crep, lanes
     }
     (ex, work)
 }
@@ -1678,18 +1721,26 @@ priv fn straighten_lines(ex: Expanded, move xs0: Vec<f64>, vv: [Vec<u32>], gap: 
     }
     for _ in 0..3 {
         for chain in ex.chains {
-            if chain.len() < 3 { continue }
+            if chain.len() < 2 { continue }
             let last = chain.len() - 1
-            let want = (xs[chain[0].to_u64()] + xs[chain[last].to_u64()]) / 2.0
+            let x0 = xs[chain[0].to_u64()]
+            let x1 = xs[chain[last].to_u64()]
+            // A lane is free at the border, so it lines up with its item.
+            let open0 = ex.vkind[chain[0].to_u64()] == 1
+            let open1 = ex.vkind[chain[last].to_u64()] == 1
+            let want = if open0 { x1 } else if open1 { x0 } else { (x0 + x1) / 2.0 }
+            let from: u64 = if open0 { 0 } else { 1 }
+            let end = if open1 { last + 1 } else { last }
+            if from >= end { continue }
             let lo: f64 = -1.0e18
             let hi: f64 = 1.0e18
-            for i in 1..last {
+            for i in from..end {
                 let v = chain[i].to_u64()
                 let (a, b) = room_beside(ex, xs, left, right, v, gap)
                 lo = fmax(lo, fmax(a, least[v]))
                 hi = fmin(hi, fmin(b, most[v]))
             }
-            for i in 1..last {
+            for i in from..end {
                 let v = chain[i].to_u64()
                 if lo <= hi { xs[v] = fmin(fmax(want, lo), hi); continue }
                 let (a0, b0) = room_beside(ex, xs, left, right, v, gap)
@@ -1859,17 +1910,17 @@ priv fn finish_level(
     for i in 0..ni { item_rects.push(verts[i].rect) }
     for e in 0..ex.edge_ids.len() {
         let eid = ex.edge_ids[e].to_u64()
-        let info = infos[eid]
-        infos[eid] = EdgeInfo {
-            level: level_id
-            has_chain: ex.has_chain[e]
-            chain: ex.chains[e].clone()
-            label_vid: ex.label_vids[e]
-            from_item: info.from_item
-            to_item: info.to_item
-            from_child: info.from_child
-            to_child: info.to_child
-        }
+        infos[eid].level = level_id
+        infos[eid].has_chain = ex.has_chain[e]
+        infos[eid].chain = ex.chains[e].clone()
+        infos[eid].label_vid = ex.label_vids[e]
+    }
+    for i in 0..ex.lanes.len() {
+        let lane = ex.lanes[i]
+        let chain = ex.chains[ex.edge_ids.len() + i].clone()
+        if chain[0] == lane.item { chain.reverse() }
+        let eid = lane.edge_id.to_u64()
+        if lane.to_end { infos[eid].to_lanes.push(Lane { level: level_id, chain }) } else { infos[eid].from_lanes.push(Lane { level: level_id, chain }) }
     }
     let boxed: Vec<bool> = Vec.filled(rc, false)
     let in_rank: Vec<Vec<u32>> = Vec.filled(rc, Vec.new<u32>())
@@ -1919,6 +1970,7 @@ priv fn layout_level(
     cluster_tw: [f64],
     cluster_th: [f64],
     item_kinds: [u8],
+    wanted: [LaneIn],
 ) -> (LevelResult, u64) {
     let ni = items.len()
     if ni == 0 {
@@ -1944,7 +1996,7 @@ priv fn layout_level(
     }
     let oe = orient_edges(in_edges, item_kinds)
     let ranks = rank_items(ni, oe, tier_edges(ni, oe, item_home, cluster_parent, scope_root))
-    let (ex, work1) = expand_level(items, item_cw, item_ph, dir, oe, ranks, item_home, cluster_parent, scope_root, work0)
+    let (ex, work1) = expand_level(items, item_cw, item_ph, dir, oe, ranks, item_home, cluster_parent, scope_root, work0, wanted, options.work / 2)
     let maxr: u32 = 0
     for v in 0..ex.vr.len() {
         if ex.vr[v] > maxr { maxr = ex.vr[v] }
@@ -2524,14 +2576,46 @@ priv fn level_direction_for(clusters: [Cluster], options: Options, c: u64, top_d
     dirs
 }
 
+/// The lanes each block has to hold. Blocks are laid out before what surrounds them, but which
+/// way an edge runs outside depends only on the order of things there, not on their sizes.
+priv fn wanted_lanes(env: ScopeEnv, edges: [Edge], dirs: [Direction]) -> Vec<Vec<LaneIn>> {
+    let out: Vec<Vec<LaneIn>> = Vec.filled(env.c + 1, Vec.new<LaneIn>())
+    for s in 0..env.edges_by_scope.len() {
+        let crosses = for le in env.edges_by_scope[s] {
+            let info = env.edge_infos[le.edge_id.to_u64()]
+            if info.from_child != NO_U32 || info.to_child != NO_U32 { break true }
+        } else { false }
+        if !crosses { continue }
+        for oe in orient_edges(env.edges_by_scope[s], env.scope_item_kind[s]).edges {
+            let ei = oe.edge_id.to_u64()
+            let info = env.edge_infos[ei]
+            let side = primary_side(dirs[s], oe.from == info.from_item)
+            if info.from_child != NO_U32 { want_lanes(env, edges[ei].from, s, oe.edge_id, side, false, mut out) }
+            if info.to_child != NO_U32 { want_lanes(env, edges[ei].to, s, oe.edge_id, side_opposite(side), true, mut out) }
+        }
+    }
+    out
+}
+
+priv fn want_lanes(env: ScopeEnv, end: Endpoint, outside: u64, edge_id: u32, side: Side, to_end: bool, mut out: Vec<Vec<LaneIn>>) {
+    let (scopes, items) = endpoint_scope_path(end, env)
+    for i in 0..scopes.len() {
+        let s = scopes[i].to_u64()
+        if s == outside { break }
+        out[s].push(LaneIn { edge_id, item: items[i], side, to_end })
+    }
+}
+
 priv fn layout_scopes(
     mut env: ScopeEnv,
     nodes: [Node],
     clusters: [Cluster],
+    edges: [Edge],
     options: Options,
 ) -> u64 {
     let work = options.work
     let dirs = level_direction_for(clusters, options, env.c, env.cluster_order_top)
+    let wanted = wanted_lanes(env, edges, dirs)
     for oi in 0..env.scope_order_bottom.len() {
         let S = env.scope_order_bottom[oi]
         let su = S.to_u64()
@@ -2561,7 +2645,7 @@ priv fn layout_scopes(
         let kinds_copy = env.scope_item_kind[su].clone()
         let (res, nw) = layout_level(
             S, items, in_edges, dirs[su], options, work, mut env.edge_infos,
-            homes, env.cluster_parent, S, cpad, ctw, cth, kinds_copy,
+            homes, env.cluster_parent, S, cpad, ctw, cth, kinds_copy, wanted[su],
         )
         work = nw
         env.results[su] = res
@@ -2589,7 +2673,7 @@ priv fn layout_scopes(
 priv fn engine_layout(nodes: [Node], clusters: [Cluster], edges: [Edge], options: Options) -> Layout {
     let env = build_scopes(nodes, clusters, edges, options)
     classify_edges(mut env, edges)
-    let _work = layout_scopes(mut env, nodes, clusters, options)
+    let _work = layout_scopes(mut env, nodes, clusters, edges, options)
     let c = env.c
     let n = env.n
     // Content-global origin of every scope.

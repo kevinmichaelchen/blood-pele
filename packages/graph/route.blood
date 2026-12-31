@@ -904,6 +904,76 @@ priv fn choose_border_cross(
     best_g - (if x_axis { o.x } else { o.y })
 }
 
+/// Adds the points of a line that passes through the vertices of `chain` from `first` on, up to
+/// just before the last one, where it arrives at `cross_end`.
+priv fn walk_ranks(L: LevelResult, chain: [u32], first: u64, cross_start: f64, cross_end: f64, mdir: f64, stub: f64, mut out: Vec<Point>) {
+    let vertical = is_vertical(L.dir)
+    let last = chain.len() - 1
+    let from_cross = cross_start
+    for k in first..chain.len() {
+        let vid = chain[k].to_u64()
+        let v = L.verts[vid]
+        let band = L.bands[v.rank.to_u64()]
+        let entry = if mdir > 0.0 { band.lo } else { band.hi }
+        let exit = if mdir > 0.0 { band.hi } else { band.lo }
+        if k == last {
+            out.push(make_point(vertical, cross_end, entry - mdir * stub))
+            return
+        }
+        if L.passed[vid] {
+            // Ports are not where the layout took this line's ends to be, so check the labels again.
+            let after = L.verts[chain[k + 1].to_u64()]
+            let next = if k + 1 == last { cross_end } else if vertical { after.x } else { after.y }
+            if row_clear(L.labels[v.rank.to_u64()], fmin(from_cross, next) - 6.0, fmax(from_cross, next) + 6.0) { continue }
+        }
+        from_cross = if vertical { v.x } else { v.y }
+        out.push(make_point(vertical, from_cross, entry - mdir * stub * 0.3))
+        out.push(make_point(vertical, from_cross, exit + mdir * stub * 0.3))
+    }
+}
+
+/// Where along a block's border a line crosses it: straight above its lane when it has one there.
+priv fn lane_cross(lanes: [Lane], child: u32, results: [LevelResult], origins: [Point]) -> Option<f64> {
+    if lanes.is_empty() { return .None }
+    let lane = lanes[lanes.len() - 1]
+    if lane.level != child { return .None }
+    .Some(vert_cross(results[child.to_u64()], origins[child.to_u64()], lane.chain[0]))
+}
+
+priv fn vert_cross(L: LevelResult, o: Point, v: u32) -> f64 {
+    let at = L.verts[v.to_u64()]
+    if is_vertical(L.dir) { at.x + o.x } else { at.y + o.y }
+}
+
+/// Goes from a point on a block's border to a box inside it, along the lanes kept for it.
+priv fn route_inside(start: Point, side: Side, target: Point, lanes: [Lane], results: [LevelResult], origins: [Point], node_rects: [Rect], clearance: f64, stub: f64, mut search: u64) -> Vec<Point> {
+    let nd = neg_normal(side)
+    if !lanes.is_empty() {
+        let pts: Vec<Point> = [start]
+        let i = lanes.len()
+        while i > 0 {
+            i -= 1
+            let L = results[lanes[i].level.to_u64()]
+            let o = origins[lanes[i].level.to_u64()]
+            let vertical = is_vertical(L.dir)
+            let shift = if vertical { o.x } else { o.y }
+            let mdir = if vertical { nd.y } else { nd.x }
+            let here = vert_cross(L, o, lanes[i].chain[0]) - shift
+            let next = if i > 0 { vert_cross(results[lanes[i - 1].level.to_u64()], origins[lanes[i - 1].level.to_u64()], lanes[i - 1].chain[0]) } else if vertical { target.x } else { target.y }
+            let part: Vec<Point> = []
+            walk_ranks(L, lanes[i].chain, 0, here, next - shift, mdir, stub, mut part)
+            for p in part { pts.push(Point { x: p.x + o.x, y: p.y + o.y }) }
+        }
+        pts.push(target)
+        // A block that runs across the line holds no lane, and then part of the way may be shut.
+        let open = for k in 1..pts.len() {
+            if !seg_clear(pts[k - 1], pts[k], node_rects) { break false }
+        } else { true }
+        if open { return pts }
+    }
+    route_between(start, nd, target, nd, node_rects, clearance, stub, mut search)
+}
+
 priv fn route_chain_edge(
     ei: u64,
     edges: [Edge],
@@ -952,7 +1022,10 @@ priv fn route_chain_edge(
     let start_block = L.item_rects[st_item.to_u64()]
     let fq_local = if start_cross_x { fq - O.x } else { fq - O.y }
     if info.from_child != NO_U32 {
-        fq_local = choose_border_cross(start_block, O, fs, fq_local, node_rects)
+        fq_local = match lane_cross(info.from_lanes, info.from_child, results, origins) {
+            .Some(at) => at - (if start_cross_x { O.x } else { O.y }),
+            .None => choose_border_cross(start_block, O, fs, fq_local, node_rects),
+        }
     }
     let p_start_local = side_point(start_block, fs, fq_local)
     let p_start_global = Point { x: p_start_local.x + O.x, y: p_start_local.y + O.y }
@@ -960,13 +1033,17 @@ priv fn route_chain_edge(
     if info.from_child != NO_U32 {
         let rf = ep_rect(e.from, node_rects, cluster_rects)
         let p_src = side_point(rf, fs, fq)
-        internal_start = route_between(p_src, side_normal(fs), p_start_global, side_normal(fs), node_rects, clearance, stub_len, mut search)
+        internal_start = route_inside(p_start_global, fs, p_src, info.from_lanes, results, origins, node_rects, clearance, stub_len, mut search)
+        internal_start.reverse()
     }
     let end_cross_x = match ts { .Top | .Bottom => true, .Left | .Right => false }
     let end_block = L.item_rects[en_item.to_u64()]
     let tq_local = if end_cross_x { tq - O.x } else { tq - O.y }
     if info.to_child != NO_U32 {
-        tq_local = choose_border_cross(end_block, O, ts, tq_local, node_rects)
+        tq_local = match lane_cross(info.to_lanes, info.to_child, results, origins) {
+            .Some(at) => at - (if end_cross_x { O.x } else { O.y }),
+            .None => choose_border_cross(end_block, O, ts, tq_local, node_rects),
+        }
     }
     let p_end_local = side_point(end_block, ts, tq_local)
     let p_end_global = Point { x: p_end_local.x + O.x, y: p_end_local.y + O.y }
@@ -974,8 +1051,7 @@ priv fn route_chain_edge(
     if info.to_child != NO_U32 {
         let rt = ep_rect(e.to, node_rects, cluster_rects)
         let p_tgt = side_point(rt, ts, tq)
-        let nd = neg_normal(ts)
-        internal_end = route_between(p_end_global, nd, p_tgt, nd, node_rects, clearance, stub_len, mut search)
+        internal_end = route_inside(p_end_global, ts, p_tgt, info.to_lanes, results, origins, node_rects, clearance, stub_len, mut search)
     }
     let local_pts: Vec<Point> = []
     let stub = stub_len
@@ -986,38 +1062,9 @@ priv fn route_chain_edge(
     let exit0 = if mdir > 0.0 { band0.hi } else { band0.lo }
     let exit0_c = exit0 + mdir * stub
     local_pts.push(make_point(vertical, cross_start, exit0_c))
-    let last_k = ordered.len() - 1
-    let from_cross = cross_start
-    for k in 1..ordered.len() {
-        let vid = ordered[k].to_u64()
-        let vinfo = L.verts[vid]
-        let here = if vertical { vinfo.x } else { vinfo.y }
-        if k < last_k && L.passed[vid] {
-            // Ports are not where the layout took this line's ends to be, so check the labels again.
-            let after = L.verts[ordered[k + 1].to_u64()]
-            let next = if k + 1 == last_k { if vertical { p_end_local.x } else { p_end_local.y } } else if vertical { after.x } else { after.y }
-            if row_clear(L.labels[vinfo.rank.to_u64()], fmin(from_cross, next) - 6.0, fmax(from_cross, next) + 6.0) {
-                continue
-            }
-        }
-        from_cross = here
-        if k == last_k {
-            let re = vinfo.rank
-            let band = L.bands[re.to_u64()]
-            let entry = if mdir > 0.0 { band.lo } else { band.hi }
-            let cross_end = if vertical { p_end_local.x } else { p_end_local.y }
-            local_pts.push(make_point(vertical, cross_end, entry - mdir * stub))
-            local_pts.push(p_end_local)
-        } else {
-            let r = vinfo.rank
-            let band = L.bands[r.to_u64()]
-            let entry = if mdir > 0.0 { band.lo } else { band.hi }
-            let exitp = if mdir > 0.0 { band.hi } else { band.lo }
-            let cross_v = if vertical { vinfo.x } else { vinfo.y }
-            local_pts.push(make_point(vertical, cross_v, entry - mdir * stub * 0.3))
-            local_pts.push(make_point(vertical, cross_v, exitp + mdir * stub * 0.3))
-        }
-    }
+    let cross_end = if vertical { p_end_local.x } else { p_end_local.y }
+    walk_ranks(L, ordered, 1, cross_start, cross_end, mdir, stub, mut local_pts)
+    local_pts.push(p_end_local)
     let all: Vec<Point> = []
     for k in 0..internal_start.len() { all.push(internal_start[k]) }
     for k in 0..local_pts.len() {
@@ -1235,6 +1282,10 @@ priv fn slide(at: f64, want: f64, r: Rect, side: Side) -> f64 {
     if std.f64.abs(want - at) <= len * 0.2 { want } else { at }
 }
 
+priv fn lane_end(lane: Lane, results: [LevelResult], origins: [Point]) -> f64 {
+    vert_cross(results[lane.level.to_u64()], origins[lane.level.to_u64()], lane.chain[lane.chain.len() - 2])
+}
+
 priv fn assign_port_coords(
     edges: [Edge],
     node_rects: [Rect],
@@ -1275,6 +1326,9 @@ priv fn assign_port_coords(
             let tv = L.verts[tgt_adj.to_u64()]
             from_key[ei] = if vert { sv.x + O.x } else { sv.y + O.y }
             to_key[ei] = if vert { tv.x + O.x } else { tv.y + O.y }
+            // A port faces the last bend before it, which for a line from outside is in its lane.
+            if !info.from_lanes.is_empty() { from_key[ei] = lane_end(info.from_lanes[0], results, origins) }
+            if !info.to_lanes.is_empty() { to_key[ei] = lane_end(info.to_lanes[0], results, origins) }
             got = true
         }
         if !got {
@@ -1323,8 +1377,12 @@ priv fn assign_port_coords(
     for ei in 0..m {
         let info = edge_infos[ei]
         if kinds[ei] != .Layout || !info.has_chain || info.chain.len() < 2 { continue }
-        if info.from_child != NO_U32 || info.to_child != NO_U32 { continue }
         let direct = info.chain.len() == 2
+        if info.from_child != NO_U32 || info.to_child != NO_U32 {
+            if to_alone[ei] && !info.to_lanes.is_empty() { to_q[ei] = slide(to_q[ei], to_key[ei], ep_rect(edges[ei].to, node_rects, cluster_rects), to_side[ei]) }
+            if from_alone[ei] && !info.from_lanes.is_empty() { from_q[ei] = slide(from_q[ei], from_key[ei], ep_rect(edges[ei].from, node_rects, cluster_rects), from_side[ei]) }
+            continue
+        }
         if to_alone[ei] {
             let r = ep_rect(edges[ei].to, node_rects, cluster_rects)
             to_q[ei] = slide(to_q[ei], if direct { from_q[ei] } else { to_key[ei] }, r, to_side[ei])
