@@ -763,6 +763,8 @@ priv fn build_frags<M: Measure>(line: LabelLine, m: M) -> Vec<Frag> {
                     if b.parts.len() == 0 { W.start(mut b) }
                     push_raw(mut b.parts, run, piece)
                     b.chars += 1
+                    // The rest of the word stays with its bracket.
+                    b.cjk = false
                     b.join_next = false
                 } else {
                     if b.parts.len() > 0 && b.cjk { W.flush(mut b, m) }

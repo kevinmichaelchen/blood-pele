@@ -29,9 +29,6 @@ pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> fl
     model
 }
 
-@derive(Copy)
-priv struct Lane { idx: u64, x0: f64, x1: f64, head: f64 }
-
 priv fn shift_rect(r: graph.Rect, ox: f64, oy: f64) -> scene.Rect {
     scene.Rect { x: r.x + ox, y: r.y + oy, w: r.w, h: r.h }
 }
@@ -64,19 +61,34 @@ priv fn build<M: scene.Measure>(model: flowchart.Flowchart, conf: flowchart.Conf
             lanes[0] = last
         }
     }
+    // Lane labels and the title band thickness.
+    let lane_views: Vec<scene.Label> = []
+    let head: f64 = 34.0
+    for li in 0..lanes.len() {
+        let ci = lanes[li]
+        let c = model.clusters[ci]
+        let st = flowchart.cluster_style(model, c.id, c.classes)
+        let font = flowchart.style_font(scene.Font { size: conf.base }, st)
+        let label = if c.title.is_empty() { scene.Label {} } else {
+            scene.layout(c.title.clone(), font, .Some(wrap), c.markdown, m)
+        }
+        if label.height + 16.0 > head { head = label.height + 16.0 }
+        lane_views.push(label)
+    }
+
+    let lane_room: Vec<f64> = Vec.filled(model.clusters.len(), 0.0)
+    for li in 0..lanes.len() { lane_room[lanes[li]] = lane_views[li].width + 16.0 }
     let gc: Vec<graph.Cluster> = []
     for i in 0..model.clusters.len() {
         let c = model.clusters[i]
         if c.parent is .None {
             gc.push(graph.Cluster {
-                title_width: 0.0, title_height: 0.0, padding: if spacing < 1.0 { 18.0 } else { 24.0 },
-                parent: .None, direction: .Some(flowchart.graph_dir(dir)),
+                title_width: lane_room[i], title_height: 0.0, padding: if spacing < 1.0 { 6.0 } else { 12.0 }, parent: .None,
             })
         } else {
             let parent: Option<u32> = if c.parent is .Some(p) { .Some(p.to_u32()) } else { .None }
             gc.push(graph.Cluster {
-                title_width: cviews[i].label.width, title_height: cviews[i].title_h,
-                padding: 12.0, parent, direction: .None,
+                title_width: cviews[i].label.width, title_height: cviews[i].title_h, padding: 12.0, parent,
             })
         }
     }
@@ -90,100 +102,19 @@ priv fn build<M: scene.Measure>(model: flowchart.Flowchart, conf: flowchart.Conf
             min_rank_span: e.min_span, label_width: lw, label_height: lh,
         })
     }
-    // Order the lanes across the flow, along the root layout direction.
-    for k in 0..lanes.len() {
-        if k + 1 >= lanes.len() { break }
-        ge.push(graph.Edge {
-            from: .Cluster(lanes[k].to_u32()), to: .Cluster(lanes[k + 1].to_u32()),
-            min_rank_span: 1, label_width: 0.0, label_height: 0.0,
-        })
-    }
-    let root_dir: graph.Direction = if sideways { .Down } else { .Right }
     let opt = graph.Options {
-        direction: root_dir,
+        direction: flowchart.graph_dir(dir),
         rank_gap: conf.rank_gap * if spacing < 1.0 { 0.75 } else { 1.0 },
         neighbor_gap: conf.node_gap * if spacing < 1.0 { 0.5 } else { 1.0 },
         max_nodes: options.max_nodes,
         max_clusters: options.max_nodes,
         max_cluster_depth: 101,
-        max_edges: options.max_edges + lanes.len() + 4,
+        max_edges: options.max_edges,
     }
-    let lay = flowchart.try_layout(gn, gc, ge, opt)?
+    let order: Vec<u32> = []
+    for c in lanes { order.push(c.to_u32()) }
+    let lay = flowchart.try_lanes(gn, gc, ge, order, opt)?
 
-    // Lane labels and the title band thickness.
-    let lane_views: Vec<scene.Label> = []
-    let mut_head: f64 = 34.0
-    for li in 0..lanes.len() {
-        let ci = lanes[li]
-        let c = model.clusters[ci]
-        let st = flowchart.cluster_style(model, c.id, c.classes)
-        let font = flowchart.style_font(scene.Font { size: conf.base }, st)
-        let label = if c.title.is_empty() { scene.Label {} } else {
-            scene.layout(c.title.clone(), font, .Some(wrap), c.markdown, m)
-        }
-        if label.height + 16.0 > mut_head { mut_head = label.height + 16.0 }
-        lane_views.push(label)
-    }
-    let head = mut_head
-
-    // Order lanes along the cross axis as the layout placed them.
-    let order: Vec<u64> = []
-    for li in 0..lanes.len() { order.push(li) }
-    // Simple insertion sort by cross position; lane counts are small.
-    let k: u64 = 1
-    while k < order.len() {
-        let item = order[k]
-        let item_pos = {
-            let r = lay.clusters[lanes[item]]
-            if sideways { r.y } else { r.x }
-        }
-        let j = k
-        while j > 0 {
-            let prev = order[j - 1]
-            let prev_pos = {
-                let r = lay.clusters[lanes[prev]]
-                if sideways { r.y } else { r.x }
-            }
-            if prev_pos <= item_pos { break }
-            order[j] = prev
-            j -= 1
-        }
-        order[j] = item
-        k += 1
-    }
-    let cross_start: Vec<f64> = []
-    let cross_end: Vec<f64> = []
-    if order.len() > 0 {
-        let first_r = lay.clusters[lanes[order[0]]]
-        let bound = if sideways { first_r.y } else { first_r.x }
-        if bound > 0.0 { bound = 0.0 }
-        let _ = bound
-    }
-    for _ in 0..lanes.len() {
-        cross_start.push(0.0)
-        cross_end.push(0.0)
-    }
-    let total_cross = if sideways { lay.height } else { lay.width }
-    if order.len() > 0 {
-        let n = order.len()
-        let bounds: Vec<f64> = []
-        bounds.push(if sideways { 0.0 } else { 0.0 })
-        for j in 1..n {
-            let prev = lay.clusters[lanes[order[j - 1]]]
-            let next = lay.clusters[lanes[order[j]]]
-            let prev_end = if sideways { prev.y + prev.h } else { prev.x + prev.w }
-            let next_start = if sideways { next.y } else { next.x }
-            bounds.push((prev_end + next_start) / 2.0)
-        }
-        bounds.push(if total_cross > 0.0 { total_cross } else { 1.0 })
-        for j in 0..n {
-            let lane_no = order[j]
-            cross_start[lane_no] = bounds[j]
-            cross_end[lane_no] = bounds[j + 1]
-        }
-    }
-
-    let lane_rects: Vec<Option<graph.Rect>> = Vec.filled(lay.clusters.len(), .None)
     let flow_len = if sideways { lay.width } else { lay.height }
     let title_font = scene.Font { size: options.font_size, bold: true }
     let title_wrap = if options.max_width is .Some(w) { std.f64.max(40.0, w - 2.0 * conf.pad) } else { 4000.0 }
@@ -199,9 +130,8 @@ priv fn build<M: scene.Measure>(model: flowchart.Flowchart, conf: flowchart.Conf
     let cross_w = if sideways { extent_along } else { lay.width }
     let ox_base = conf.pad + (inner_w - cross_w) / 2.0
     let oy_base = conf.pad + title_h
-    let band_start = match dir { .Lr | .Tb => true, .Rl | .Bt => false }
-    let ox = ox_base + if sideways && band_start { head } else { 0.0 }
-    let oy = oy_base + if !sideways && band_start { head } else { 0.0 }
+    let ox = ox_base + if sideways { head } else { 0.0 }
+    let oy = oy_base + if !sideways { head } else { 0.0 }
 
     let name: Option<str> = if model.acc_title is .Some(t) { .Some(scene.decode_entities(t)) }
         else if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
@@ -211,43 +141,28 @@ priv fn build<M: scene.Measure>(model: flowchart.Flowchart, conf: flowchart.Conf
         scene.put(mut sc, scene.copy_label(title_label), width / 2.0, conf.pad + title_label.height / 2.0, .Middle, .Ink)
     }
 
-    // Lanes: full-length outline with a title band at the start of the flow.
+    // Lanes: full-length outline with a title band at the top or left, where it is read first.
     for li in 0..lanes.len() {
         let ci = lanes[li]
         let c = model.clusters[ci]
         let st = flowchart.cluster_style(model, c.id, c.classes)
-        let layout_rect = if sideways {
-            let lx = if band_start { -head } else { 0.0 }
-            graph.Rect {
-                x: lx, y: cross_start[li],
-                w: flow_len + head, h: cross_end[li] - cross_start[li],
-            }
-        } else {
-            let ly = if band_start { -head } else { 0.0 }
-            graph.Rect {
-                x: cross_start[li], y: ly,
-                w: cross_end[li] - cross_start[li], h: flow_len + head,
-            }
-        }
-        lane_rects[ci] = .Some(layout_rect)
-        let mut_rect = scene.Rect {
+        let lr = lay.clusters[ci]
+        let layout_rect = if sideways { graph.Rect { x: lr.x - head, y: lr.y, w: lr.w + head, h: lr.h } }
+            else { graph.Rect { x: lr.x, y: lr.y - head, w: lr.w, h: lr.h + head } }
+        let frame = scene.Rect {
             x: layout_rect.x + ox, y: layout_rect.y + oy,
             w: layout_rect.w, h: layout_rect.h,
         }
         let href: Option<str> = if model.links.lookup(c.id) is .Some(u) { .Some(u.clone()) } else { .None }
-        sc.open(scene.Group { role: .Cluster, class: "cluster lane", id: c.id.clone(), bounds: .Some(mut_rect), href })
+        sc.open(scene.Group { role: .Cluster, class: "cluster lane", id: c.id.clone(), bounds: .Some(frame), href })
         let outline_fill: scene.Paint = if st.fill is .Some(col) { flowchart.style_paint_color(col) } else { .None }
         let stroke: scene.Paint = if st.stroke is .Some(col) { flowchart.style_paint_color(col) } else { .Border }
         let sw = st.stroke_width ?? 1.0
         let dash: scene.Dash = st.dash ?? .Solid
-        sc.shape(scene.Shape { geom: .Box { rect: mut_rect, radius: 0.0 }, fill: outline_fill, stroke, width: sw, dash })
+        sc.shape(scene.Shape { geom: .Box { rect: frame, radius: 0.0 }, fill: outline_fill, stroke, width: sw, dash })
         let band = if sideways {
-            let bx = if band_start { mut_rect.x } else { mut_rect.x + mut_rect.w - head }
-            scene.Rect { x: bx, y: mut_rect.y, w: head, h: mut_rect.h }
-        } else {
-            let by = if band_start { mut_rect.y } else { mut_rect.y + mut_rect.h - head }
-            scene.Rect { x: mut_rect.x, y: by, w: mut_rect.w, h: head }
-        }
+            scene.Rect { x: frame.x, y: frame.y, w: head, h: frame.h }
+        } else { scene.Rect { x: frame.x, y: frame.y, w: frame.w, h: head } }
         let band_fill: scene.Paint = if st.fill is .Some(col) { flowchart.style_paint_color(col) } else { .SurfaceAlt }
         sc.shape(scene.Shape { geom: .Box { rect: band, radius: 0.0 }, fill: band_fill, stroke, width: sw, dash })
         let label = lane_views[li]
@@ -295,70 +210,11 @@ priv fn build<M: scene.Measure>(model: flowchart.Flowchart, conf: flowchart.Conf
         sc.close()
     }
 
-    // Edges touching a lane end on the lane's expanded outline, not the smaller layout box.
-    for i in 0..model.edges.len() {
-        let ev = eviews[i]
-        if ev.from_ep is .Cluster(c) {
-            let ci = c.to_u64()
-            if ci < lane_rects.len() && lane_rects[ci] is .Some(r) {
-                lay.edges[i].points = extend_cluster_end(lay.edges[i].points.clone(), true, r)
-            }
-        }
-        if ev.to_ep is .Cluster(c) {
-            let ci = c.to_u64()
-            if ci < lane_rects.len() && lane_rects[ci] is .Some(r) {
-                lay.edges[i].points = extend_cluster_end(lay.edges[i].points.clone(), false, r)
-            }
-        }
-    }
     let (nrects, npolys) = flowchart.node_outlines(model, views, lay, ox, oy)
     flowchart.draw_edges(mut sc, model, eviews, lay, ox, oy, nrects, npolys)
     flowchart.draw_edge_labels(mut sc, eviews, lay, ox, oy)
     flowchart.draw_nodes(mut sc, model, views, lay, ox, oy)
     sc
-}
-
-priv fn extend_cluster_end(pts_in: Vec<graph.Point>, at_start: bool, r: graph.Rect) -> Vec<graph.Point> {
-    let pts = pts_in.clone()
-    let n = pts.len()
-    if n < 2 { return pts }
-    let ep_i = if at_start { 0 } else { n - 1 }
-    let nb_i = if at_start { 1 } else { n - 2 }
-    let p = pts[ep_i]
-    let nb = pts[nb_i]
-    let dx = p.x - nb.x
-    let dy = p.y - nb.y
-    if std.f64.abs(dx) < 1e-9 && std.f64.abs(dy) < 1e-9 { return pts }
-    // Intersect n + t*d with the rectangle.
-    let mut_tmin: f64 = -1.0e18
-    let mut_tmax: f64 = 1.0e18
-    if std.f64.abs(dx) < 1e-12 {
-        if nb.x < r.x || nb.x > r.x + r.w { return pts }
-    } else {
-        let t1 = (r.x - nb.x) / dx
-        let t2 = (r.x + r.w - nb.x) / dx
-        let lo = std.f64.min(t1, t2)
-        let hi = std.f64.max(t1, t2)
-        mut_tmin = std.f64.max(mut_tmin, lo)
-        mut_tmax = std.f64.min(mut_tmax, hi)
-    }
-    if std.f64.abs(dy) < 1e-12 {
-        if nb.y < r.y || nb.y > r.y + r.h { return pts }
-    } else {
-        let t1 = (r.y - nb.y) / dy
-        let t2 = (r.y + r.h - nb.y) / dy
-        let lo = std.f64.min(t1, t2)
-        let hi = std.f64.max(t1, t2)
-        mut_tmin = std.f64.max(mut_tmin, lo)
-        mut_tmax = std.f64.min(mut_tmax, hi)
-    }
-    if mut_tmin > mut_tmax || mut_tmax <= 0.0 { return pts }
-    let inside = nb.x >= r.x && nb.x <= r.x + r.w && nb.y >= r.y && nb.y <= r.y + r.h
-    let t = if inside { mut_tmax } else if mut_tmin > 0.0 { mut_tmin } else { mut_tmax }
-    if t <= 0.0 { return pts }
-    let out = pts.clone()
-    out[ep_i] = graph.Point { x: nb.x + dx * t, y: nb.y + dy * t }
-    out
 }
 
 pub fn draw<M: scene.Measure>(model: flowchart.Flowchart, src: scene.Source, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {

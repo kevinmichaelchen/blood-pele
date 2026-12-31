@@ -231,6 +231,10 @@ pub fn try_layout(nodes: Vec<graph.Node>, clusters: Vec<graph.Cluster>, edges: V
     graph.layout(nodes, clusters, edges, opt) catch { e => fail graph_err(e) }
 }
 
+pub fn try_lanes(nodes: Vec<graph.Node>, clusters: Vec<graph.Cluster>, edges: Vec<graph.Edge>, lanes: Vec<u32>, opt: graph.Options) -> graph.Layout fails { scene.Error } {
+    graph.lane_layout(nodes, clusters, edges, lanes, opt) catch { e => fail graph_err(e) }
+}
+
 priv fn effective_cluster_dir(model: Flowchart, conf: Conf, i: u64) -> Option<Dir> {
     if model.clusters[i].direction is .Some(d) { return .Some(d) }
     if !conf.inherit_dir { return .None }

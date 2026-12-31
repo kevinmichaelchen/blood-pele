@@ -1,0 +1,1037 @@
+/// Lane layout: every lane shares one set of steps, so the order can be read across all of them.
+///
+/// Worked out as if the flow ran down the page, with `x` across the lanes and `y` along the flow,
+/// then turned at the end. Each cluster owns a strip of `x` that no other cluster uses, which is
+/// what keeps boxes in their lanes and lines out of boxes.
+namespace graph
+
+priv const TRACK: f64 = 10.0
+/// Points that long lines may use in total. Lines past this run beside the lanes instead.
+priv const BEND_BUDGET: u64 = 40_000
+/// Gaps with more lines than this are too full to read, so their order is not worked out.
+priv const TRACK_WORK: u64 = 200
+
+@derive(Copy)
+priv struct Item {
+    /// Room taken across, with half the gap to each neighbour.
+    slot: f64
+    w: f64
+    h: f64
+    tall: f64
+    rank: u32
+    strip: u32
+    x: f64
+    solid: bool
+}
+
+/// One hop of a line through the gap above row `gap`. An end without an item is at a fixed `x`.
+@derive(Copy)
+priv struct Hop { gap: u32, a: u32, b: u32, xa: f64, xb: f64, track: u32, turn: Turn }
+
+/// Whether a hop bends once, leaving by the side of its upper box or entering by the side of its lower one.
+@derive(Copy, Eq)
+priv enum Turn { No, Leaves, Enters }
+
+@derive(Copy)
+priv struct Place { strip: f64, key: f64, at: u32, id: u32 }
+
+/// One loop from a box to itself, measured from the middle of the box.
+@derive(Copy)
+priv struct LoopSpot { edge: u32, reach: f64, y0: f64, y1: f64, label_y: f64 }
+
+@derive(Copy)
+priv struct Pads { before: f64, after: f64, start: f64, end: f64, min_w: f64, min_len: f64 }
+
+priv fn compare_place(p: Place, q: Place) -> Ordering {
+    if p.strip < q.strip { return .Less }
+    if p.strip > q.strip { return .Greater }
+    if p.key < q.key { return .Less }
+    if p.key > q.key { return .Greater }
+    if p.at < q.at { .Less } else if p.at > q.at { .Greater } else { .Equal }
+}
+
+priv fn cluster_pads(c: Cluster, dir: Direction) -> Pads {
+    let p = fmax(c.padding, 4.0)
+    let t = c.title_height
+    if c.parent is .None { return Pads { before: 0.0, after: 0.0, start: p, end: p, min_w: c.title_width, min_len: 0.0 } }
+    match dir {
+        .Down => Pads { before: p + t, after: p, start: p, end: p, min_w: c.title_width + 2.0 * p, min_len: 0.0 },
+        .Up => Pads { before: p, after: p + t, start: p, end: p, min_w: c.title_width + 2.0 * p, min_len: 0.0 },
+        _ => Pads { before: p, after: p, start: p + t, end: p, min_w: 0.0, min_len: c.title_width + 2.0 * p },
+    }
+}
+
+/// How many of the sorted `xs` are below `x`.
+priv fn count_below(xs: [u32], x: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn is_within(c0: u32, outer: u32, clusters: [Cluster]) -> bool {
+    let c = c0
+    loop {
+        if c == outer { return true }
+        c = clusters[c.to_u64()].parent ?? return false
+    }
+}
+
+/// The strip shared by two others: that of the innermost cluster around both, or 0.
+priv fn shared_strip(a: u32, b: u32, clusters: [Cluster], depth: [u32]) -> u32 {
+    let p = a
+    let q = b
+    while p != q {
+        if p == 0 || q == 0 { return 0 }
+        let dp = depth[(p - 1).to_u64()]
+        let dq = depth[(q - 1).to_u64()]
+        if dp >= dq { p = if clusters[(p - 1).to_u64()].parent is .Some(u) { u + 1 } else { 0 } }
+        if dq >= dp { q = if clusters[(q - 1).to_u64()].parent is .Some(u) { u + 1 } else { 0 } }
+    }
+    p
+}
+
+priv fn root_strip(s: u32, clusters: [Cluster]) -> u32 {
+    if s == 0 { return 0 }
+    let c = s - 1
+    loop { c = clusters[c.to_u64()].parent ?? return c + 1 }
+}
+
+priv fn row_crossings(rows: [Vec<u32>], down: [Vec<u32>], pos: [u32]) -> u64 {
+    let total: u64 = 0
+    for r in 0..rows.len() {
+        if r + 1 >= rows.len() { break }
+        let size = rows[r + 1].len()
+        let tree: Vec<u32> = Vec.filled(size + 1, 0u32)
+        let seen: u64 = 0
+        for u in rows[r] {
+            for v in down[u.to_u64()] {
+                let k = pos[v.to_u64()].to_u64() + 1
+                let before: u64 = 0
+                while k > 0 {
+                    before += tree[k].to_u64()
+                    k -= k & (~k + 1)
+                }
+                total += seen - before
+            }
+            for v in down[u.to_u64()] {
+                let k = pos[v.to_u64()].to_u64() + 1
+                while k <= size {
+                    tree[k] += 1
+                    k += k & (~k + 1)
+                }
+                seen += 1
+            }
+        }
+    }
+    total
+}
+
+/// Order each row by lane, then by where its neighbours are, keeping the order with fewest crossings.
+priv fn order_rows(move rows0: Vec<Vec<u32>>, items: [Item], strip_x: [f64], up: [Vec<u32>], down: [Vec<u32>]) -> Vec<Vec<u32>> {
+    let rows = rows0
+    let pos: Vec<u32> = Vec.filled(items.len(), 0u32)
+    let best: Vec<Vec<u32>> = []
+    let fewest = std.u64.MAX
+    for pass in 0..9 {
+        for step in 0..rows.len() {
+            let r = if pass % 2 == 1 { step } else { rows.len() - 1 - step }
+            let list: Vec<Place> = []
+            for i in 0..rows[r].len() {
+                let id = rows[r][i]
+                let u = id.to_u64()
+                let key = (i.to_f64() + 0.5) / rows[r].len().to_f64()
+                if pass > 0 {
+                    let near = if pass % 2 == 1 { up[u] } else { down[u] }
+                    if near.len() > 0 {
+                        let sum = 0.0
+                        for v in near {
+                            let row = items[v.to_u64()].rank.to_u64()
+                            sum += (pos[v.to_u64()].to_f64() + 0.5) / rows[row].len().to_f64()
+                        }
+                        key = sum / near.len().to_f64()
+                    }
+                }
+                list.push(Place { strip: strip_x[items[u].strip.to_u64()], key, at: i.to_u32(), id })
+            }
+            list.sort_by(compare_place)
+            for i in 0..list.len() {
+                rows[r][i] = list[i].id
+                pos[list[i].id.to_u64()] = i.to_u32()
+            }
+        }
+        let n = row_crossings(rows, down, pos)
+        if n < fewest {
+            fewest = n
+            best = copy_ranks(rows)
+        }
+        if n == 0 { break }
+    }
+    best
+}
+
+/// Bring boxes in line with what they connect to, inside their own strips.
+priv fn align_rows(rows: [Vec<u32>], mut items: Vec<Item>, strip_lo: [f64], strip_hi: [f64], up: [Vec<u32>], down: [Vec<u32>]) {
+    let n = items.len()
+    let slots: Vec<f64> = []
+    for it in items { slots.push(it.slot) }
+    let want: Vec<f64> = Vec.filled(n, 0.0)
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let a: Vec<f64> = Vec.filled(n, 0.0)
+    let sums: Vec<f64> = Vec.filled(n, 0.0)
+    let counts: Vec<f64> = Vec.filled(n, 0.0)
+    let starts: Vec<u32> = Vec.filled(n, 0u32)
+    for pass in 0..9 {
+        for step in 0..rows.len() {
+            let r = if pass % 2 == 0 { step } else { rows.len() - 1 - step }
+            let row = rows[r]
+            let i: u64 = 0
+            while i < row.len() {
+                let strip = items[row[i].to_u64()].strip
+                let ids: Vec<u32> = []
+                let total = 0.0
+                while i < row.len() && items[row[i].to_u64()].strip == strip {
+                    ids.push(row[i])
+                    total += items[row[i].to_u64()].slot
+                    i += 1
+                }
+                let lo = strip_lo[strip.to_u64()]
+                let hi = strip_hi[strip.to_u64()]
+                let packed = (lo + hi - total) / 2.0
+                for id in ids {
+                    let u = id.to_u64()
+                    let at = items[u]
+                    let sum = 0.0
+                    let count = 0.0
+                    if pass > 0 {
+                        // Look one way at a time first, so an agreed line spreads the whole length.
+                        for side in 0..2 {
+                            if pass < 7 && side == pass % 2 { continue }
+                            for v in if side == 0 { down[u] } else { up[u] } {
+                                let o = items[v.to_u64()]
+                                if at.solid && o.strip != strip { continue }
+                                let weight = if at.solid || o.solid { 1.0 } else { 4.0 }
+                                sum += o.x * weight
+                                count += weight
+                            }
+                        }
+                    }
+                    want[u] = if count > 0.0 { sum / count } else if pass == 0 { packed + at.slot / 2.0 } else { at.x }
+                    packed += at.slot
+                }
+                pava_into(ids, want, slots, 0.0, mut out, mut a, mut sums, mut counts, mut starts)
+                let before = lo
+                let rest = total
+                for k in 0..ids.len() {
+                    let u = ids[k].to_u64()
+                    let half = slots[u] / 2.0
+                    items[u].x = fmax(before + half, fmin(out[k], hi - rest + half))
+                    before += slots[u]
+                    rest -= slots[u]
+                }
+            }
+        }
+    }
+}
+
+/// Where a hop would run straight, when both of its ends can reach that place.
+priv fn straight_at(h: Hop, items: [Item]) -> Option<f64> {
+    if h.a == NO_U32 || h.b == NO_U32 { return .None }
+    let a = items[h.a.to_u64()]
+    let b = items[h.b.to_u64()]
+    let ra = port_reach(a)
+    let rb = port_reach(b)
+    if std.f64.abs(a.x - b.x) > ra + rb { return .None }
+    let narrow = if a.w < b.w { a.x } else { b.x }
+    let lo = fmax(a.x - ra, b.x - rb)
+    let hi = fmin(a.x + ra, b.x + rb)
+    .Some(fmax(lo, fmin(narrow, hi)))
+}
+
+priv fn port_reach(it: Item) -> f64 {
+    if !it.solid { return 0.0 }
+    it.w / 2.0 - fmin(10.0, it.w / 4.0)
+}
+
+/// Spread the lines that share one side of a box.
+priv fn set_ports(mut hops: Vec<Hop>, items: [Item], leaving: bool, held: [bool]) {
+    let by: Vec<Vec<u32>> = []
+    for _ in items { by.push([]) }
+    let keys: Vec<f64> = Vec.filled(hops.len(), 0.0)
+    for i in 0..hops.len() {
+        let h = hops[i]
+        let own = if leaving { h.a } else { h.b }
+        let other = if leaving { h.b } else { h.a }
+        keys[i] = if other != NO_U32 { items[other.to_u64()].x } else if leaving { h.xb } else { h.xa }
+        if h.turn == if leaving { .Leaves } else { .Enters } { continue }
+        if own != NO_U32 && !held[own.to_u64()] { by[own.to_u64()].push(i.to_u32()) }
+    }
+    for u in 0..items.len() {
+        if by[u].is_empty() { continue }
+        let it = items[u]
+        let ids = sort_ids_by_key(by[u].clone(), keys)
+        let reach = port_reach(it)
+        let k = ids.len()
+        let sep = if k > 1 { fmin(16.0, 2.0 * reach / (k - 1).to_f64()) } else { 0.0 }
+        let fan = sep * (k - 1).to_f64() / 2.0
+        let xs: Vec<f64> = []
+        for j in 0..k {
+            let hop = ids[j].to_u64()
+            let spread = it.x - fan + sep * j.to_f64()
+            let x = if straight_at(hops[hop], items) is .Some(s) { s } else { spread }
+            let lo = if j > 0 { xs[j - 1] + sep } else { it.x - reach }
+            xs.push(fmax(x, lo))
+        }
+        let hi = it.x + reach
+        for back in 0..k {
+            let j = k - 1 - back
+            xs[j] = fmin(xs[j], hi)
+            hi = xs[j] - sep
+            if leaving { hops[ids[j].to_u64()].xa = xs[j] } else { hops[ids[j].to_u64()].xb = xs[j] }
+        }
+    }
+}
+
+/// Let lines bend once instead of twice, using the side of a box when the row beside it is clear.
+priv fn turn_hops(mut hops: Vec<Hop>, items: [Item], rows: [Vec<u32>], looped: [bool], turn: Turn, mut taken: Vec<Vec<Band>>, mut used: Vec<u8>) {
+    let far: Vec<f64> = []
+    let ids: Vec<u32> = []
+    for i in 0..hops.len() {
+        far.push(-std.f64.abs(hops[i].xb - hops[i].xa))
+        ids.push(i.to_u32())
+    }
+    // The line that goes furthest takes the side, so the others do not cross it.
+    ids = sort_ids_by_key(move ids, far)
+    for id in ids {
+        let h = hops[id.to_u64()]
+        let own = if turn == .Leaves { h.a } else { h.b }
+        let x = if turn == .Leaves { h.xb } else { h.xa }
+        if h.turn != .No || own == NO_U32 { continue }
+        let u = own.to_u64()
+        let it = items[u]
+        if !it.solid || std.f64.abs(x - it.x) < it.w / 2.0 + 10.0 { continue }
+        let right = x > it.x
+        let side: u8 = if right { 1 } else { 2 }
+        if used[u] & side != 0 || (right && looped[u]) { continue }
+        let r = it.rank.to_u64()
+        if rows[r].len() > TRACK_WORK { continue }
+        let lo = if right { it.x + it.w / 2.0 } else { x }
+        let hi = if right { x } else { it.x - it.w / 2.0 }
+        let clear = for o in rows[r] {
+            if o == own { continue }
+            let t = items[o.to_u64()]
+            // The slot also holds any loop drawn beside the box.
+            let half = if looped[o.to_u64()] { t.slot / 2.0 } else { t.w / 2.0 }
+            if std.f64.abs(t.x - x) < half + 7.0 { break false }
+            if half > 0.0 && t.x + half > lo && t.x - half < hi { break false }
+        } else { true }
+        if !clear { continue }
+        let free = for b in taken[r] { if b.lo < hi + 6.0 && b.hi > lo - 6.0 { break false } } else { true }
+        if !free { continue }
+        taken[r].push(Band { lo, hi })
+        used[u] = used[u] | side
+        hops[id.to_u64()].turn = turn
+    }
+}
+
+/// Run each long line down the page with as few bends as the boxes beside it allow.
+priv fn straighten_runs(chains: [Vec<u32>], mut items: Vec<Item>, rows: [Vec<u32>], strip_lo: [f64], strip_hi: [f64]) {
+    let pos: Vec<u32> = Vec.filled(items.len(), 0u32)
+    for row in rows { for i in 0..row.len() { pos[row[i].to_u64()] = i.to_u32() } }
+    for _ in 0..2 {
+        for chain in chains {
+            let k = chain.len()
+            let i: u64 = 1
+            while i + 1 < k {
+                let from = i
+                let lo = -1.0e18
+                let hi = 1.0e18
+                while i + 1 < k {
+                    let u = chain[i].to_u64()
+                    let it = items[u]
+                    let row = rows[it.rank.to_u64()]
+                    let at = pos[u].to_u64()
+                    let l = strip_lo[it.strip.to_u64()] + it.slot / 2.0
+                    let h = strip_hi[it.strip.to_u64()] - it.slot / 2.0
+                    if at > 0 {
+                        let o = items[row[at - 1].to_u64()]
+                        if o.strip == it.strip { l = o.x + (o.slot + it.slot) / 2.0 }
+                    }
+                    if at + 1 < row.len() {
+                        let o = items[row[at + 1].to_u64()]
+                        if o.strip == it.strip { h = o.x - (o.slot + it.slot) / 2.0 }
+                    }
+                    l = fmin(l, it.x)
+                    h = fmax(h, it.x)
+                    if fmax(lo, l) > fmin(hi, h) { break }
+                    lo = fmax(lo, l)
+                    hi = fmin(hi, h)
+                    i += 1
+                }
+                let top = items[chain[0].to_u64()]
+                let low = items[chain[k - 1].to_u64()]
+                let best = fmax(lo, fmin(items[chain[from].to_u64()].x, hi))
+                let score: f64 = -1.0
+                for c in [top.x, low.x, best] {
+                    let x = fmax(lo, fmin(c, hi))
+                    let s: f64 = if from == 1 && std.f64.abs(x - top.x) <= port_reach(top) { 1.0 } else { 0.0 }
+                    if i + 1 == k && std.f64.abs(x - low.x) <= port_reach(low) { s += 1.0 }
+                    if s > score { score = s; best = x }
+                }
+                for j in from..i { items[chain[j].to_u64()].x = best }
+            }
+        }
+    }
+}
+
+/// A step of a few units looks like a mistake, so straighten it where one end is free to move.
+priv fn straighten_hops(mut hops: Vec<Hop>, items: [Item]) {
+    let leaving: Vec<u32> = Vec.filled(items.len(), 0u32)
+    let entering: Vec<u32> = Vec.filled(items.len(), 0u32)
+    for h in hops {
+        if h.a != NO_U32 { leaving[h.a.to_u64()] += 1 }
+        if h.b != NO_U32 { entering[h.b.to_u64()] += 1 }
+    }
+    for i in 0..hops.len() {
+        let h = hops[i]
+        if h.a == NO_U32 || h.b == NO_U32 || h.xa == h.xb || h.turn != .No { continue }
+        let a = items[h.a.to_u64()]
+        let b = items[h.b.to_u64()]
+        if leaving[h.a.to_u64()] == 1 && a.solid && std.f64.abs(h.xb - a.x) <= port_reach(a) {
+            hops[i].xa = h.xb
+        } else if entering[h.b.to_u64()] == 1 && b.solid && std.f64.abs(h.xa - b.x) <= port_reach(b) {
+            hops[i].xb = h.xa
+        }
+    }
+}
+
+/// Give the lines crossing one gap their own heights. Returns how many heights were used.
+priv fn assign_tracks(mut hops: Vec<Hop>, given: [u32]) -> u32 {
+    let list: Vec<u32> = []
+    for id in given {
+        let h = hops[id.to_u64()]
+        if h.turn == .No && (h.xa != h.xb || h.a == NO_U32 || h.b == NO_U32) { list.push(id) }
+    }
+    let n = list.len()
+    if n == 0 { return 0 }
+    if n > TRACK_WORK {
+        for i in 0..n { hops[list[i].to_u64()].track = (i % 48).to_u32() }
+        return 48
+    }
+    // Lines going right turn first when they start furthest right, and the other way round for
+    // lines going left. That way lines going the same way do not cross.
+    let rough: Vec<Place> = []
+    for i in 0..n {
+        let h = hops[list[i].to_u64()]
+        let right = h.xb >= h.xa
+        rough.push(Place { strip: if right { 0.0 } else { 1.0 }, key: if right { -h.xa } else { h.xa }, at: i.to_u32(), id: list[i] })
+    }
+    rough.sort_by(compare_place)
+    let waits: Vec<u32> = Vec.filled(n, 0u32)
+    for i in 0..n {
+        for j in 0..n { if i != j && turns_first(hops[rough[j].id.to_u64()], hops[rough[i].id.to_u64()]) { waits[i] += 1 } }
+    }
+    let done: Vec<bool> = Vec.filled(n, false)
+    let used: u32 = 0
+    for _ in 0..n {
+        let pick = n
+        for i in 0..n {
+            if done[i] { continue }
+            if pick == n { pick = i }
+            if waits[i] == 0 { pick = i; break }
+        }
+        done[pick] = true
+        let id = rough[pick].id.to_u64()
+        let h = hops[id]
+        let track: u32 = 0
+        for j in 0..n {
+            if j == pick { continue }
+            let o = hops[rough[j].id.to_u64()]
+            if done[j] {
+                let apart = fmax(h.xa, h.xb) + 5.0 < fmin(o.xa, o.xb) || fmax(o.xa, o.xb) + 5.0 < fmin(h.xa, h.xb)
+                if !apart && o.track + 1 > track { track = o.track + 1 }
+            } else if waits[j] > 0 && turns_first(h, o) { waits[j] -= 1 }
+        }
+        hops[id].track = track
+        if track + 1 > used { used = track + 1 }
+    }
+    used
+}
+
+/// Whether `p` must turn above `q`, because it comes down where `q` goes on down.
+priv fn turns_first(p: Hop, q: Hop) -> bool {
+    p.a != NO_U32 && q.b != NO_U32 && std.f64.abs(p.xa - q.xb) < 5.0
+}
+
+/// Drop the part of a line that is inside a box it should only touch. The line starts inside.
+priv fn leave_box(pts: [Point], r: Rect) -> Vec<Point> {
+    for i in 1..pts.len() {
+        let q = pts[i]
+        let x = fmax(r.x, fmin(q.x, r.x + r.w))
+        let y = fmax(r.y, fmin(q.y, r.y + r.h))
+        if x == q.x && y == q.y { continue }
+        let out: Vec<Point> = [Point { x, y }]
+        for j in i..pts.len() { out.push(pts[j]) }
+        return out
+    }
+    pts.to_vec()
+}
+
+priv fn path_length(pts: [Point]) -> f64 {
+    let sum = 0.0
+    for i in 1..pts.len() { sum += std.f64.abs(pts[i].x - pts[i - 1].x) + std.f64.abs(pts[i].y - pts[i - 1].y) }
+    sum
+}
+
+priv fn reversed_points(pts: [Point]) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for i in 0..pts.len() { out.push(pts[pts.len() - 1 - i]) }
+    out
+}
+
+/// Drop points in the middle of straight runs.
+priv fn corners_only(pts: [Point]) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for p in pts {
+        let n = out.len()
+        if n > 0 && out[n - 1] == p { continue }
+        if n > 1 && ((out[n - 1].x == p.x && out[n - 2].x == p.x) || (out[n - 1].y == p.y && out[n - 2].y == p.y)) {
+            out[n - 1] = p
+        } else { out.push(p) }
+    }
+    out
+}
+
+/// Lay out boxes in lanes. Top-level clusters are the lanes, in the order given by `lanes`; a lane's
+/// title width is the least room it needs across. Clusters inside lanes keep to a strip of their own.
+pub fn lane_layout(nodes: [Node], clusters: [Cluster], edges: [Edge], lanes: [u32], options: Options) -> Layout fails { Error } {
+    validate(nodes, clusters, edges, options)?
+    let dir = options.direction
+    let vert = is_vertical(dir)
+    let nc = clusters.len()
+
+    // Clusters by depth, outermost first, and their children.
+    let depth: Vec<u32> = []
+    let deepest: u32 = 0
+    for i in 0..nc {
+        let d: u32 = 0
+        let up = clusters[i].parent
+        while up is .Some(p) { d += 1; up = clusters[p.to_u64()].parent }
+        depth.push(d)
+        if d > deepest { deepest = d }
+    }
+    let by_depth: Vec<Vec<u32>> = []
+    for _ in 0..deepest + 1 { by_depth.push([]) }
+    let children: Vec<Vec<u32>> = []
+    for _ in 0..nc { children.push([]) }
+    for i in 0..nc {
+        by_depth[depth[i].to_u64()].push(i.to_u32())
+        if clusters[i].parent is .Some(p) { children[p.to_u64()].push(i.to_u32()) }
+    }
+    let outer_first: Vec<u32> = []
+    for level in by_depth { for c in level { outer_first.push(c) } }
+
+    // Loops need room beside their box.
+    let loops: Vec<Vec<LoopSpot>> = []
+    for _ in nodes { loops.push([]) }
+    let loop_edges: Vec<Vec<u32>> = []
+    for _ in nodes { loop_edges.push([]) }
+    for i in 0..edges.len() {
+        if edges[i].from is .Node(u) && edges[i].to is .Node(v) && u == v { loop_edges[u.to_u64()].push(i.to_u32()) }
+    }
+
+    let items: Vec<Item> = []
+    for i in 0..nodes.len() {
+        let w = if vert { nodes[i].width } else { nodes[i].height }
+        let h = if vert { nodes[i].height } else { nodes[i].width }
+        let extra = 0.0
+        let tall = h
+        let count = loop_edges[i].len()
+        for k in 0..count {
+            let e = edges[loop_edges[i][k].to_u64()]
+            let lw = if vert { e.label_width } else { e.label_height }
+            let lh = if vert { e.label_height } else { e.label_width }
+            let slice = h / count.to_f64()
+            let y0 = -h / 2.0 + slice * (k.to_f64() + 0.2)
+            let y1 = -h / 2.0 + slice * (k.to_f64() + 0.8)
+            let reach = extra + 18.0
+            // Later loops reach past this label below it, so it may only grow upwards.
+            let label_y = if count == 1 { 0.0 } else { fmin(y1 - lh / 2.0, (y0 + y1) / 2.0) }
+            loops[i].push(LoopSpot { edge: loop_edges[i][k], reach, y0, y1, label_y })
+            extra = reach + 4.0 + if lw > 0.0 { lw + 4.0 } else { 0.0 }
+            tall = fmax(tall, 2.0 * (std.f64.abs(label_y) + lh / 2.0) + 4.0)
+        }
+        let strip: u32 = if nodes[i].parent is .Some(p) { p + 1 } else { 0 }
+        items.push(Item { slot: w + 2.0 * extra + options.neighbor_gap, w, h, tall, rank: 0, strip, x: 0.0, solid: true })
+    }
+    // An empty cluster still needs a place. First and last boxes stand in for a cluster's own ends.
+    let first: Vec<u32> = Vec.filled(nc, NO_U32)
+    let last: Vec<u32> = Vec.filled(nc, NO_U32)
+    for i in 0..nodes.len() {
+        if nodes[i].parent is .Some(p) {
+            if first[p.to_u64()] == NO_U32 { first[p.to_u64()] = i.to_u32() }
+            last[p.to_u64()] = i.to_u32()
+        }
+    }
+    for k in 0..nc {
+        let c = outer_first[nc - 1 - k]
+        let u = c.to_u64()
+        if first[u] == NO_U32 {
+            first[u] = items.len().to_u32()
+            last[u] = first[u]
+            items.push(Item { slot: 40.0, w: 40.0, h: 24.0, tall: 24.0, rank: 0, strip: c + 1, x: 0.0, solid: true })
+        }
+        if clusters[u].parent is .Some(p) {
+            let pu = p.to_u64()
+            if first[pu] == NO_U32 || first[u] < first[pu] { first[pu] = first[u] }
+            if last[pu] == NO_U32 || last[u] > last[pu] { last[pu] = last[u] }
+        }
+    }
+
+    // Steps, shared by all lanes.
+    let tail: Vec<u32> = []
+    let head: Vec<u32> = []
+    let links: Vec<LEdgeIn> = []
+    let labelled = false
+    let fixed = items.len()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let a = match e.from { .Node(n) => n, .Cluster(c) => last[c.to_u64()] }
+        let b = match e.to { .Node(n) => n, .Cluster(c) => first[c.to_u64()] }
+        let a_strip = match e.from { .Node(n) => items[n.to_u64()].strip, .Cluster(c) => c + 1 }
+        let b_strip = match e.to { .Node(n) => items[n.to_u64()].strip, .Cluster(c) => c + 1 }
+        // A line between a cluster and something inside it orders nothing.
+        if e.to is .Cluster(c) && a_strip > 0 && is_within(a_strip - 1, c, clusters) {
+            b = NO_U32
+            if e.from is .Cluster(d) && d == c { a = NO_U32 }
+        } else if e.from is .Cluster(c) && b_strip > 0 && is_within(b_strip - 1, c, clusters) { a = NO_U32 }
+        tail.push(a)
+        head.push(b)
+        if a == NO_U32 || b == NO_U32 || a == b { continue }
+        let has_label = e.label_width > 0.0 || e.label_height > 0.0
+        if has_label { labelled = true }
+        links.push(LEdgeIn { edge_id: i.to_u32(), from_item: a, to_item: b, span: umax(e.min_rank_span.to_u64(), 1).to_u32(), label_w: e.label_width, label_h: e.label_height })
+    }
+    let ranks = rank_items(fixed, orient_edges(links, []), [])
+    let rows_n: u64 = 1
+    let ranks_in: Vec<Vec<u32>> = []
+    for _ in 0..nc + 1 { ranks_in.push([]) }
+    for i in 0..fixed {
+        items[i].rank = ranks[i]
+        rows_n = umax(rows_n, ranks[i].to_u64() + 1)
+        ranks_in[root_strip(items[i].strip, clusters).to_u64()].push(ranks[i])
+    }
+    for s in 0..ranks_in.len() { ranks_in[s].sort() }
+
+    // Lines: a point in every row that is passed, and the label just after the start.
+    let hops: Vec<Hop> = []
+    let line_hops: Vec<Vec<u32>> = []
+    let label_item: Vec<u32> = Vec.filled(edges.len(), NO_U32)
+    let chains: Vec<Vec<u32>> = []
+    let budget = BEND_BUDGET
+    let beside: u64 = 0
+    // Hops ending on a cluster's own border, worked out once the strips are placed.
+    let to_border: Vec<(u32, u32)> = []
+    for i in 0..edges.len() {
+        line_hops.push([])
+        let e = edges[i]
+        let a = tail[i]
+        let b = head[i]
+        if a == b { continue }
+        let lw = if vert { e.label_width } else { e.label_height }
+        let lh = if vert { e.label_height } else { e.label_width }
+        let has_label = lw > 0.0 && lh > 0.0
+        if a == NO_U32 || b == NO_U32 {
+            let own = if a == NO_U32 { b } else { a }
+            let c = if a == NO_U32 { e.from } else { e.to }
+            let ci = match c { .Cluster(x) => x, .Node(_) => continue }
+            let gap = items[own.to_u64()].rank + if a == NO_U32 { 0 } else { 1 }
+            to_border.push((hops.len().to_u32(), ci))
+            line_hops[i].push(hops.len().to_u32())
+            hops.push(Hop { gap, a, b, xa: 0.0, xb: 0.0, track: 0, turn: .No })
+            continue
+        }
+        let top = if items[a.to_u64()].rank < items[b.to_u64()].rank { a } else { b }
+        let low = if top == a { b } else { a }
+        let r0 = items[top.to_u64()].rank
+        let r1 = items[low.to_u64()].rank
+        let sa = items[a.to_u64()].strip
+        let sb = items[b.to_u64()].strip
+        let strip = shared_strip(match e.from { .Cluster(c) => if clusters[c.to_u64()].parent is .Some(p) { p + 1 } else { 0 }, _ => sa },
+            match e.to { .Cluster(c) => if clusters[c.to_u64()].parent is .Some(p) { p + 1 } else { 0 }, _ => sb }, clusters, depth)
+        if strip == 0 {
+            let ra = root_strip(sa, clusters)
+            let rb = root_strip(sb, clusters)
+            strip = if e.from is .Cluster(_) { rb } else if e.to is .Cluster(_) { ra } else {
+                // Follow the lane with fewer boxes in the way.
+                let na = count_below(ranks_in[ra.to_u64()], r1) - count_below(ranks_in[ra.to_u64()], r0 + 1)
+                let nb = count_below(ranks_in[rb.to_u64()], r1) - count_below(ranks_in[rb.to_u64()], r0 + 1)
+                if nb < na { rb } else { ra }
+            }
+        }
+        let label_at = if top == a { r0 + 1 } else { r1 - 1 }
+        let inner = (r1 - r0 - 1).to_u64()
+        let whole = inner <= budget
+        if whole { budget -= inner }
+        let prev = top
+        let chain: Vec<u32> = [top]
+        for r in r0 + 1..r1 {
+            let is_label = has_label && r == label_at
+            if !whole && !is_label { continue }
+            let id = items.len().to_u32()
+            if is_label {
+                label_item[i] = id
+                items.push(Item { slot: lw + 16.0, w: lw, h: lh, tall: lh, rank: r, strip, x: 0.0, solid: false })
+            } else {
+                items.push(Item { slot: 16.0, w: 0.0, h: 0.0, tall: 0.0, rank: r, strip, x: 0.0, solid: false })
+            }
+            join(mut hops, mut line_hops[i], items, prev, id, mut beside)
+            prev = id
+            chain.push(id)
+        }
+        chain.push(low)
+        if chain.len() > 2 { chains.push(chain) }
+        join(mut hops, mut line_hops[i], items, prev, low, mut beside)
+    }
+
+    // Strips across the page. Each is as wide as its widest row.
+    let n = items.len()
+    let rows: Vec<Vec<u32>> = []
+    for _ in 0..rows_n { rows.push([]) }
+    for i in 0..n { rows[items[i].rank.to_u64()].push(i.to_u32()) }
+    let strip_w: Vec<f64> = Vec.filled(nc + 1, 0.0)
+    let row_w: Vec<f64> = Vec.filled(nc + 1, 0.0)
+    for row in rows {
+        for id in row { row_w[items[id.to_u64()].strip.to_u64()] += items[id.to_u64()].slot }
+        for id in row {
+            let s = items[id.to_u64()].strip.to_u64()
+            strip_w[s] = fmax(strip_w[s], row_w[s])
+            row_w[s] = 0.0
+        }
+    }
+    let pads: Vec<Pads> = []
+    for c in clusters { pads.push(cluster_pads(c, dir)) }
+    let span: Vec<f64> = Vec.filled(nc, 0.0)
+    for k in 0..nc {
+        let c = outer_first[nc - 1 - k].to_u64()
+        let need = pads[c].start + pads[c].end + strip_w[c + 1]
+        for ch in children[c] { need += span[ch.to_u64()] + 8.0 }
+        if need < pads[c].min_w {
+            strip_w[c + 1] += pads[c].min_w - need
+            need = pads[c].min_w
+        }
+        span[c] = need
+    }
+    let left: Vec<f64> = Vec.filled(nc, 0.0)
+    let strip_lo: Vec<f64> = Vec.filled(nc + 1, 0.0)
+    let strip_hi: Vec<f64> = Vec.filled(nc + 1, 0.0)
+    strip_hi[0] = strip_w[0]
+    let across = strip_w[0]
+    for c in lanes { left[c.to_u64()] = across; across += span[c.to_u64()] }
+    for c in outer_first {
+        let u = c.to_u64()
+        let x = left[u] + pads[u].start
+        strip_lo[u + 1] = x
+        x += strip_w[u + 1]
+        strip_hi[u + 1] = x
+        for ch in children[u] {
+            x += 4.0
+            left[ch.to_u64()] = x
+            x += span[ch.to_u64()] + 4.0
+        }
+    }
+
+    let up: Vec<Vec<u32>> = []
+    let down: Vec<Vec<u32>> = []
+    for _ in 0..n { up.push([]); down.push([]) }
+    for h in hops {
+        if h.a == NO_U32 || h.b == NO_U32 { continue }
+        down[h.a.to_u64()].push(h.b)
+        up[h.b.to_u64()].push(h.a)
+    }
+    rows = order_rows(move rows, items, strip_lo, up, down)
+    align_rows(rows, mut items, strip_lo, strip_hi, up, down)
+    straighten_runs(chains, mut items, rows, strip_lo, strip_hi)
+
+    for pair in to_border {
+        let (id, c) = pair
+        let h = hops[id.to_u64()]
+        let own = if h.a == NO_U32 { h.b } else { h.a }
+        let x = items[own.to_u64()].x
+        let lo = left[c.to_u64()]
+        let hi = lo + span[c.to_u64()]
+        let edge_x = if x - lo < hi - x { lo } else { hi }
+        if h.a == NO_U32 { hops[id.to_u64()].xa = edge_x } else { hops[id.to_u64()].xb = edge_x }
+    }
+    for i in 0..hops.len() {
+        // Lines beside the lanes were numbered from one in the unused end.
+        if hops[i].a == NO_U32 && hops[i].xa < 0.0 { hops[i].xa = across + 6.0 - hops[i].xa }
+        if hops[i].b == NO_U32 && hops[i].xb < 0.0 { hops[i].xb = across + 6.0 - hops[i].xb }
+    }
+    let held: Vec<bool> = Vec.filled(n, false)
+    set_ports(mut hops, items, true, held)
+    set_ports(mut hops, items, false, held)
+    let looped: Vec<bool> = Vec.filled(n, false)
+    for i in 0..nodes.len() { looped[i] = !loops[i].is_empty() }
+    let taken: Vec<Vec<Band>> = []
+    for _ in rows { taken.push([]) }
+    let used: Vec<u8> = Vec.filled(n, 0u8)
+    // Lines still to be spread keep away from those already turned, whose clear way was checked.
+    turn_hops(mut hops, items, rows, looped, .Leaves, mut taken, mut used)
+    for h in hops { if h.turn == .Leaves && h.b != NO_U32 { held[h.b.to_u64()] = true } }
+    let none_held: Vec<bool> = Vec.filled(n, false)
+    set_ports(mut hops, items, true, none_held)
+    turn_hops(mut hops, items, rows, looped, .Enters, mut taken, mut used)
+    set_ports(mut hops, items, false, held)
+    straighten_hops(mut hops, items)
+
+    // Room before and after each row for the borders of clusters that start or end there.
+    let row_first: Vec<u32> = Vec.filled(nc, NO_U32)
+    let row_last: Vec<u32> = Vec.filled(nc, 0u32)
+    for i in 0..n {
+        let s = items[i].strip
+        if s == 0 { continue }
+        let u = (s - 1).to_u64()
+        if items[i].rank < row_first[u] { row_first[u] = items[i].rank }
+        if items[i].rank > row_last[u] { row_last[u] = items[i].rank }
+    }
+    let need_before: Vec<f64> = Vec.filled(nc, 0.0)
+    let need_after: Vec<f64> = Vec.filled(nc, 0.0)
+    let before: Vec<f64> = Vec.filled(rows_n + 1, 0.0)
+    let after: Vec<f64> = Vec.filled(rows_n + 1, 0.0)
+    for k in 0..nc {
+        let c = outer_first[nc - 1 - k].to_u64()
+        for ch in children[c] {
+            let v = ch.to_u64()
+            if row_first[v] < row_first[c] { row_first[c] = row_first[v] }
+            if row_last[v] > row_last[c] { row_last[c] = row_last[v] }
+        }
+        for ch in children[c] {
+            let v = ch.to_u64()
+            if row_first[v] == row_first[c] { need_before[c] = fmax(need_before[c], need_before[v]) }
+            if row_last[v] == row_last[c] { need_after[c] = fmax(need_after[c], need_after[v]) }
+        }
+        need_before[c] += pads[c].before
+        need_after[c] += pads[c].after
+        let r0 = row_first[c].to_u64()
+        let r1 = row_last[c].to_u64()
+        before[r0] = fmax(before[r0], need_before[c])
+        after[r1] = fmax(after[r1], need_after[c])
+    }
+
+    // Rows down the page.
+    let in_gap: Vec<Vec<u32>> = []
+    for _ in 0..rows_n + 1 { in_gap.push([]) }
+    for i in 0..hops.len() { in_gap[hops[i].gap.to_u64()].push(i.to_u32()) }
+    let row_y: Vec<f64> = []
+    let track_y: Vec<f64> = []
+    let y = 0.0
+    let least = if labelled { options.rank_gap / 2.0 } else { options.rank_gap }
+    for g in 0..rows_n + 1 {
+        if g > 0 { y += after[g - 1] }
+        let used = assign_tracks(mut hops, in_gap[g])
+        let end = g == 0 || g == rows_n
+        let zone = if end { 20.0 } else { least }
+        if used > 0 { zone = fmax(zone, 32.0 + TRACK * (used - 1).to_f64()) }
+        track_y.push(y + if used > 0 { (zone - 4.0 - TRACK * (used - 1).to_f64()) / 2.0 } else { 0.0 })
+        y += zone
+        if g == rows_n { break }
+        y += before[g]
+        let tall = 0.0
+        for id in rows[g] { tall = fmax(tall, items[id.to_u64()].tall) }
+        row_y.push(y + tall / 2.0)
+        y += tall
+    }
+    let along = y
+
+    let boxes: Vec<Rect> = []
+    for it in items {
+        boxes.push(Rect { x: it.x - it.w / 2.0, y: row_y[it.rank.to_u64()] - it.h / 2.0, w: it.w, h: it.h })
+    }
+    let frames: Vec<Rect> = Vec.filled(nc, Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let ends: Vec<Band> = Vec.filled(nc, Band { lo: 1.0e18, hi: -1.0e18 })
+    for i in 0..n {
+        if items[i].strip == 0 { continue }
+        let u = (items[i].strip - 1).to_u64()
+        let half = items[i].tall / 2.0
+        let mid = row_y[items[i].rank.to_u64()]
+        ends[u] = Band { lo: fmin(ends[u].lo, mid - half), hi: fmax(ends[u].hi, mid + half) }
+    }
+    for k in 0..nc {
+        let c = outer_first[nc - 1 - k].to_u64()
+        let lo = ends[c].lo - pads[c].before
+        let hi = fmax(ends[c].hi + pads[c].after, lo + pads[c].min_len)
+        ends[c] = Band { lo, hi }
+        if clusters[c].parent is .Some(p) {
+            let u = p.to_u64()
+            ends[u] = Band { lo: fmin(ends[u].lo, lo), hi: fmax(ends[u].hi, hi) }
+            along = fmax(along, hi + 12.0)
+        }
+    }
+    for c in 0..nc {
+        frames[c] = if clusters[c].parent is .None { Rect { x: left[c], y: 0.0, w: span[c], h: along } }
+            else { Rect { x: left[c], y: ends[c].lo, w: span[c], h: ends[c].hi - ends[c].lo } }
+    }
+
+    let out: Vec<EdgeLayout> = []
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let pts: Vec<Point> = []
+        let label = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        if label_item[i] != NO_U32 { label = boxes[label_item[i].to_u64()] }
+        for id in line_hops[i] {
+            let h = hops[id.to_u64()]
+            let ty = track_y[h.gap.to_u64()] + TRACK * h.track.to_f64()
+            if h.turn == .Leaves {
+                let it = items[h.a.to_u64()]
+                let side = if h.xb > it.x { it.x + it.w / 2.0 } else { it.x - it.w / 2.0 }
+                let mid = row_y[it.rank.to_u64()]
+                pts.push(Point { x: side, y: mid })
+                pts.push(Point { x: h.xb, y: mid })
+                if h.b != NO_U32 { pts.push(Point { x: h.xb, y: boxes[h.b.to_u64()].y }) }
+                continue
+            }
+            if h.turn == .Enters {
+                let it = items[h.b.to_u64()]
+                let mid = row_y[it.rank.to_u64()]
+                if h.a != NO_U32 { let r = boxes[h.a.to_u64()]; pts.push(Point { x: h.xa, y: r.y + r.h }) }
+                pts.push(Point { x: h.xa, y: mid })
+                pts.push(Point { x: if h.xa > it.x { it.x + it.w / 2.0 } else { it.x - it.w / 2.0 }, y: mid })
+                continue
+            }
+            if h.a != NO_U32 {
+                let r = boxes[h.a.to_u64()]
+                pts.push(Point { x: h.xa, y: r.y + r.h })
+            }
+            pts.push(Point { x: h.xa, y: ty })
+            pts.push(Point { x: h.xb, y: ty })
+            if h.b != NO_U32 { pts.push(Point { x: h.xb, y: boxes[h.b.to_u64()].y }) }
+        }
+        pts = corners_only(pts)
+        let a = tail[i]
+        let b = head[i]
+        if a != NO_U32 && b != NO_U32 && a != b && items[a.to_u64()].rank > items[b.to_u64()].rank { pts = reversed_points(pts) }
+        if a != NO_U32 && b != NO_U32 && a != b {
+            if e.to is .Cluster(c) {
+                let cut = reversed_points(leave_box(reversed_points(pts), frames[c.to_u64()]))
+                if keeps_label(cut, label) { pts = cut }
+            }
+            if e.from is .Cluster(c) {
+                let cut = leave_box(pts, frames[c.to_u64()])
+                // Neighbouring lanes share a border, which leaves nothing to draw between them.
+                if path_length(cut) < 24.0 || cut[0] == pts[0] { cut = lead_in(pts) }
+                if keeps_label(cut, label) { pts = cut }
+            }
+        } else if e.from is .Cluster(c) && a == NO_U32 && b != NO_U32 {
+            pts = reversed_points(until_border(reversed_points(pts), frames[c.to_u64()]))
+        } else if e.to is .Cluster(c) && a != NO_U32 {
+            pts = until_border(pts, frames[c.to_u64()])
+        }
+        if a == NO_U32 && b == NO_U32 {
+            if e.from is .Cluster(c) {
+                let r = frames[c.to_u64()]
+                let x = r.x + r.w
+                let mid = r.y + r.h - 14.0
+                let deep = fmin(10.0, r.w / 4.0)
+                pts = [Point { x, y: mid - 6.0 }, Point { x: x - deep, y: mid - 6.0 }, Point { x: x - deep, y: mid + 6.0 }, Point { x, y: mid + 6.0 }]
+            }
+        }
+        out.push(EdgeLayout { points: pts, label, curved: false })
+    }
+    for i in 0..nodes.len() {
+        let r = boxes[i]
+        for s in loops[i] {
+            let x = r.x + r.w
+            let mid = r.y + r.h / 2.0
+            let e = edges[s.edge.to_u64()]
+            let lw = if vert { e.label_width } else { e.label_height }
+            let lh = if vert { e.label_height } else { e.label_width }
+            out[s.edge.to_u64()] = EdgeLayout {
+                points: [Point { x, y: mid + s.y0 }, Point { x: x + s.reach, y: mid + s.y0 }, Point { x: x + s.reach, y: mid + s.y1 }, Point { x, y: mid + s.y1 }]
+                label: if lw > 0.0 && lh > 0.0 { Rect { x: x + s.reach + 4.0, y: mid + s.label_y - lh / 2.0, w: lw, h: lh } } else { Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+                curved: false
+            }
+        }
+    }
+
+    if beside > 0 { across += 12.0 + 6.0 * umin(beside, 40).to_f64() }
+    let done = Layout { nodes: [], clusters: [], edges: [], width: if vert { across } else { along }, height: if vert { along } else { across } }
+    for i in 0..nodes.len() { done.nodes.push(turn_rect(boxes[i], dir, along)) }
+    for r in frames { done.clusters.push(turn_rect(r, dir, along)) }
+    for e in out {
+        let pts: Vec<Point> = []
+        for p in e.points {
+            let r = turn_rect(Rect { x: p.x, y: p.y, w: 0.0, h: 0.0 }, dir, along)
+            pts.push(Point { x: r.x, y: r.y })
+        }
+        done.edges.push(EdgeLayout { points: pts, label: turn_rect(e.label, dir, along), curved: false })
+    }
+    done
+}
+
+priv fn turn_rect(r: Rect, dir: Direction, along: f64) -> Rect {
+    if r.w == 0.0 && r.h == 0.0 && r.x == 0.0 && r.y == 0.0 { return r }
+    match dir {
+        .Down => r,
+        .Up => Rect { x: r.x, y: along - r.y - r.h, w: r.w, h: r.h },
+        .Right => Rect { x: r.y, y: r.x, w: r.h, h: r.w },
+        .Left => Rect { x: along - r.y - r.h, y: r.x, w: r.h, h: r.w },
+    }
+}
+
+/// Connect two items: straight through the gap when they are in neighbouring rows, or else out to
+/// the side of the lanes and back.
+priv fn join(mut hops: Vec<Hop>, mut own: Vec<u32>, items: [Item], a: u32, b: u32, mut beside: u64) {
+    let r0 = items[a.to_u64()].rank
+    let r1 = items[b.to_u64()].rank
+    own.push(hops.len().to_u32())
+    if r1 == r0 + 1 {
+        hops.push(Hop { gap: r1, a, b, xa: 0.0, xb: 0.0, track: 0, turn: .No })
+        return
+    }
+    let side = -6.0 * ((beside % 40) + 1).to_f64()
+    beside += 1
+    hops.push(Hop { gap: r0 + 1, a, b: NO_U32, xa: 0.0, xb: side, track: 0, turn: .No })
+    own.push(hops.len().to_u32())
+    hops.push(Hop { gap: r1, a: NO_U32, b, xa: side, xb: 0.0, track: 0, turn: .No })
+}
+
+/// Whether a line still runs through the middle of its label.
+priv fn keeps_label(pts: [Point], label: Rect) -> bool {
+    if label.w <= 0.0 { return true }
+    let x = label.x + label.w / 2.0
+    let y = label.y + label.h / 2.0
+    for i in 1..pts.len() {
+        let p = pts[i - 1]
+        let q = pts[i]
+        if x >= fmin(p.x, q.x) - 0.5 && x <= fmax(p.x, q.x) + 0.5 && y >= fmin(p.y, q.y) - 0.5 && y <= fmax(p.y, q.y) + 0.5 { return true }
+    }
+    false
+}
+
+/// Keep a line that starts inside a box up to where it first reaches the border.
+priv fn until_border(pts: [Point], r: Rect) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for i in 0..pts.len() {
+        let q = pts[i]
+        let x = fmax(r.x, fmin(q.x, r.x + r.w))
+        let y = fmax(r.y, fmin(q.y, r.y + r.h))
+        out.push(Point { x, y })
+        if i > 0 && (x != q.x || y != q.y) { break }
+    }
+    corners_only(out)
+}
+
+/// The last stretch of a line, long enough to show its arrow.
+priv fn lead_in(pts: [Point]) -> Vec<Point> {
+    let n = pts.len()
+    if n < 2 { return pts.to_vec() }
+    let end = pts[n - 1]
+    let p = pts[n - 2]
+    let far = std.f64.abs(end.x - p.x) + std.f64.abs(end.y - p.y)
+    let t = if far > 28.0 { 28.0 / far } else { 1.0 }
+    [Point { x: end.x + (p.x - end.x) * t, y: end.y + (p.y - end.y) * t }, end]
+}

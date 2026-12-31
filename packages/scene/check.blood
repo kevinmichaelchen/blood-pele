@@ -103,7 +103,10 @@ priv fn check_edge(e: Group, pts: Vec<Pt>, placed: Vec<Placed>, mut faults: Vec<
             if p.id != id { continue }
             found = true
             // Node shapes such as diamonds lie inside their bounds, so allow half the smaller side.
-            let room = HEAD + if p.role == .Node { std.f64.min(p.bounds.w, p.bounds.h) / 2.0 } else { 0.0 }
+            // Containers that share a border need room for an arrow between them, so a line may
+            // start a little way inside one.
+            let room = HEAD + if p.role == .Node { std.f64.min(p.bounds.w, p.bounds.h) / 2.0 }
+                else if name == "start" && p.bounds.contains(end.x, end.y) { 20.0 } else { 0.0 }
             if border_gap(end, p.bounds) > room { faults.push("edge ${e.id} does not $name at $id") }
         }
         if !found && !id.is_empty() { faults.push("edge ${e.id} names a missing $name: $id") }

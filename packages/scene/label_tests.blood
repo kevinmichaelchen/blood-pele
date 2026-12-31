@@ -173,6 +173,14 @@ test "overlong words break between grapheme clusters and never inside emoji" {
     assert wide.lines.len() == 1 && wide.lines[0].width > 2.0
 }
 
+test "a word stays with the bracket that opens it" {
+    let font = Font {}
+    let w = TableMeasure {}.width("(parenthesised)", font) + 1.0
+    let l = lay("one two (parenthesised) end", .Some(w))
+    let whole = for line in l.lines { if line.text == "(parenthesised)" { break true } } else { false }
+    assert whole
+}
+
 test "CJK breaks between characters without bad starts or orphans" {
     let text = "主人读草稿后采纳（成为新版本）"
     let l = lay(text, .Some(200.0))

@@ -27,7 +27,7 @@ flowchart LR
 
 - **Scene:** a plain list of shapes, text and groups. Each type builds one, so SVG output and checks are written once. The fork plan made this optional, because Pele's renderers already worked without it. Starting fresh, it costs nothing extra.
 - **Checker:** finds edges through boxes, edges that miss their target, overlapping boxes, text that overflows, and anything outside the drawing. It runs in tests and with `--check`.
-- **Layered layout:** a separate package that takes box sizes and arrows and returns positions. Flowchart, class, state and entity diagrams share it.
+- **Layered layout:** a separate package that takes box sizes and arrows and returns positions. Flowchart, class, state and entity diagrams share it. It also lays out lanes, where every lane follows the same steps.
 - **Measuring:** a trait. A built-in width table is the default. Blood does not let a trait like this call out to JavaScript, so a browser will measure the characters in the text first and pass their widths in as data. How far that differs from real text, because of kerning, is not tested yet.
 - **One package per type,** so types can be built and tested separately.
 
@@ -70,7 +70,7 @@ Building it needs LLVM's `clang` and `wasm-ld`, because Apple's `clang` cannot t
 2. **Layered layout and sequence diagrams.** The two hardest and most used parts. *Done.*
 3. **Styled text in labels:** bold, italic, HTML tags and entities such as `&lt;`. Shared by every type. *Done.*
 4. **Flowchart, state, class and entity diagrams.** *Done.*
-5. **The remaining types,** simplest first (done: packet, radar, quadrant, XY chart, Gantt, timeline, journey, mindmap, kanban, tree view, ishikawa, info, git graph, sankey, treemap, venn, railroad, Wardley, Cynefin, event modeling), following [parity.md](parity.md).
+5. **The remaining types,** simplest first (done: packet, radar, quadrant, XY chart, Gantt, timeline, journey, mindmap, kanban, tree view, ishikawa, info, git graph, sankey, treemap, venn, railroad, Wardley, Cynefin, event modeling, use case, agentflow, swimlane), following [parity.md](parity.md).
 6. **Browser viewer,** designed around the seven zoom bugs.
 7. **PNG and extras:** folding, square corners, custom layouts.
 

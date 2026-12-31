@@ -118,6 +118,44 @@ test "lanes run across and down with nodes inside their own lanes" {
     }
 }
 
+priv fn mid(r: scene.Rect) -> f64 { r.x + r.w / 2.0 }
+
+test "a step sits at the same place along the flow whatever lane it is in" {
+    let s = drawn_table("swimlane-beta LR\n  subgraph One\n    a[Ask]\n    d[Done]\n  end\n  subgraph Two\n    b[Check]\n    c[Reply]\n  end\n  subgraph Three\n    e[Log]\n  end\n  a --> b\n  b --> c\n  b --> e\n  c --> d\n")?
+    assert scene.check(s).is_empty()
+    assert mid(rect_of(s, "a")) < mid(rect_of(s, "b"))
+    assert mid(rect_of(s, "b")) < mid(rect_of(s, "c"))
+    assert std.f64.abs(mid(rect_of(s, "c")) - mid(rect_of(s, "e"))) < 0.5
+    assert mid(rect_of(s, "c")) < mid(rect_of(s, "d"))
+}
+
+test "an arrow between neighbouring lanes is long enough to see" {
+    let s = drawn_table("swimlane-beta TB\n  subgraph One\n    a[Ask]\n  end\n  subgraph Two\n    b[Check]\n  end\n  One --> Two\n")?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 1
+    assert scene.to_svg(s).contains("<path d=\"M")
+}
+
+test "lane titles stay at the top when the flow runs upwards" {
+    let s = drawn_table("swimlane-beta BT\n  subgraph One\n    a[Ask]\n    b[Check]\n  end\n  a --> b\n")?
+    let lane = rect_of(s, "One")
+    let a = rect_of(s, "a")
+    let b = rect_of(s, "b")
+    assert b.y < a.y
+    assert b.y - lane.y > lane.y + lane.h - a.y - a.h
+}
+
+test "groups inside a lane keep other steps out" {
+    for dir in ["LR", "RL", "TB", "BT"] {
+        let s = drawn_table("swimlane-beta ${dir}\n  subgraph Shop\n    a[Take]\n    subgraph Kitchen\n      b[Cook]\n      c[Plate]\n    end\n    z[Clean]\n  end\n  subgraph Rider\n    d[Ride]\n  end\n  a --> b --> c --> d\n  c --> z\n  d -->|late| a\n  a --> Kitchen\n  b -->|again| b\n")?
+        assert scene.check(s).is_empty()
+        let kitchen = rect_of(s, "Kitchen")
+        assert inside(kitchen, rect_of(s, "Shop"))
+        assert inside(rect_of(s, "b"), kitchen) && inside(rect_of(s, "c"), kitchen)
+        assert !inside(rect_of(s, "a"), kitchen) && !inside(rect_of(s, "z"), kitchen)
+    }
+}
+
 test "nodes outside lanes join one unnamed lane" {
     let s = drawn_table("swimlane-beta LR\n  A[One] --> B[Two]\n")?
     assert scene.check(s).is_empty()
