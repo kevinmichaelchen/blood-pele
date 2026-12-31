@@ -105,7 +105,7 @@ pub fn shape_size(shape: Shape, tw: f64, th: f64) -> ShapeSize {
         .Subproc => ShapeSize { w: tw + 2.0 * px + 16.0, h, dy: 0.0 },
         .Cyl => {
             let w = maxf(tw + 2.0 * px, 56.0)
-            let ry = minf(12.0, maxf(6.0, w / 14.0))
+            let ry = cyl_cap(w)
             ShapeSize { w, h: th + 2.0 * py + 2.0 * ry, dy: ry / 2.0 }
         }
         .Circle => {
@@ -144,7 +144,7 @@ pub fn shape_size(shape: Shape, tw: f64, th: f64) -> ShapeSize {
         }
         .LinCyl => {
             let w = maxf(tw + 2.0 * px, 56.0)
-            let ry = minf(12.0, maxf(6.0, w / 14.0))
+            let ry = cyl_cap(w)
             ShapeSize { w, h: th + 2.0 * py + 2.0 * ry + 8.0, dy: ry / 2.0 + 4.0 }
         }
         .CurvTrap => ShapeSize { w: tw + 2.0 * px + h * 0.6, h, dy: 0.0 },
@@ -213,20 +213,15 @@ priv fn rounded_points(r: scene.Rect, rad: f64) -> Vec<P> {
     out
 }
 
+/// How far a document's wavy edge rises and falls.
+priv const WAVE: f64 = 5.0
+
 fn wave_poly(r: scene.Rect) -> Vec<P> {
-    let x = r.x
-    let y = r.y
-    let w = r.w
-    let h = r.h
-    let bottom = y + h - 10.0
-    let out: Vec<P> = []
-    out.push(pt(x, y))
-    out.push(pt(x + w, y))
-    for k in 0..=8 {
-        let t = k.to_f64() / 8.0
-        let px = x + w - w * t
-        let py = bottom - 7.0 * std.f64.sin(t * std.f64.PI * 2.0)
-        out.push(pt(px, py))
+    let base = r.y + r.h - WAVE
+    let out: Vec<P> = [pt(r.x, r.y), pt(r.x + r.w, r.y)]
+    for k in 0..=16 {
+        let t = k.to_f64() / 16.0
+        out.push(pt(r.x + r.w * (1.0 - t), base - WAVE * std.f64.sin(t * std.f64.TAU)))
     }
     out
 }
@@ -260,18 +255,22 @@ priv fn outline_simple(shape: Shape, r: scene.Rect) -> Vec<P> {
         .Fork => rounded_points(r, 2.0),
         .Datastore | .TagRect => rounded_points(r, 4.0),
         .Text => [pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h)],
-        .Subproc | .LinRect | .LinDoc => rounded_points(r, 4.0),
+        .Subproc | .LinRect => rounded_points(r, 4.0),
         .Folder => folder_outline(r),
         .Bucket => bucket_outline(r),
         .Console | .Browser => rounded_points(r, 4.0),
         .Person => rounded_points(r, 4.0),
-        .Cyl => cyl_outline(r, 0.0),
-        .LinCyl => cyl_outline(r, 8.0),
+        .Cyl => cyl_outline(r),
+        .LinCyl => cyl_outline(r),
         .HCyl => hcyl_outline(r),
         .Delay => delay_outline(r),
-        .Doc | .TagDoc => wave_poly(r),
+        .Doc | .TagDoc | .LinDoc => wave_poly(r),
         .Flag => flag_outline(r),
-        .Docs | .StRect => rounded_points(scene.Rect { x: x + 4.0, y: y + 4.0, w: w - 8.0, h: h - 8.0 }, 4.0),
+        .Docs | .StRect => [
+            pt(x, y + 8.0), pt(x + 4.0, y + 8.0), pt(x + 4.0, y + 4.0), pt(x + 8.0, y + 4.0), pt(x + 8.0, y),
+            pt(x + w, y), pt(x + w, y + h - 8.0), pt(x + w - 4.0, y + h - 8.0), pt(x + w - 4.0, y + h - 4.0),
+            pt(x + w - 8.0, y + h - 4.0), pt(x + w - 8.0, y + h), pt(x, y + h),
+        ],
         .NotchRect => points(r, [
             pt(10.0 / w, 0.0), pt(1.0, 0.0), pt(1.0, 1.0), pt(0.0, 1.0), pt(0.0, 10.0 / h),
         ]),
@@ -293,29 +292,22 @@ priv fn folder_outline(r: scene.Rect) -> Vec<P> {
      pt(r.x + r.w, r.y + r.h), pt(r.x, r.y + r.h)]
 }
 
-priv fn cyl_outline(r: scene.Rect, extra: f64) -> Vec<P> {
-    let ry = minf(12.0, maxf(6.0, r.w / 14.0))
-    let top = r.y
+priv fn cyl_outline(r: scene.Rect) -> Vec<P> {
+    let ry = cyl_cap(r.w)
     let out: Vec<P> = []
-    let cx = r.x + r.w / 2.0
-    // Top cap: right to left over the upper half ellipse, then sides and bottom cap.
-    for k in 0..=10 {
-        let t = k.to_f64() / 10.0
-        let a = std.f64.PI * t
-        let (sn, cs) = std.f64.sin_cos(a)
-        out.push(pt(r.x + r.w - r.w * t, r.y + ry - sn * ry))
-        let _ = (sn, cs, cx, top)
+    for k in 0..=12 {
+        let (sn, cs) = std.f64.sin_cos(std.f64.PI * k.to_f64() / 12.0)
+        out.push(pt(r.x + r.w / 2.0 * (1.0 + cs), r.y + ry - sn * ry))
     }
-    out.push(pt(r.x, r.y + r.h - ry - extra));
-    for k in 0..=10 {
-        let t = k.to_f64() / 10.0
-        let a = std.f64.PI * t
-        let (sn, _cs) = std.f64.sin_cos(a)
-        out.push(pt(r.x + r.w * t, r.y + r.h - ry + sn * ry))
+    for k in 0..=12 {
+        let (sn, cs) = std.f64.sin_cos(std.f64.PI * k.to_f64() / 12.0)
+        out.push(pt(r.x + r.w / 2.0 * (1.0 - cs), r.y + r.h - ry + sn * ry))
     }
-    out.push(pt(r.x + r.w, r.y + ry));
     out
 }
+
+/// Half the height of a cylinder's rim.
+priv fn cyl_cap(w: f64) -> f64 { minf(12.0, maxf(6.0, w / 14.0)) }
 
 priv fn hcyl_outline(r: scene.Rect) -> Vec<P> {
     let rx = minf(12.0, r.h / 4.0)
@@ -475,15 +467,11 @@ priv fn outline_slant(shape: Shape, r: scene.Rect) -> Vec<P> {
         }
         .BowRect => {
             let k = h * 0.2
-            let out: Vec<P> = []
-            out.push(pt(x + k, y))
-            out.push(pt(x + w - k, y))
-            let cx = x + w - k
             let cy = y + h / 2.0
-            for i in 1..=8 {
-                let a = -std.f64.PI / 2.0 + i.to_f64() / 8.0 * std.f64.PI
-                let (sn, cs) = std.f64.sin_cos(a)
-                out.push(pt(cx + cs * k, cy + sn * (h / 2.0)))
+            let out: Vec<P> = [pt(x + k, y)]
+            for i in 0..=8 {
+                let (sn, cs) = std.f64.sin_cos(i.to_f64() / 8.0 * std.f64.PI)
+                out.push(pt(x + w - sn * k, cy - cs * (h / 2.0)))
             }
             out.push(pt(x + k, y + h))
             let cx2 = x + k
@@ -551,6 +539,87 @@ priv fn brace_path(r: scene.Rect, side: f64) -> scene.Geom {
     .Path { segs }
 }
 
+/// A document outline: the bottom edge is one smooth wave.
+priv fn wave_path(r: scene.Rect) -> scene.Geom {
+    let base = r.y + r.h - WAVE
+    let mid = r.x + r.w / 2.0
+    // A cubic with both controls at 4/3 of the height peaks exactly at that height.
+    let k = WAVE * 4.0 / 3.0
+    let q = r.w / 6.0
+    let segs: Vec<scene.Seg> = [
+        .Move { x: r.x, y: r.y },
+        .Line { x: r.x + r.w, y: r.y },
+        .Line { x: r.x + r.w, y: base },
+        .Cubic { ax: r.x + r.w - q, ay: base - k, bx: mid + q, by: base - k, x: mid, y: base },
+        .Cubic { ax: mid - q, ay: base + k, bx: r.x + q, by: base + k, x: r.x, y: base },
+        .Close,
+    ]
+    .Path { segs }
+}
+
+/// Real arcs for shapes whose outline polygon is only an approximation.
+priv fn round_path(shape: Shape, r: scene.Rect) -> Option<scene.Geom> {
+    let right = r.x + r.w
+    let bottom = r.y + r.h
+    let half = r.h / 2.0
+    let segs: Vec<scene.Seg> = []
+    match shape {
+        .Doc | .TagDoc | .LinDoc => return .Some(wave_path(r)),
+        .Cyl | .LinCyl => {
+            let ry = cyl_cap(r.w)
+            segs = [
+                .Move { x: r.x, y: r.y + ry },
+                .Arc { rx: r.w / 2.0, ry, large: false, sweep: true, x: right, y: r.y + ry },
+                .Line { x: right, y: bottom - ry },
+                .Arc { rx: r.w / 2.0, ry, large: false, sweep: true, x: r.x, y: bottom - ry },
+                .Close,
+            ]
+        }
+        .HCyl => {
+            let rx = minf(12.0, r.h / 4.0)
+            segs = [
+                .Move { x: r.x + rx, y: r.y },
+                .Line { x: right - rx, y: r.y },
+                .Arc { rx, ry: half, large: false, sweep: true, x: right - rx, y: bottom },
+                .Line { x: r.x + rx, y: bottom },
+                .Arc { rx, ry: half, large: false, sweep: true, x: r.x + rx, y: r.y },
+                .Close,
+            ]
+        }
+        .Delay => segs = [
+            .Move { x: r.x, y: r.y },
+            .Line { x: right - half, y: r.y },
+            .Arc { rx: half, ry: half, large: false, sweep: true, x: right - half, y: bottom },
+            .Line { x: r.x, y: bottom },
+            .Close,
+        ],
+        .CurvTrap => {
+            let k = r.h * 0.3
+            segs = [
+                .Move { x: r.x + k, y: r.y },
+                .Line { x: right - k, y: r.y },
+                .Arc { rx: k, ry: half, large: false, sweep: true, x: right - k, y: bottom },
+                .Line { x: r.x + k, y: bottom },
+                .Line { x: r.x, y: r.y + half },
+                .Close,
+            ]
+        }
+        .BowRect => {
+            let k = r.h * 0.2
+            segs = [
+                .Move { x: r.x + k, y: r.y },
+                .Line { x: right, y: r.y },
+                .Arc { rx: k, ry: half, large: false, sweep: false, x: right, y: bottom },
+                .Line { x: r.x + k, y: bottom },
+                .Arc { rx: k, ry: half, large: false, sweep: true, x: r.x + k, y: r.y },
+                .Close,
+            ]
+        }
+        _ => return .None,
+    }
+    .Some(.Path { segs })
+}
+
 pub fn draw_shape(mut s: scene.Scene, shape: Shape, r: scene.Rect, fill: scene.Paint, stroke: scene.Paint, width: f64, dash: scene.Dash) {
     let x = r.x
     let y = r.y
@@ -558,12 +627,17 @@ pub fn draw_shape(mut s: scene.Scene, shape: Shape, r: scene.Rect, fill: scene.P
     let h = r.h
     match shape {
         .Text => return,
+        .Datastore => {
+            push_shape(mut s, .Box { rect: r, radius: 0.0 }, fill, .None, width, dash)
+            draw_shape_details(mut s, shape, r, stroke, width, dash)
+            return
+        }
         .Docs => {
             for i in 0..3 {
                 let dx = (1.0 - i.to_f64()) * 4.0
                 let dy = (i.to_f64() - 1.0) * 4.0
                 let sub = scene.Rect { x: x + 4.0 + dx, y: y + 4.0 + dy, w: w - 8.0, h: h - 8.0 }
-                push_shape(mut s, path_geom(wave_poly(sub)), fill, stroke, width, dash)
+                push_shape(mut s, wave_path(sub), fill, stroke, width, dash)
             }
             return
         }
@@ -571,7 +645,7 @@ pub fn draw_shape(mut s: scene.Scene, shape: Shape, r: scene.Rect, fill: scene.P
             for i in 0..3 {
                 let dx = (2.0 - i.to_f64()) * 4.0
                 let dy = i.to_f64() * 4.0
-                let sub = scene.Rect { x: x + 4.0 + dx, y: y + 4.0 + dy, w: w - 8.0, h: h - 8.0 }
+                let sub = scene.Rect { x: x + dx, y: y + dy, w: w - 8.0, h: h - 8.0 }
                 push_shape(mut s, .Box { rect: sub, radius: 4.0 }, fill, stroke, width, dash)
             }
             return
@@ -626,8 +700,7 @@ pub fn draw_shape(mut s: scene.Scene, shape: Shape, r: scene.Rect, fill: scene.P
         }
         _ => {}
     }
-    let pts = shape_outline(shape, r)
-    push_shape(mut s, path_geom(pts), fill, stroke, width, dash)
+    push_shape(mut s, round_path(shape, r) ?? path_geom(shape_outline(shape, r)), fill, stroke, width, dash)
     draw_shape_details(mut s, shape, r, stroke, width, dash);
 }
 
@@ -645,7 +718,7 @@ priv fn draw_shape_details(mut s: scene.Scene, shape: Shape, r: scene.Rect, stro
             push_shape(mut s, p2, .None, stroke, width, dash)
         }
         .Cyl => {
-            let ry = minf(12.0, maxf(6.0, w / 14.0))
+            let ry = cyl_cap(w)
             let pts2: Vec<P> = []
             for k in 0..=10 {
                 let a = std.f64.PI * k.to_f64() / 10.0
@@ -655,7 +728,7 @@ priv fn draw_shape_details(mut s: scene.Scene, shape: Shape, r: scene.Rect, stro
             push_shape(mut s, line_path(pts2), .None, stroke, width, dash)
         }
         .LinCyl => {
-            let ry = minf(12.0, maxf(6.0, w / 14.0))
+            let ry = cyl_cap(w)
             for off in [0.0f64, 8.0f64] {
                 let pts2: Vec<P> = []
                 for k in 0..=10 {
@@ -699,7 +772,11 @@ priv fn draw_shape_details(mut s: scene.Scene, shape: Shape, r: scene.Rect, stro
                 push_shape(mut s, .Ellipse { cx: x + 8.0 + i.to_f64() * 7.0, cy: y + 6.0, rx: 1.5, ry: 1.5 }, .None, stroke, width, dash)
             }
         }
-        .LinRect | .LinDoc => {
+        .LinDoc => {
+            let base = y + h - WAVE + WAVE * std.f64.sin(8.0 / w * std.f64.TAU)
+            push_shape(mut s, line_path([pt(x + 8.0, y), pt(x + 8.0, base)]), .None, stroke, width, dash)
+        }
+        .LinRect => {
             push_shape(mut s, line_path([pt(x + 8.0, y), pt(x + 8.0, y + h)]), .None, stroke, width, dash)
         }
         .DivRect => {

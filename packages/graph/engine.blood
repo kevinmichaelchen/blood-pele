@@ -187,7 +187,7 @@ priv fn pava_into(
         let prev = ids[i - 1]
         let cur = ids[i]
         let sep = widths[prev.to_u64()] / 2.0 + gap + widths[cur.to_u64()] / 2.0
-        a[i] = a[i - 1] + sep
+        a[i] = a[i - 1] + fmax(sep, 0.0)
     }
     let sp: u64 = 0
     for i in 0..k {
@@ -354,6 +354,81 @@ priv fn common_home(a0: u32, b0: u32, scope_root: u32, cluster_parent: [u32]) ->
     NO_U32
 }
 
+/// Finds the edges that close a cycle when searching depth first from `starts` in order.
+priv fn back_edges(starts: [u32], off: [u64], by_source: [u32], to: [u32]) -> (Vec<bool>, u64) {
+    let rev: Vec<bool> = Vec.filled(by_source.len(), false)
+    let count: u64 = 0
+    let color: Vec<u8> = Vec.filled(off.len(), 0u8)
+    let stack_v: Vec<u32> = []
+    let stack_p: Vec<u64> = []
+    for start in starts {
+        let s = start.to_u64()
+        if color[s] != 0 { continue }
+        color[s] = 1
+        stack_v.push(start)
+        stack_p.push(off[s])
+        while stack_v.len() > 0 {
+            let top = stack_v.len() - 1
+            let u = stack_v[top].to_u64()
+            let p = stack_p[top]
+            if p >= off[u + 1] {
+                color[u] = 2
+                let _ = stack_v.try_pop()
+                let _ = stack_p.try_pop()
+                continue
+            }
+            stack_p[top] = p + 1
+            let e = by_source[p].to_u64()
+            let v = to[e].to_u64()
+            if color[v] == 1 {
+                rev[e] = true
+                count += 1
+            } else if color[v] == 0 {
+                color[v] = 1
+                stack_v.push(v.to_u32())
+                stack_p.push(off[v])
+            }
+        }
+    }
+    (rev, count)
+}
+
+/// Orders items so that most edges point forward: sources first, then whichever item has the
+/// most edges leaving over edges arriving.
+priv fn flow_order(n: u64, from: [u32], to: [u32]) -> Vec<u32> {
+    let score: Vec<i64> = Vec.filled(n, 0i64)
+    let arriving: Vec<u32> = Vec.filled(n, 0u32)
+    let touching: Vec<Vec<u32>> = []
+    for _ in 0..n { touching.push(Vec.new<u32>()) }
+    for e in 0..from.len() {
+        let a = from[e].to_u64()
+        let b = to[e].to_u64()
+        score[a] += 1
+        score[b] -= 1
+        arriving[b] += 1
+        touching[a].push(e.to_u32())
+        touching[b].push(e.to_u32())
+    }
+    let done: Vec<bool> = Vec.filled(n, false)
+    let out: Vec<u32> = []
+    for _ in 0..n {
+        let pick = n
+        for i in 0..n {
+            if done[i] { continue }
+            if arriving[i] == 0 { pick = i; break }
+            if pick == n || score[i] > score[pick] { pick = i }
+        }
+        done[pick] = true
+        out.push(pick.to_u32())
+        for e in touching[pick] {
+            let a = from[e.to_u64()].to_u64()
+            let b = to[e.to_u64()].to_u64()
+            if a == pick { arriving[b] -= 1; score[b] += 1 } else { score[a] -= 1 }
+        }
+    }
+    out
+}
+
 priv fn orient_edges(in_edges: [LEdgeIn], item_kinds: [u8]) -> Oriented {
     let ni = 0u64
     for e in 0..in_edges.len() {
@@ -397,10 +472,6 @@ priv fn orient_edges(in_edges: [LEdgeIn], item_kinds: [u8]) -> Oriented {
         orig_edges[cpos] = e.to_u32()
         oc[u] = cpos + 1
     }
-    let rev: Vec<bool> = Vec.filled(ne, false)
-    let color: Vec<u8> = Vec.filled(n_u, 0u8)
-    let stack_v: Vec<u32> = []
-    let stack_p: Vec<u64> = []
     let starts: Vec<u32> = []
     for phase in 0..2 {
         for i in 0..n_u {
@@ -408,33 +479,13 @@ priv fn orient_edges(in_edges: [LEdgeIn], item_kinds: [u8]) -> Oriented {
             if (is_block && phase == 0) || (!is_block && phase == 1) { starts.push(i.to_u32()) }
         }
     }
-    for st_i in 0..starts.len() {
-        let s = starts[st_i].to_u64()
-        if color[s] != 0 { continue }
-        color[s] = 1
-        stack_v.push(s.to_u32())
-        stack_p.push(orig_off[s])
-        while stack_v.len() > 0 {
-            let top = stack_v.len() - 1
-            let u = stack_v[top].to_u64()
-            let p = stack_p[top]
-            if p >= orig_off[u + 1] {
-                color[u] = 2
-                let _ = stack_v.try_pop()
-                let _ = stack_p.try_pop()
-            } else {
-                stack_p[top] = p + 1
-                let e = orig_edges[p].to_u64()
-                let v = rto[e].to_u64()
-                if color[v] == 1 {
-                    rev[e] = true
-                } else if color[v] == 0 {
-                    color[v] = 1
-                    stack_v.push(v.to_u32())
-                    stack_p.push(orig_off[v])
-                }
-            }
-        }
+    let (rev, turned) = back_edges(starts, orig_off, orig_edges, rto)
+    let has_blocks = for k in item_kinds { if k == 1 { break true } } else { false }
+    if turned > 1 && has_blocks {
+        // The order things were written in is what people expect. Between groups, though, each
+        // arrow turned round is a long detour, so fewer of those is better.
+        let (rev2, turned2) = back_edges(flow_order(n_u, rfrom, rto), orig_off, orig_edges, rto)
+        if turned2 < turned { rev = rev2 }
     }
     let out: Vec<OrientedEdge> = []
     for e in 0..ne {
@@ -454,7 +505,147 @@ priv fn orient_edges(in_edges: [LEdgeIn], item_kinds: [u8]) -> Oriented {
 
 priv fn f64max(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
 
-priv fn rank_items(ni: u64, oe: Oriented) -> Vec<u32> {
+/// Edges that only affect ranks: when one cluster feeds a sibling and nothing leads back, the
+/// second starts below the whole of the first. Items from `ni` on stand for the start and end
+/// of each cluster.
+priv fn tier_edges(ni: u64, oe: Oriented, item_home: [u32], cluster_parent: [u32], scope_root: u32) -> Vec<OrientedEdge> {
+    let extra: Vec<OrientedEdge> = []
+    let cc = cluster_parent.len()
+    // Vertices of the sibling graph: clusters first, then items.
+    let from: Vec<u32> = []
+    let to: Vec<u32> = []
+    for e in oe.edges {
+        let (a, b) = siblings(e.from, e.to, item_home, cluster_parent, scope_root)
+        if a != b {
+            from.push(a)
+            to.push(b)
+        }
+    }
+    let pairs = for i in 0..from.len() { if from[i].to_u64() < cc && to[i].to_u64() < cc { break true } } else { false }
+    if !pairs { return extra }
+    let part = strong_parts(cc + ni, from, to)
+    for i in 0..from.len() {
+        let a = from[i].to_u64()
+        let b = to[i].to_u64()
+        if a < cc && b < cc && part[a] != part[b] { extra.push(rank_link(ni + 2 * a + 1, ni + 2 * b, 1)) }
+    }
+    if extra.is_empty() { return extra }
+    for i in 0..ni {
+        if item_home[i] == NO_U32 || item_home[i] == scope_root { continue }
+        let c = item_home[i].to_u64()
+        extra.push(rank_link(ni + 2 * c, i, 0))
+        extra.push(rank_link(i, ni + 2 * c + 1, 0))
+    }
+    for c in 0..cc {
+        let up = cluster_parent_in_scope(c.to_u32(), scope_root, cluster_parent)
+        if up == NO_U32 { continue }
+        extra.push(rank_link(ni + 2 * up.to_u64(), ni + 2 * c, 0))
+        extra.push(rank_link(ni + 2 * c + 1, ni + 2 * up.to_u64() + 1, 0))
+    }
+    extra
+}
+
+priv fn rank_link(from: u64, to: u64, span: u32) -> OrientedEdge {
+    OrientedEdge { edge_id: NO_U32, from: from.to_u32(), to: to.to_u32(), span, label_w: 0.0, label_h: 0.0 }
+}
+
+/// What two items belong to directly below the innermost container that holds both.
+priv fn siblings(a: u32, b: u32, item_home: [u32], cluster_parent: [u32], scope_root: u32) -> (u32, u32) {
+    let cc = cluster_parent.len()
+    let x = a + cc.to_u32()
+    let y = b + cc.to_u32()
+    let up_x = item_home[a.to_u64()]
+    let up_y = item_home[b.to_u64()]
+    let dx = home_depth(up_x, scope_root, cluster_parent)
+    let dy = home_depth(up_y, scope_root, cluster_parent)
+    while up_x != up_y && (dx > 0 || dy > 0) {
+        if dx >= dy {
+            x = up_x
+            up_x = cluster_parent_in_scope(up_x, scope_root, cluster_parent)
+            dx -= 1
+        } else {
+            y = up_y
+            up_y = cluster_parent_in_scope(up_y, scope_root, cluster_parent)
+            dy -= 1
+        }
+    }
+    (x, y)
+}
+
+priv fn home_depth(home: u32, scope_root: u32, cluster_parent: [u32]) -> u32 {
+    let d: u32 = 0
+    let cur = home
+    while cur != NO_U32 && cur != scope_root {
+        d += 1
+        cur = cluster_parent_in_scope(cur, scope_root, cluster_parent)
+    }
+    d
+}
+
+/// Numbers vertices so that two share a number exactly when each can reach the other.
+priv fn strong_parts(n: u64, from: [u32], to: [u32]) -> Vec<u32> {
+    let ahead: Vec<Vec<u32>> = []
+    let behind: Vec<Vec<u32>> = []
+    for _ in 0..n {
+        ahead.push(Vec.new<u32>())
+        behind.push(Vec.new<u32>())
+    }
+    for i in 0..from.len() {
+        ahead[from[i].to_u64()].push(to[i])
+        behind[to[i].to_u64()].push(from[i])
+    }
+    let next: Vec<u64> = Vec.filled(n, 0u64)
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let finished: Vec<u32> = []
+    let stack: Vec<u32> = []
+    for s in 0..n {
+        if seen[s] { continue }
+        seen[s] = true
+        stack.push(s.to_u32())
+        while stack.len() > 0 {
+            let v = stack[stack.len() - 1].to_u64()
+            if next[v] == ahead[v].len() {
+                finished.push(v.to_u32())
+                let _ = stack.try_pop()
+                continue
+            }
+            let w = ahead[v][next[v]]
+            next[v] += 1
+            if !seen[w.to_u64()] {
+                seen[w.to_u64()] = true
+                stack.push(w)
+            }
+        }
+    }
+    let part: Vec<u32> = Vec.filled(n, NO_U32)
+    let k = finished.len()
+    while k > 0 {
+        k -= 1
+        let s = finished[k]
+        if part[s.to_u64()] != NO_U32 { continue }
+        part[s.to_u64()] = s
+        stack.push(s)
+        while stack.len() > 0 {
+            let v = stack[stack.len() - 1].to_u64()
+            let _ = stack.try_pop()
+            for w in behind[v] {
+                if part[w.to_u64()] == NO_U32 {
+                    part[w.to_u64()] = s
+                    stack.push(w)
+                }
+            }
+        }
+    }
+    part
+}
+
+priv fn rank_items(items: u64, given: Oriented, extra: [OrientedEdge]) -> Vec<u32> {
+    let oe = Oriented { edges: given.edges.clone() }
+    let ni = items
+    for e in extra {
+        oe.edges.push(e)
+        ni = umax(ni, umax(e.from.to_u64(), e.to.to_u64()) + 1)
+    }
     let ne = oe.edges.len()
     let out_count: Vec<u32> = Vec.filled(ni, 0u32)
     let indeg: Vec<u32> = Vec.filled(ni, 0u32)
@@ -1215,7 +1406,7 @@ priv fn order_level(
 priv fn cluster_gaps(
     ex: Expanded,
     band_ph: [f64],
-    rank_gap: f64,
+    gaps: [f64],
     dir: Direction,
     scope_root: u32,
     cluster_parent: [u32],
@@ -1270,7 +1461,7 @@ priv fn cluster_gaps(
     let extra: Vec<f64> = Vec.filled(rc + 1, 0.0)
     for r in 1..rc {
         let edge = lead[r] + trail[r - 1]
-        if edge > 0.0 { extra[r] = fmax(0.0, edge + 24.0 - rank_gap) }
+        if edge > 0.0 { extra[r] = fmax(0.0, edge + 24.0 - gaps[r]) }
     }
     extra
 }
@@ -1319,6 +1510,9 @@ priv fn place_level(
         let mid = (left + right) / 2.0
         for i in 0..list.len() { xs[list[i].to_u64()] -= mid }
     }
+    // Lines may run closer together than boxes, so they take up less than nothing here.
+    let spaced: Vec<f64> = []
+    for v in 0..nv { spaced.push(if ex.vkind[v] == 1 { gap * -0.4 } else { ex.vcw[v] }) }
     let desired: Vec<f64> = Vec.filled(nv, 0.0)
     let maxw = pos_width(vv)
     let pva_out: Vec<f64> = Vec.filled(maxw, 0.0)
@@ -1327,14 +1521,16 @@ priv fn place_level(
     let pva_counts: Vec<f64> = Vec.filled(maxw, 0.0)
     let pva_starts: Vec<u32> = Vec.filled(maxw, 0u32)
     let cpass: u64 = 0
-    while cpass < 12 {
+    // The last pass only goes down, so that each box ends up settled under the ones above it,
+    // and then centres the first rank over what follows it.
+    while cpass < 13 {
         if work < nv { break }
         work -= nv
         let max_change: f64 = 0.0
-        for sweep in 0..2 {
+        for sweep in 0..(if cpass == 12 { 1u64 } else { 2u64 }) {
             let step: u64 = 0
-            while step < rc {
-                let r = if sweep == 0 { step } else { rc - 1 - step }
+            while step < rc || (cpass == 12 && step == rc) {
+                let r = if step == rc { 0u64 } else if sweep == 0 { step } else { rc - 1 - step }
                 if vv[r].len() > 0 {
                     let list = vv[r]
                     for i in 0..list.len() {
@@ -1347,7 +1543,7 @@ priv fn place_level(
                         while p0 < b {
                             let u = in_src[p0].to_u64()
                             let same_region = if ex.vhome[v] == NO_U32 && ex.vhome[u] == NO_U32 { true } else if ex.vhome[v] == NO_U32 || ex.vhome[u] == NO_U32 { false } else { common_home(ex.vhome[v], ex.vhome[u], scope_root, cluster_parent) != NO_U32 }
-                            let wt = if (ex.vkind[v] == 1) != (ex.vkind[u] == 1) { 0.000001 } else if !same_region { CROSS_PULL } else { 1.0 }
+                            let wt = if (ex.vkind[v] == 0) != (ex.vkind[u] == 0) { 0.000001 } else if !same_region { CROSS_PULL } else { 1.0 }
                             sum += xs[u] * wt
                             wsum += wt
                             p0 += 1
@@ -1358,7 +1554,7 @@ priv fn place_level(
                         while p1 < d {
                             let w = out_dst[p1].to_u64()
                             let same_region = if ex.vhome[v] == NO_U32 && ex.vhome[w] == NO_U32 { true } else if ex.vhome[v] == NO_U32 || ex.vhome[w] == NO_U32 { false } else { common_home(ex.vhome[v], ex.vhome[w], scope_root, cluster_parent) != NO_U32 }
-                            let wt = if (ex.vkind[v] == 1) != (ex.vkind[w] == 1) { 0.000001 } else if !same_region { CROSS_PULL } else { 1.0 }
+                            let wt = if (ex.vkind[v] == 0) != (ex.vkind[w] == 0) { 0.000001 } else if !same_region { CROSS_PULL } else { 1.0 }
                             sum += xs[w] * wt
                             wsum += wt
                             p1 += 1
@@ -1372,7 +1568,7 @@ priv fn place_level(
                         if delta > max_change { max_change = delta }
                         xs[v] = nvx
                     } else {
-                        pava_into(list, desired, ex.vcw, gap, mut pva_out, mut pva_a, mut pva_sums, mut pva_counts, mut pva_starts)
+                        pava_into(list, desired, spaced, gap, mut pva_out, mut pva_a, mut pva_sums, mut pva_counts, mut pva_starts)
                         for i in 0..list.len() {
                             let v = list[i].to_u64()
                             let delta = std.f64.abs(pva_out[i] - xs[v])
@@ -1393,17 +1589,98 @@ priv fn place_level(
         let h = ex.vph[v]
         if h > band_ph[r] { band_ph[r] = h }
     }
-    let extra = cluster_gaps(ex, band_ph, rank_gap, dir, scope_root, cluster_parent, cluster_pad, cluster_tw, cluster_th)
+    // A rank with only lines and labels needs less room around it than one with boxes.
+    let boxed: Vec<bool> = Vec.filled(rc, false)
+    for v in 0..nv { if ex.vkind[v] == 0 { boxed[ex.vr[v].to_u64()] = true } }
+    let gaps: Vec<f64> = Vec.filled(rc, rank_gap)
+    for r in 1..rc { if !boxed[r] || !boxed[r - 1] { gaps[r] = rank_gap * 0.6 } }
+    let extra = cluster_gaps(ex, band_ph, gaps, dir, scope_root, cluster_parent, cluster_pad, cluster_tw, cluster_th)
     let p_start: Vec<f64> = Vec.filled(rc, 0.0)
     let p_end: Vec<f64> = Vec.filled(rc, 0.0)
     let p0: f64 = 0.0
     for r in 0..rc {
         p_start[r] = p0
         p_end[r] = p0 + band_ph[r]
-        p0 = p_end[r] + rank_gap + if r + 1 < rc { extra[r + 1] } else { 0.0 }
+        if r + 1 < rc { p0 = p_end[r] + gaps[r + 1] + extra[r + 1] }
     }
     let xs_lane = assign_cluster_lanes(ex, move xs, vv, dir, p_start, p_end, gap, scope_root, cluster_parent, cluster_pad, cluster_tw, cluster_th)
-    (xs_lane, p_start, p_end, work)
+    (straighten_lines(ex, move xs_lane, vv, fmax(8.0, gap * 0.5), scope_root, cluster_parent), p_start, p_end, work)
+}
+
+/// Pulls each long line in beside the boxes it passes and makes it straight where there is room.
+priv fn straighten_lines(ex: Expanded, move xs0: Vec<f64>, vv: [Vec<u32>], gap: f64, scope_root: u32, cluster_parent: [u32]) -> Vec<f64> {
+    let xs = xs0
+    let left: Vec<u32> = Vec.filled(xs.len(), NO_U32)
+    let right: Vec<u32> = Vec.filled(xs.len(), NO_U32)
+    // Clusters moved into lanes can end up in another order than the one lines were sorted in.
+    for rank in vv {
+        let list = sort_ids_by_key(copy_u32_list(rank), xs)
+        for i in 1..list.len() {
+            left[list[i].to_u64()] = list[i - 1]
+            right[list[i - 1].to_u64()] = list[i]
+        }
+    }
+    // A label counts towards its cluster's box, so moving it further out would push the box into
+    // whatever stands beside it.
+    let low: Vec<f64> = Vec.filled(cluster_parent.len(), 1.0e18)
+    let high: Vec<f64> = Vec.filled(cluster_parent.len(), -1.0e18)
+    for v in 0..xs.len() {
+        if ex.vkind[v] == 1 { continue }
+        let cur = ex.vhome[v]
+        while cur != NO_U32 && cur != scope_root {
+            let c = cur.to_u64()
+            low[c] = fmin(low[c], xs[v] - ex.vcw[v] / 2.0)
+            high[c] = fmax(high[c], xs[v] + ex.vcw[v] / 2.0)
+            cur = cluster_parent_in_scope(cur, scope_root, cluster_parent)
+        }
+    }
+    let least: Vec<f64> = Vec.filled(xs.len(), -1.0e18)
+    let most: Vec<f64> = Vec.filled(xs.len(), 1.0e18)
+    for v in 0..xs.len() {
+        let home = ex.vhome[v]
+        if ex.vkind[v] != 2 || home == NO_U32 || home == scope_root { continue }
+        least[v] = low[home.to_u64()] + ex.vcw[v] / 2.0
+        most[v] = high[home.to_u64()] - ex.vcw[v] / 2.0
+    }
+    for _ in 0..3 {
+        for chain in ex.chains {
+            if chain.len() < 3 { continue }
+            let last = chain.len() - 1
+            let want = (xs[chain[0].to_u64()] + xs[chain[last].to_u64()]) / 2.0
+            let lo: f64 = -1.0e18
+            let hi: f64 = 1.0e18
+            for i in 1..last {
+                let v = chain[i].to_u64()
+                let (a, b) = room_beside(ex, xs, left, right, v, gap)
+                lo = fmax(lo, fmax(a, least[v]))
+                hi = fmin(hi, fmin(b, most[v]))
+            }
+            for i in 1..last {
+                let v = chain[i].to_u64()
+                if lo <= hi { xs[v] = fmin(fmax(want, lo), hi); continue }
+                let (a0, b0) = room_beside(ex, xs, left, right, v, gap)
+                let a = fmax(a0, least[v])
+                let b = fmin(b0, most[v])
+                if a <= b { xs[v] = fmin(fmax(want, a), b) }
+            }
+        }
+    }
+    xs
+}
+
+/// The range a vertex can move in without coming too close to its neighbours.
+priv fn room_beside(ex: Expanded, xs: [f64], left: [u32], right: [u32], v: u64, gap: f64) -> (f64, f64) {
+    let lo: f64 = -1.0e18
+    let hi: f64 = 1.0e18
+    if left[v] != NO_U32 {
+        let u = left[v].to_u64()
+        lo = xs[u] + (ex.vcw[u] + ex.vcw[v]) / 2.0 + gap
+    }
+    if right[v] != NO_U32 {
+        let u = right[v].to_u64()
+        hi = xs[u] - (ex.vcw[u] + ex.vcw[v]) / 2.0 - gap
+    }
+    (lo, hi)
 }
 
 priv fn finish_level(
@@ -1553,7 +1830,7 @@ priv fn layout_level(
         if vert { item_cw.push(it.w); item_ph.push(it.h) } else { item_cw.push(it.h); item_ph.push(it.w) }
     }
     let oe = orient_edges(in_edges, item_kinds)
-    let ranks = rank_items(ni, oe)
+    let ranks = rank_items(ni, oe, tier_edges(ni, oe, item_home, cluster_parent, scope_root))
     let (ex, work1) = expand_level(items, item_cw, item_ph, dir, oe, ranks, item_home, cluster_parent, scope_root, work0)
     let maxr: u32 = 0
     for v in 0..ex.vr.len() {
@@ -2015,14 +2292,24 @@ priv fn compute_cluster_boxes(
     for it in 0..homes.len() {
         if homes[it].to_u64() < clusters.len() { include(mut inside, homes[it], res.item_rects[it]) }
     }
+    let labels: Vec<Vec<u32>> = Vec.filled(clusters.len(), Vec.new<u32>())
+    let count: u64 = 0
     for v in 0..res.verts.len() {
-        if res.verts[v].kind == 2 && res.v_home[v].to_u64() < clusters.len() { include(mut inside, res.v_home[v], res.verts[v].rect) }
+        if res.verts[v].kind != 2 || res.v_home[v].to_u64() >= clusters.len() { continue }
+        labels[res.v_home[v].to_u64()].push(v.to_u32())
+        count += 1
     }
+    let checked = count * homes.len() <= LABEL_WORK
     // Children come before their parents.
     let k = env.cluster_order_top.len()
     while k > 0 {
         k -= 1
         let c = env.cluster_order_top[k].to_u64()
+        for v in labels[c] {
+            let r = res.verts[v.to_u64()].rect
+            if checked && strays(env, inside[c], c.to_u32(), r, homes, res.item_rects, clusters[c]) { continue }
+            include(mut inside, c.to_u32(), r)
+        }
         let e = inside[c]
         if env.content_scope[c] != S || env.own_dir[c] || !env.has_content[c] || !e.any { continue }
         let pad = clusters[c].padding
@@ -2038,6 +2325,27 @@ priv fn compute_cluster_boxes(
         if up != env.root { include(mut inside, up, boxes[c]) }
     }
     boxes
+}
+
+priv const LABEL_WORK: u64 = 5_000_000
+
+/// Whether growing cluster `c` to hold a label would make it cover a box that is not its own.
+/// In a crowded rank a label can end up on the far side of such a box.
+priv fn strays(env: ScopeEnv, e: Extent, c: u32, label: Rect, homes: [u32], items: [Rect], cluster: Cluster) -> bool {
+    if !e.any || (label.x >= e.lo && label.x + label.w <= e.hi && label.y >= e.plo && label.y + label.h <= e.phi) { return false }
+    let x0 = fmin(e.lo, label.x) - cluster.padding
+    let x1 = fmax(e.hi, label.x + label.w) + cluster.padding
+    let y0 = fmin(e.plo, label.y) - cluster.padding - cluster.title_height
+    let y1 = fmax(e.phi, label.y + label.h) + cluster.padding
+    for i in 0..items.len() {
+        let r = items[i]
+        if r.x >= x1 || r.x + r.w <= x0 || r.y >= y1 || r.y + r.h <= y0 { continue }
+        // Empty clusters come last and have no home listed.
+        let cur = if i < homes.len() { homes[i] } else { NO_U32 }
+        while cur.to_u64() < env.cluster_parent.len() && cur != c { cur = env.cluster_parent[cur.to_u64()] }
+        if cur != c { return true }
+    }
+    false
 }
 
 priv fn include(mut inside: Vec<Extent>, c: u32, r: Rect) {

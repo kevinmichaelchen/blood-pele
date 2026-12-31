@@ -368,8 +368,10 @@ test "Pele issue 175 linear curve has no rounded bends" {
     let linear = drawn_table("%%{init: {\"flowchart\": {\"curve\": \"linear\"}}}%%\nflowchart TD\n A --> B\n B --> C\n A --> C")?
     assert scene.check(smooth).is_empty()
     assert scene.check(linear).is_empty()
-    assert scene.to_svg(smooth).contains("Q")
-    assert !scene.to_svg(linear).contains("Q")
+    let bent = scene.to_svg(smooth)
+    assert bent.contains("C") || bent.contains("Q")
+    let plain = scene.to_svg(linear)
+    assert !plain.contains(" C") && !plain.contains(" Q")
 }
 
 test "Pele issue 178 collapsed subgraph metadata is accepted" {
@@ -562,4 +564,38 @@ test "hostile unclosed text finishes or fails clearly" {
     for _ in 0..20000 { big.push("abcdefghij") }
     let line = syntax_line(big)
     assert line == 2
+}
+
+test "slanted bracket shapes are told apart" {
+    let m = model_of("flowchart TD\n A[/a/]\n B[\\b\\]\n C[/c\\]\n D[\\d/]\n")?
+    let named = model_of("flowchart TD\n A@{ shape: lean-r }\n B@{ shape: lean-l }\n C@{ shape: trap-b }\n D@{ shape: trap-t }\n")?
+    for i in 0..4 { assert m.nodes[i].shape == named.nodes[i].shape }
+    for i in 0..4 { for j in i + 1..4 { assert m.nodes[i].shape != m.nodes[j].shape } }
+}
+
+test "a self-loop stays inside the drawing" {
+    let s = drawn_table("flowchart LR\n A((round)) --- A\n A --o A\n B --x A\n B <--> B\n")?
+    assert scene.check(s).is_empty()
+    assert scene.to_svg(s).contains("C")
+}
+
+test "a group's title keeps clear of lines entering it" {
+    let strip = scene.Rect { x: 10.0, y: 20.0, w: 200.0, h: 14.0 }
+    let model = model_of("flowchart TD\n A --> B\n A --> C\n")?
+    let none = graph.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let down = graph.EdgeLayout { points: [graph.Point { x: 40.0, y: 0.0 }, graph.Point { x: 40.0, y: 80.0 }], label: none, curved: false }
+    let far = graph.EdgeLayout { points: [graph.Point { x: 190.0, y: 0.0 }, graph.Point { x: 190.0, y: 80.0 }], label: none, curved: false }
+    let lay = graph.Layout { nodes: [], clusters: [], edges: [down, far], width: 210.0, height: 80.0 }
+    assert title_place(strip, 20.0, model, lay, 0.0, 0.0) == 10.0
+    assert title_place(strip, 60.0, model, lay, 0.0, 0.0) == 45.0
+    // Nowhere fits: stay at the left.
+    assert title_place(strip, 180.0, model, lay, 0.0, 0.0) == 10.0
+}
+
+test "icon codes are left out of labels" {
+    assert without_icons("fa:fa-ban forbidden") == "forbidden"
+    assert without_icons("A fa:fa-camera-retro perhaps?") == "A perhaps?"
+    assert without_icons("fab:fa-truck") == "truck"
+    assert without_icons("alpha:fa-x stays") == "alpha:fa-x stays"
+    assert without_icons("plain  text") == "plain  text"
 }

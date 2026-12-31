@@ -83,6 +83,7 @@ pub struct Options {
 pub struct EdgeLayout {
     pub points: Vec<Point>
     pub label: Rect
+    /// Every slanted piece crosses a gap with no boxes in it, so it can be bent freely.
     pub curved: bool
 }
 

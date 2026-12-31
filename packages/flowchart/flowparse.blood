@@ -297,11 +297,12 @@ priv fn parse_shape_suffix(mut p: Cur, mut b: Builder, idx: u64, line: u64) -> b
         p.at = at + 2
         raw = parse_bracket_label(mut p, line, "]]")?
     } else if starts(p, "[/") || starts(p, "[\\") {
+        let forward = starts(p, "[/")
         p.at = at + 2
         let close = find_any(s, p.at, "\\]", "/]", "")
         if close == std.u64.MAX { fail fail_at(line, "A shape label is not closed.") }
         let is_back = s.byte(close) == 92
-        if starts(p, "[/") { shape = if is_back { .TrapB } else { .LeanR } } else { shape = if is_back { .LeanL } else { .TrapT } }
+        if forward { shape = if is_back { .TrapB } else { .LeanR } } else { shape = if is_back { .LeanL } else { .TrapT } }
         raw = s[p.at..close].clone()
         p.at = close + 2
     } else if starts(p, "{{") {

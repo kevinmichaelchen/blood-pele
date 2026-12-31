@@ -290,7 +290,7 @@ priv fn seg_hits_rect(a: Point, b: Point, r: Rect) -> bool {
 priv fn seg_clear(a: Point, b: Point, nodes: [Rect]) -> bool {
     if std.f64.abs(a.x - b.x) < 1.0e-9 && std.f64.abs(a.y - b.y) < 1.0e-9 { return true }
     for i in 0..nodes.len() {
-        let r = rect_inset(nodes[i], 0.02)
+        let r = rect_inset(nodes[i], 0.0005)
         if seg_hits_rect(a, b, r) { return false }
     }
     true
@@ -717,14 +717,14 @@ priv fn spend(mut left: u64, cost: u64) -> bool {
     true
 }
 
-priv fn route_between(
+priv fn route_near(
     start: Point, start_dir: SideVals,
     end: Point, end_dir: SideVals,
-    nodes: [Rect], clearance: f64, stub_len: f64, mut search: u64,
+    nodes: [Rect], clearance: f64, stub_len: f64, mut search: u64, strict: bool,
 ) -> Vec<Point> {
     let d_tot = pt_dist(start, end)
     if d_tot < 1.0e-7 { return Vec.new<Point>() }
-    if !spend(mut search, 8 * nodes.len()) { return [start, end] }
+    if !spend(mut search, 8 * nodes.len()) { return if strict { Vec.new<Point>() } else { [start, end] } }
     let ts: Vec<f64> = []
     let base_stub = fmin(stub_len, d_tot * 0.42)
     ts.push(base_stub)
@@ -759,6 +759,7 @@ priv fn route_between(
             if path_ok(simp3, start_dir, end_dir, nodes) { return simp3 }
         }
     }
+    if strict { return Vec.new<Point>() }
     // Fallback should be very rare; keep the best old-style search.
     let straight: Vec<Point> = []
     straight.push(start); straight.push(end)
@@ -768,7 +769,21 @@ priv fn route_between(
     straight
 }
 
-// Placeholder for the rest; replaced below.
+/// Finds a way from `start` to `end`, keeping a visible distance from other boxes if it can.
+priv fn route_between(
+    start: Point, start_dir: SideVals,
+    end: Point, end_dir: SideVals,
+    nodes: [Rect], clearance: f64, stub_len: f64, mut search: u64,
+) -> Vec<Point> {
+    let roomy: Vec<Rect> = []
+    for r in nodes {
+        let grown = rect_grow(r, 7.0)
+        roomy.push(if point_inside_rect(start, grown) || point_inside_rect(end, grown) { r } else { grown })
+    }
+    let wide = route_near(start, start_dir, end, end_dir, roomy, clearance, stub_len, mut search, true)
+    if wide.len() >= 2 { return wide }
+    route_near(start, start_dir, end, end_dir, nodes, clearance, stub_len, mut search, false)
+}
 
 priv fn neg_normal(s: Side) -> SideVals {
     let n = side_normal(s)
@@ -988,8 +1003,8 @@ priv fn route_chain_edge(
             let entry = if mdir > 0.0 { band.lo } else { band.hi }
             let exitp = if mdir > 0.0 { band.hi } else { band.lo }
             let cross_v = if vertical { vinfo.x } else { vinfo.y }
-            local_pts.push(make_point(vertical, cross_v, entry - mdir * stub))
-            local_pts.push(make_point(vertical, cross_v, exitp + mdir * stub))
+            local_pts.push(make_point(vertical, cross_v, entry - mdir * stub * 0.3))
+            local_pts.push(make_point(vertical, cross_v, exitp + mdir * stub * 0.3))
         }
     }
     let all: Vec<Point> = []
@@ -1204,6 +1219,11 @@ priv fn assign_edge_sides(
     (kinds, containers, from_side, to_side)
 }
 
+priv fn slide(at: f64, want: f64, r: Rect, side: Side) -> f64 {
+    let len = match side { .Top | .Bottom => r.w, .Left | .Right => r.h }
+    if std.f64.abs(want - at) <= len * 0.2 { want } else { at }
+}
+
 priv fn assign_port_coords(
     edges: [Edge],
     node_rects: [Rect],
@@ -1220,6 +1240,8 @@ priv fn assign_port_coords(
     let to_q: Vec<f64> = Vec.filled(m, 0.0)
     let from_key: Vec<f64> = Vec.filled(m, 0.0)
     let to_key: Vec<f64> = Vec.filled(m, 0.0)
+    let from_alone: Vec<bool> = Vec.filled(m, false)
+    let to_alone: Vec<bool> = Vec.filled(m, false)
     for ei in 0..m {
         let e = edges[ei]
         let info = edge_infos[ei]
@@ -1283,7 +1305,23 @@ priv fn assign_port_coords(
             if ent.end == 0 { from_q[ent.edge.to_u64()] = q } else { to_q[ent.edge.to_u64()] = q }
             t += 1
         }
+        if k == 1 { if a.end == 0 { from_alone[a.edge.to_u64()] = true } else { to_alone[a.edge.to_u64()] = true } }
         gi = gj
+    }
+    // An edge that is alone on its side may slide a little to become straight.
+    for ei in 0..m {
+        let info = edge_infos[ei]
+        if kinds[ei] != .Layout || !info.has_chain || info.chain.len() < 2 { continue }
+        if info.from_child != NO_U32 || info.to_child != NO_U32 { continue }
+        let direct = info.chain.len() == 2
+        if to_alone[ei] {
+            let r = ep_rect(edges[ei].to, node_rects, cluster_rects)
+            to_q[ei] = slide(to_q[ei], if direct { from_q[ei] } else { to_key[ei] }, r, to_side[ei])
+        }
+        if from_alone[ei] {
+            let r = ep_rect(edges[ei].from, node_rects, cluster_rects)
+            from_q[ei] = slide(from_q[ei], if direct { to_q[ei] } else { from_key[ei] }, r, from_side[ei])
+        }
     }
     (from_q, to_q)
 }
@@ -1370,6 +1408,7 @@ priv fn finalize_layout(
     cluster_rects: [Rect],
     routes: [Vec<Point>],
     labels: [Rect],
+    flowing: [bool],
 ) -> Layout {
     let minx: f64 = 1.0e18
     let miny: f64 = 1.0e18
@@ -1439,7 +1478,7 @@ priv fn finalize_layout(
         } else {
             Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
         }
-        edges_out.push(EdgeLayout { points: pts_out, label: lab_out, curved: pts_out.len() > 2 })
+        edges_out.push(EdgeLayout { points: pts_out, label: lab_out, curved: flowing[ei] })
     }
     Layout {
         nodes: nodes_out
@@ -1509,5 +1548,10 @@ priv fn route_all(
         routes[ei] = route
     }
     let _ = root
-    finalize_layout(node_rects, cluster_rects, routes, labels)
+    let flowing: Vec<bool> = []
+    for ei in 0..m {
+        let info = edge_infos[ei]
+        flowing.push(kinds[ei] == .Layout && info.has_chain && info.from_child == NO_U32 && info.to_child == NO_U32)
+    }
+    finalize_layout(node_rects, cluster_rects, routes, labels, flowing)
 }

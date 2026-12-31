@@ -48,6 +48,16 @@ pub fn clip_edge_end(poly: Vec<P>, rect: scene.Rect, from: P, end: P) -> P {
     P { x: from.x + dx * best, y: from.y + dy * best }
 }
 
+@derive(Copy, Eq)
+pub enum RouteKind {
+    /// Slanted pieces cross gaps that hold no boxes.
+    Flowing
+    /// From a box back to itself.
+    Loop
+    /// Threads its way between boxes, so corners must stay tight.
+    Tight
+}
+
 pub fn marker_trim(m: Marker) -> f64 {
     match m {
         .None => 0.0,
@@ -69,13 +79,6 @@ priv fn drop_dupes(points: Vec<P>) -> Vec<P> {
     out
 }
 
-priv fn shift_end(points: Vec<P>, start: bool, amount: f64) {
-    // Done by the caller on the local vector copy.
-    let _ = points
-    let _ = start
-    let _ = amount
-}
-
 priv fn corner_radius(cur: P, obstacles: [scene.Rect]) -> f64 {
     if obstacles.len() > 300 { return 2.5 }
     for r in obstacles {
@@ -84,7 +87,7 @@ priv fn corner_radius(cur: P, obstacles: [scene.Rect]) -> f64 {
     8.0
 }
 
-pub fn make_route(raw: Vec<P>, curve: Curve, sm: Marker, em: Marker, obstacles: [scene.Rect]) -> RouteResult {
+pub fn make_route(raw: Vec<P>, curve: Curve, sm: Marker, em: Marker, obstacles: [scene.Rect], kind: RouteKind) -> RouteResult {
     let res = RouteResult { segs: [], has_line: false }
     let pts = drop_dupes(raw)
     if pts.len() < 2 { return res }
@@ -135,7 +138,41 @@ pub fn make_route(raw: Vec<P>, curve: Curve, sm: Marker, em: Marker, obstacles: 
     let start_dir = norm_vec(path_pts[1].x - path_pts[0].x, path_pts[1].y - path_pts[0].y)
     let end_dir = norm_vec(path_pts[m - 1].x - path_pts[m - 2].x, path_pts[m - 1].y - path_pts[m - 2].y)
     let segs: Vec<scene.Seg> = []
-    if curve == .Smooth && path_pts.len() > 2 {
+    if curve == .Smooth && kind == .Loop && m == 4 {
+        // A cubic reaches three quarters of the way to its controls. Placing both at one depth,
+        // worked out from the route's corners, makes the curve reach those corners and no further.
+        let a = path_pts[0]
+        let b = path_pts[3]
+        let vertical = std.f64.abs(start_dir.y) > std.f64.abs(start_dir.x)
+        segs.push(.Move { x: a.x, y: a.y })
+        if vertical {
+            let deep = (path_pts[1].y * 8.0 - a.y - b.y) / 6.0
+            let wide = if b.x > a.x { 5.0 } else { -5.0 }
+            segs.push(.Cubic { ax: a.x - wide, ay: deep, bx: b.x + wide, by: deep, x: b.x, y: b.y })
+        } else {
+            let deep = (path_pts[1].x * 8.0 - a.x - b.x) / 6.0
+            let wide = if b.y > a.y { 5.0 } else { -5.0 }
+            segs.push(.Cubic { ax: deep, ay: a.y - wide, bx: deep, by: b.y + wide, x: b.x, y: b.y })
+        }
+    } else if curve == .Smooth && kind == .Flowing && m > 2 {
+        segs.push(.Move { x: path_pts[0].x, y: path_pts[0].y })
+        // The route leaves and enters along one axis, and every slanted piece crosses a free gap,
+        // so an S-curve with both ends on that axis stays inside the gap.
+        let vertical = std.f64.abs(start_dir.y) > std.f64.abs(start_dir.x)
+        for i in 1..m {
+            let a = path_pts[i - 1]
+            let b = path_pts[i]
+            if std.f64.abs(b.x - a.x) < 0.5 || std.f64.abs(b.y - a.y) < 0.5 {
+                segs.push(.Line { x: b.x, y: b.y })
+            } else if vertical {
+                let mid = (a.y + b.y) / 2.0
+                segs.push(.Cubic { ax: a.x, ay: mid, bx: b.x, by: mid, x: b.x, y: b.y })
+            } else {
+                let mid = (a.x + b.x) / 2.0
+                segs.push(.Cubic { ax: mid, ay: a.y, bx: mid, by: b.y, x: b.x, y: b.y })
+            }
+        }
+    } else if curve == .Smooth && path_pts.len() > 2 {
         segs.push(.Move { x: path_pts[0].x, y: path_pts[0].y })
         let k = 1
         while k < m - 1 {
