@@ -8,6 +8,7 @@ pub fn layout<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scen
         "pie" => pie.draw(pie.parse(src, options)?, src, options, m),
         "sequenceDiagram" => sequence.draw(sequence.parse(src, options)?, src, options, m),
         "graph" | "flowchart" | "flowchart-elk" => flowchart.draw(flowchart.parse(src, options)?, src, options, m)?,
+        "stateDiagram" | "stateDiagram-v2" => state.draw(state.parse(src, options)?, src, options, m)?,
         other => fail .Unsupported { header: other.clone() },
     }
 }
