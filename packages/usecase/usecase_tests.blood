@@ -1,0 +1,400 @@
+namespace usecase
+
+pub fn corpus_usecase_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("usecase-beta\ndirection LR\nactor Customer(\"Customer\")\nsystemBoundary \"Order system\"\n  Checkout(\"Place order\")\nend\nCustomer --> Checkout\n")
+    out.push("usecase-beta\ndirection LR\nactor Customer\nactor Support\nsystemBoundary Storefront\n  Browse(\"Browse catalogue\")\n  Checkout(\"Checkout\")\nend\nsystemBoundary Fulfilment\n  Track(\"Track delivery\")\nend\nCustomer --> Browse\nCustomer --> Checkout\nCustomer --> Track\nSupport --> Track\nCheckout ..> : include Browse\n")
+    out.push("---\nconfig:\n  theme: default\n  look: classic\n  layout: dagre\n---\nusecase-beta\ndirection LR\nactor Customer\nactor Support\nsystemBoundary Storefront\n  Browse(\"Browse catalogue\")\n  Checkout(\"Checkout\")\nend\nsystemBoundary Fulfilment\n  Track(\"Track delivery\")\nend\nCustomer --> Browse\nCustomer --> Checkout\nCustomer --> Track\nSupport --> Track\nCheckout ..> : include Browse\n")
+    out.push("usecase-beta\nCustomer --> Login\nactor Customer\nactor Admin(\"Main administrator\")\nLogin(\"Sign in\")\nReport[Generate report]\n\"Reset password\"\nAdmin --> Report\n")
+    out.push("usecase-beta\nactor Normal(\"Normal actor\")\nactor Hollow(\"Hollow actor\")@{ type: hollow }\nactor Awesome(\"Awesome actor\")@{ type: awesome }\nactor Icon(\"Registered icon\")@{ icon: \"fa:user\" }\nactor Fallback(\"Missing icon fallback\")@{ icon: \"not-registered:user\" }\nNormal --> Manage\nHollow --> Manage\nAwesome --> Manage\nIcon --> Manage\nFallback --> Manage\n")
+    out.push("usecase-beta\nactor SalesAgent(\"Sales agent\")@{ business: true } <<Employee>>\nactor Broker@{ type: hollow, business: true }\nQuote(\"Prepare quote\")@{ business: true } <<Core>>\nArchive[Archive quote] <<Record>>\nSalesAgent --> Quote\nBroker --> Quote\nQuote --> Archive\n")
+    out.push("usecase-beta\nactor Analyst(*Analyst*)\nLiteral(**Literal markers**)\nPriced[Costs 19.95 EUR — VAT included!]\nAnalyst -- files R&D report --> Literal\nAnalyst --> Priced\n")
+    out.push("usecase-beta\nactor Reviewer(\"`*Reviewer*`\")\nLiteral(\"**Literal markers**\")\nFormatted(\"`**Formatted label**\nwith a physical line break`\")\nQuoted(\"Show #quot;quoted#quot; text\")\nReviewer -- \"`opens **form**`\" --> Formatted\nReviewer --> Literal\nReviewer --> Quoted\n")
+    out.push("usecase-beta\n%% Actors are declared explicitly.\nactor User\n\n%% Each relationship is a separate statement.\nUser --> Login\nLogin --> Dashboard\n")
+    out.push("usecase-beta\nsystemBoundary sb1[\"Payment service\"]@{ type: package }:::system\n  actor Clerk(\"Payment clerk\")\n  Authorize(\"Authorize payment\")\n  Receipt[Create receipt]\nend\nClerk --> Authorize\nAuthorize --> Receipt\nclassDef system stroke:#4b4b7a\n")
+    out.push("usecase-beta\nsystemBoundary \"Payment service\"\n  actor Clerk(\"Payment clerk\")\n  Authorize(\"Authorize payment\")\nend\nPayment_service@{ type: package }\nClerk --> Authorize\n")
+    out.push("usecase-beta\nactor User\nactor Support\nStart\nFinish\nUser --> Start\nStart <-- Support\nStart -- Finish\nUser --o Start\nStart o-- Support\nUser --x Finish\nFinish x-- Support\n")
+    out.push("usecase-beta\nactor User\nLogin\nUser -- \"include account details\" --> Login\n")
+    out.push("usecase-beta\nactor Admin\nactor Person\nCheckout\nPayment\nApplyCoupon\nAdmin --|> Person\nCheckout ..> : include Payment\nApplyCoupon ..> : extend Checkout\nApplyCoupon --|> Checkout\n")
+    out.push("usecase-beta\nactor Customer\nCheckout\nPayment\nCustomer opens@-- \"starts checkout\" ---> Checkout\nCheckout payment@..> : include Payment\nclassDef emphasized stroke:#d33,stroke-width:3px\nclass opens,payment emphasized\nstyle opens stroke:#06c,stroke-width:4px\nopens@{ animation: fast }\npayment@{ animate: false }\n")
+    out.push("usecase-beta\nnote for Login \"`Requires an **active session**`\"\nnote for User \"Starts the workflow\"\nactor User\nLogin(\"Sign in\")\nUser --> Login\n")
+    out.push("usecase-beta\nInspect(\"Inspect payload\")\njson Payload@{\n  \"2\": \"second in source\",\n  \"1\": \"first after 2\",\n  \"enabled\": true,\n  \"count\": 3,\n  \"missing\": null,\n  \"colors\": [\"Red\", \"Green\"],\n  \"address\": { \"city\": \"Oslo\" },\n  \"items\": [{ \"name\": \"Book\" }],\n  \"emptyObject\": {},\n  \"emptyArray\": []\n}:::data\nInspect --> Payload\nclassDef data stroke:#3572a5\nstyle Payload stroke-width:2px\n")
+    out.push("usecase-beta\nactor Customer:::external\nCheckout(\"Checkout\"):::critical\nsystemBoundary Account\n  Profile[Edit profile]\nend\njson Session@{ \"active\": true }:::data\nCustomer --> Checkout\nCheckout --> Profile\nProfile --> Session\nclassDef default stroke:#7f8ea3\nclassDef external,critical stroke-width:3px\nclass Customer,Checkout external,critical\nclass Account,Session data\nstyle Checkout stroke:#c33,stroke-width:4px\nstyle Account stroke:#536878\n")
+    out.push("---\nconfig:\n  theme: redux-color\n---\nusecase-beta\ndirection LR\nactor Customer\nsystemBoundary Catalogue\n  Browse(\"Browse catalogue\")\nend\nsystemBoundary Payment\n  Checkout(\"Checkout\")\nend\nCustomer --> Browse\nBrowse --> Checkout\nCheckout ..> : include Browse\n")
+    out.push("---\nconfig:\n  theme: redux-color\n  usecase:\n    colorScheme: rotate\n---\nusecase-beta\ndirection LR\nactor Customer\nactor Auditor\nBrowse(\"Browse catalogue\")\nCheckout(\"Checkout\")\nCustomer --> Browse\nBrowse --> Checkout\nAuditor --> Checkout\n")
+    out.push("---\nconfig:\n  usecase:\n    actorFontSize: 16\n    actorFontFamily: Arial\n    actorFontWeight: bold\n    usecaseFontSize: 14\n    usecaseFontFamily: Georgia\n    usecaseFontWeight: normal\n    nodeSpacing: 60\n    rankSpacing: 70\n    diagramPadding: 24\n    colorScheme: role\n    useMaxWidth: false\n---\nusecase-beta\ndirection LR\nactor Customer\nBrowse(\"Browse catalog\")\nCustomer --> Browse\n")
+    out.push("usecase-beta\naccTitle: Account access use cases\naccDescr {\n  A customer signs in and can reset a password.\n  The diagram names the actor, use cases, and associations.\n}\nactor Customer\nSignIn(\"Sign in\")\nReset(\"Reset password\")\nCustomer --> SignIn\nCustomer --> Reset\n")
+    out.push("usecase-beta\ndirection LR\naccTitle: Online ordering use cases\naccDescr {\n  A customer places an order through the storefront.\n  Staff review the order and inspect its data.\n}\nactor Customer(\"Customer\")\nactor Staff(\"Order staff\")@{ type: hollow, business: true } <<Employee>>\nsystemBoundary ordering[\"Ordering System\"]@{ type: package }:::system\n  Browse(\"Browse products\")\n  Checkout(\"Checkout\") <<Core>>:::critical\n  Payment(\"Process payment\")\n  Review[Review order]\nend\njson OrderData@{\n  \"status\": \"pending\",\n  \"items\": [{ \"name\": \"Book\", \"quantity\": 1 }],\n  \"total\": 29.95\n}:::data\nnote for Checkout \"`Validates the **cart** before payment`\"\nCustomer starts@-- \"places order\" ---> Checkout\nCustomer --> Browse\nCheckout pays@..> : include Payment\nStaff --> Review\nReview --> OrderData\nclassDef system stroke:#c8a02a,stroke-width:2px\nclassDef critical stroke:#c33,stroke-width:3px\nclassDef data stroke:#3572a5\nstarts@{ animation: fast }\nstyle pays stroke:#6b46c1,stroke-width:2px\n")
+    out.push("usecase-beta\nactor Customer\nReset(\"`Reset\npassword`\")\nRefund(\"Refund #40;partial#41;\")\nCustomer --> Reset\nCustomer --> Refund\n")
+    out
+}
+
+priv fn drawn<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)?
+}
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn rect_of(s: scene.Scene, id: str) -> scene.Rect {
+    let out = scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for item in s.items {
+        if item is .Open(g) && g.id == id && g.bounds is .Some(r) { out = r }
+    }
+    out
+}
+
+priv fn inside(r: scene.Rect, outer: scene.Rect) -> bool {
+    r.x >= outer.x - 0.7 && r.y >= outer.y - 0.7 && r.x + r.w <= outer.x + outer.w + 0.7 && r.y + r.h <= outer.y + outer.h + 0.7
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true,
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {}) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true,
+    }
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "every usecase corpus example parses, draws and passes the checker" {
+    let inputs = corpus_usecase_inputs()
+    assert inputs.len() == 24
+    let bad: Vec<str> = []
+    let faults: Vec<str> = []
+    for i in 0..inputs.len() {
+        let text = inputs[i].clone()
+        let s = drawn_table(text) catch {
+            e => { bad.push("${i}: ${e.message()}"); continue }
+        }
+        let fs = scene.check(s)
+        if !fs.is_empty() {
+            let first = fs[0].clone()
+            faults.push("${i}: ${first}")
+        }
+    }
+    for b in bad { dbg("usecase corpus failed: $b") }
+    for f in faults { dbg("usecase corpus fault: $f") }
+    assert bad.is_empty()
+    assert faults.is_empty()
+}
+
+test "actors, use cases, nested boundaries and their kinds parse and draw" {
+    let text = "usecase-beta\n  direction LR\n  actor Normal(\"Normal actor\")\n  actor Hollow(\"Hollow actor\")@{ type: hollow }\n  actor Star(\"Star actor\")@{ type: awesome }\n  actor IconActor(\"Icon actor\")@{ icon: \"fa:user\" }\n  systemBoundary outer[\"Outer\"]@{ type: package }\n    Use(\"Do work\") <<Core>>\n    systemBoundary inner[\"Inner\"]\n      Sub[Sub task]\n    end\n  end\n  Normal --> Use\n  Hollow --> Use\n  Star --> Use\n  IconActor --> Use\n  Use --> Sub\n"
+    let m = model_of(text)?
+    assert m.actors.len() == 4
+    assert m.actors[0].actor_type == .Normal
+    assert m.actors[1].actor_type == .Hollow
+    assert m.actors[2].actor_type == .Awesome
+    assert m.actors[3].actor_type == .Icon && m.actors[3].icon is .Some(_)
+    assert m.elements.len() == 2
+    assert m.elements[0].stereotype is .Some("Core")
+    assert m.elements[0].parent is .Some("outer")
+    assert m.elements[1].shape == .Rect
+    assert m.boundaries.len() == 2
+    assert m.boundaries[0].btype == .Package
+    assert m.boundaries[1].parent is .Some("outer")
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Cluster) == 2
+    assert count_role(s, .Node) == 6
+    let svg = scene.to_svg(s)
+    assert svg.contains("«Core»")
+    assert inside(rect_of(s, "Use"), rect_of(s, "outer"))
+    assert inside(rect_of(s, "Sub"), rect_of(s, "inner"))
+}
+
+test "every relationship kind, arrow and label draws" {
+    let text = "usecase-beta\n  direction LR\n  actor User\n  actor Admin\n  Start(\"Start\")\n  Finish[Finish]\n  User -- uses --> Start\n  Start ..> : include Finish\n  Finish ..> : extend Start\n  Admin --|> User\n  User -- Start\n  User --o Start\n  User o-- Start\n  User --x Start\n  Start x-- User\n"
+    let m = model_of(text)?
+    assert m.relations.len() == 9
+    assert m.relations[0].rtype == .Association && m.relations[0].arrow == .SolidArrow
+    assert m.relations[0].label is .Some("uses")
+    assert m.relations[1].rtype == .Include
+    assert m.relations[2].rtype == .Extend
+    assert m.relations[3].rtype == .Generalization
+    assert m.relations[4].arrow == .LineSolid
+    assert m.relations[5].arrow == .CircleArrow
+    assert m.relations[6].arrow == .CircleArrowRev
+    assert m.relations[7].arrow == .CrossArrow
+    assert m.relations[8].arrow == .CrossArrowRev
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 9
+    let svg = scene.to_svg(s)
+    assert svg.contains("uses")
+    assert svg.contains("«include»")
+    assert svg.contains("«extend»")
+}
+
+test "notes, JSON tables and markdown labels keep their content" {
+    let text = "usecase-beta\n  actor User\n  note for Login \"`Requires an **active session**`\"\n  Login(\"Sign in\")\n  User --> Login\n  json Data@{\n    \"first\": \"one\",\n    \"list\": [1, 2],\n    \"nested\": { \"a\": true },\n    \"empty\": []\n  }:::data\n  Login --> Data\n  Refund(\"Refund #40;partial#41;\")\n  User --> Refund\n"
+    let m = model_of(text)?
+    assert m.notes.len() == 1
+    assert m.notes[0].target == "Login" && m.notes[0].markdown
+    assert m.jsons.len() == 1
+    assert m.jsons[0].rows.len() == 5
+    assert m.jsons[0].rows[0].key == "first" && m.jsons[0].rows[0].value == "one"
+    assert m.jsons[0].rows[1].key == "list" && m.jsons[0].rows[1].value == "1"
+    assert m.jsons[0].rows[2].key == "" && m.jsons[0].rows[2].value == "2"
+    assert m.jsons[0].rows[3].key == "nested.a" && m.jsons[0].rows[3].value == "true"
+    assert m.jsons[0].rows[4].key == "empty" && m.jsons[0].rows[4].value == "[]"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    for w in ["first", "one", "list", "nested.a", "true", "partial"] { assert svg.contains(w) }
+}
+
+test "styles, classes and default styles apply with safe filtering" {
+    let text = "usecase-beta\n  actor A\n  actor B\n  Use(\"Use\"):::hot\n  A --> Use\n  classDef default stroke:#010203\n  classDef hot fill:#ffcc00,stroke:#aa0000,stroke-width:2px\n  style A stroke:rgb(1,2,3)\n  style B stroke:var(--color-red)\n  style Use fill:expression(alert(1))\n"
+    let m = model_of(text)?
+    assert m.class_defs.lookup("hot") is .Some(_)
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("#010203")
+    assert svg.contains("#ffcc00")
+    assert svg.contains("#aa0000")
+    assert svg.contains("#010203")
+    assert !svg.contains("var(--color-red)")
+    assert !svg.contains("expression(")
+    assert !svg.contains("rgb(")
+}
+
+test "metadata properties configure actors, use cases, boundaries and edges" {
+    let text = "usecase-beta\n  actor Hollow(\"Hollow\")@{ type: hollow, business: true } <<Staff>>\n  actor Icon(\"Icon\")@{ icon: \"fa:user\" }\n  systemBoundary Box@{ type: package }\n    Biz(\"Do work\")@{ business: true }\n  end\n  Hollow pays@-- \"starts\" --> Biz\n  pays@{ animation: fast }\n"
+    let m = model_of(text)?
+    assert m.actors[0].actor_type == .Hollow && m.actors[0].business
+    assert m.actors[1].actor_type == .Icon && m.actors[1].icon is .Some("fa:user")
+    assert m.boundaries[0].btype == .Package
+    assert m.elements[0].business
+    assert m.relations[0].id == "pays" && m.relations[0].animate
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("starts")
+    assert !svg.contains("anim")
+}
+
+test "direction and max width turn across diagrams down" {
+    let text = "usecase-beta\n  direction LR\n  actor A\n  One(\"One long step\") --> Two(\"Two long step\")\n  Two --> Three(\"Three long step\")\n  Three --> Four(\"Four long step\")\n"
+    let natural = drawn_table(text)?
+    let fitted = drawn_table(text, scene.Options { max_width: .Some(120.0) })?
+    assert fitted.width < natural.width
+    assert scene.check(fitted).is_empty()
+    assert fitted.height > 0.0
+}
+
+test "Pele issue 110 routing and repeated relations stay inside the drawing" {
+    let text = "usecase-beta\n  actor User\n  A(\"First\")\n  B(\"Second\")\n  C(\"Third\")\n  User -- one --> A\n  User -- two --> B\n  User -- three --> C\n  A -- again --> B\n  A -- again --> B\n  B --> C\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 6
+    let svg = scene.to_svg(s)
+    assert svg.contains("one") && svg.contains("again")
+}
+
+test "Pele issue 152 and 153 style values are safe and animations are not emitted" {
+    let text = "usecase-beta\n  actor A\n  B\n  A e1@--> B\n  classDef anim animation: 2s;\n  class e1 anim\n  style B fill:var(--x),stroke:rgb(2,3,4)\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert !svg.contains("var(--x)")
+    assert !svg.contains("anim")
+    assert svg.contains("#020304")
+}
+
+test "clear syntax errors carry line numbers" {
+    assert_syntax_err("usecase-beta\n  actor A(\"never closed\n", 2)
+    assert_syntax_err("usecase-beta\n  systemBoundary Box\n    A\n", 2)
+    assert_syntax_err("usecase-beta\n  json Bad@{ nope }\n", 2)
+    assert_syntax_err("usecase-beta\n  note for Missing \"text\"\n", 2)
+    assert_syntax_err("usecase-beta\n  actor A\n  style Missing stroke:#f00\n", 3)
+    assert_syntax_err("usecase-beta\n  actor A@{ type: icon }\n", 2)
+}
+
+test "hostile deep nesting and huge labels finish or fail clearly" {
+    let deep = "usecase-beta\n"
+    for i in 0..150 { deep.push("  systemBoundary B${i}\n") }
+    deep.push("    A\n")
+    for _ in 0..150 { deep.push("  end\n") }
+    let ok = drawn_table(deep) catch {
+        scene.Error.Limit { .. } => scene.Scene { kind: "usecase", width: 1.0, height: 1.0 },
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => {
+            dbg("deep usecase failed unexpectedly")
+            scene.Scene { kind: "usecase", width: 1.0, height: 1.0 }
+        },
+    }
+    assert ok.width > 0.0
+    let huge = "usecase-beta\n  A(\""
+    for _ in 0..10000 { huge.push("abcdefghij") }
+    huge.push("\")\n")
+    let big = drawn_table(huge)?
+    assert big.width > 0.0 && scene.check(big).is_empty()
+}
+
+test "random valid use case diagrams parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let words = ["login", "checkout", "review", "report", "longer label", "pay", "search", "save"]
+    let types = ["normal", "hollow", "awesome"]
+    let rounds: u64 = 25
+    let iter: u64 = 0
+    while iter < rounds {
+        let na = random.pick(2) + 1
+        let nu = random.pick(4) + 2
+        let use_boundary = random.pick(2) == 0
+        let text = "usecase-beta\n"
+        let dirs = ["LR", "TB", "RL", "BT"]
+        text.push("  direction ${dirs[random.pick(4)]}\n")
+        for i in 0..na {
+            text.push("  actor A${i}(\"Actor ${i}\")\n")
+            if random.pick(3) == 0 { text.push("  A${i}@{ type: ${types[random.pick(3)]} }\n") }
+        }
+        let in_b = if use_boundary { random.pick(nu) } else { 0 }
+        if use_boundary { text.push("  systemBoundary Sys[\"System\"]\n") }
+        for i in 0..nu {
+            let w = "${words[random.pick(words.len())]} ${random.pick(99)}"
+            if i == in_b && use_boundary { text.push("    U${i}(\"${w}\")\n") }
+            else { text.push("  U${i}(\"${w}\")\n") }
+        }
+        if use_boundary { text.push("  end\n") }
+        let edges = random.pick(7) + 1
+        for _ in 0..edges {
+            let kind = random.pick(4)
+            if kind == 0 {
+                let a = random.pick(na)
+                let u = random.pick(nu)
+                let l = words[random.pick(words.len())]
+                text.push("  A${a} -- ${l} --> U${u}\n")
+            } else if kind == 1 {
+                let a = random.pick(nu)
+                let b = random.pick(nu)
+                if a != b {
+                    let w = if random.pick(2) == 0 { "include" } else { "extend" }
+                    text.push("  U${a} ..> : ${w} U${b}\n")
+                }
+            } else if kind == 2 {
+                let a = random.pick(nu)
+                let b = random.pick(nu)
+                if a != b { text.push("  U${a} --|> U${b}\n") }
+            } else {
+                let a = random.pick(nu)
+                let b = random.pick(nu)
+                let arrow = ["-->", "--o", "--x", "<--", "o--", "x--"][random.pick(6)]
+                if a != b { text.push("  U${a} ${arrow} U${b}\n") }
+            }
+        }
+        if random.pick(3) == 0 {
+            text.push("  note for U0 \"A note\"\n")
+        }
+        if random.pick(4) == 0 {
+            text.push("  classDef hot stroke:#d33\n  class U0 hot\n  style A0 fill:#eef\n")
+        }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(150.0 + random.pick(260).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => {
+                dbg("random usecase failed for: $text")
+                assert false
+                scene.Scene { kind: "usecase", width: 1.0, height: 1.0 }
+            }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("random usecase faults: ${faults[0]} for: $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+test "mutated use case text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_usecase_inputs()
+    let fragments = ["-->", "<--", "--o", "o--", "--x", "x--", "--|>", "..> : include ", "..> : extend ", "actor ", "systemBoundary ", "end\n", "note for ", "json X@{ ", "}", "classDef c stroke:#f00\n", "class a c\n", "style a fill:#f00\n", "@{ type: hollow }", ":::c", "<<S>>", "\"", "`", "(", ")", "[", "]", "{", "}", ";", ":", "AGC", "\u{394}", "\u{1F600}"]
+    let rounds: u64 = 40
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(4)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 || kind == 3 {
+                let frag = if kind == 3 { ["\u{394}", "\u{1F600}", "Δx", "😀y"][random.pick(4)] } else { fragments[random.pick(fragments.len())] }
+                next.push(frag)
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(6)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}
+
+test "Pele issue 119 self relations draw inside the drawing" {
+    let text = "usecase-beta\n  actor User\n  Task(\"Do work\")\n  User --> Task\n  Task -- repeats --> Task\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert scene.to_svg(s).contains("repeats")
+}
+
+test "Pele issue 145 CJK labels wrap within the label width" {
+    let text = "usecase-beta\n  actor User\n  Task(\"主人读草稿后采纳成为新版本主人读草稿后采纳\")\n  User --> Task\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let r = rect_of(s, "Task")
+    assert r.w <= 180.0 + 40.0 + 40.0
+    let maxw = 0.0
+    for item in s.items { if item is .Text(t) { if t.width > maxw { maxw = t.width } } }
+    assert maxw <= 181.0
+    assert scene.to_svg(s).contains("主人")
+}

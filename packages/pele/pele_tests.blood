@@ -40,6 +40,9 @@ test "a wide character anywhere in any diagram never traps" {
         "treeView-beta\n├── src/\n│   ├── App.tsx :::highlight icon(logos:react) ## main component\n│   └── index.ts ## entry point\n├── .env ## environment variables\n├── Dockerfile\n└── package.json\n",
         "journey\n    title My working day\n    section Go to work\n      Make tea: 5: Me\n      Go upstairs: 3: Me\n      Do work: 1: Me, Cat\n    section Go home\n      Go downstairs: 5: Me\n      Sit down: 5: Me\n",
         "---\nconfig:\n  pie:\n    textPosition: 0.5\n    donutHole: 0.2\n    highlightSlice: Potassium\n  themeVariables:\n    pieOuterStrokeWidth: \"5px\"\n---\npie showData\n    title Key elements in Product X\n    \"Calcium\" : 42.96\n    \"Potassium\" : 50.05\n    \"Magnesium\" : 10.01\n    \"Iron\" :  5\n",
+        "swimlane-beta LR\n  subgraph A\n    a[Start] --> b[End]\n  end\n",
+        "usecase-beta\n  actor A\n  systemBoundary S\n    U(\"Use\")\n  end\n  A --> U\n",
+        "agentflow-beta TB\n  flow F[\"Flow\"]\n    a[\"A\"]@{ shape: input } --> b[\"B\"]@{ shape: action }\n  end\n",
     ]
     let drawn: u64 = 0
     for text in texts {

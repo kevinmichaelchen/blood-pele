@@ -1,0 +1,8 @@
+/// Mermaid agentflow diagrams.
+Package {
+    name: "agentflow"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scene" }, Dep { name: "graph" }, Dep { name: "flowchart" }]
+}

@@ -2,7 +2,7 @@
 namespace flowchart
 
 @derive(Copy)
-priv struct Conf {
+pub struct Conf {
     pub base: f64,
     pub edge_size: f64,
     pub wrap: f64,
@@ -43,7 +43,7 @@ priv fn cfg_positive(src: scene.Source, key: str, fallback: f64) -> f64 {
     fallback
 }
 
-priv fn make_conf(src: scene.Source, options: scene.Options) -> Conf {
+pub fn make_conf(src: scene.Source, options: scene.Options) -> Conf {
     let base = options.font_size
     let curve = parse_curve_name(src.text("flowchart.curve") ?? "basis") ?? .Smooth
     Conf {
@@ -85,7 +85,7 @@ priv fn node_style(model: Flowchart, id: str, classes: Vec<str>) -> Style {
     resolve_style(model, Style {}, id, classes, true)
 }
 
-priv fn cluster_style(model: Flowchart, id: str, classes: Vec<str>) -> Style {
+pub fn cluster_style(model: Flowchart, id: str, classes: Vec<str>) -> Style {
     resolve_style(model, Style {}, id, classes, false)
 }
 
@@ -128,7 +128,7 @@ pub fn without_icons(text: str) -> str {
     if kept.trim().is_empty() { name } else { kept }
 }
 
-priv fn measure_nodes<M: scene.Measure>(model: Flowchart, conf: Conf, wrap: f64, m: M) -> Vec<NodeView> {
+pub fn measure_nodes<M: scene.Measure>(model: Flowchart, conf: Conf, wrap: f64, m: M) -> Vec<NodeView> {
     let out: Vec<NodeView> = []
     for n in model.nodes {
         let st = node_style(model, n.id, n.classes)
@@ -156,7 +156,7 @@ priv fn measure_nodes<M: scene.Measure>(model: Flowchart, conf: Conf, wrap: f64,
     out
 }
 
-priv fn measure_clusters<M: scene.Measure>(model: Flowchart, conf: Conf, wrap: f64, m: M) -> Vec<ClusterView> {
+pub fn measure_clusters<M: scene.Measure>(model: Flowchart, conf: Conf, wrap: f64, m: M) -> Vec<ClusterView> {
     let out: Vec<ClusterView> = []
     for c in model.clusters {
         let st = cluster_style(model, c.id, c.classes)
@@ -172,7 +172,7 @@ priv fn measure_clusters<M: scene.Measure>(model: Flowchart, conf: Conf, wrap: f
     out
 }
 
-priv fn build_id_maps(model: Flowchart) -> (Map<str, u64>, Map<str, u64>) {
+pub fn build_id_maps(model: Flowchart) -> (Map<str, u64>, Map<str, u64>) {
     let nodes: Map<str, u64> = Map.new()
     let clusters: Map<str, u64> = Map.new()
     for i in 0..model.nodes.len() { nodes.insert(model.nodes[i].id.clone(), i) }
@@ -180,13 +180,13 @@ priv fn build_id_maps(model: Flowchart) -> (Map<str, u64>, Map<str, u64>) {
     (nodes, clusters)
 }
 
-priv fn endpoint_for(id: str, nodes: Map<str, u64>, clusters: Map<str, u64>) -> graph.Endpoint {
+pub fn endpoint_for(id: str, nodes: Map<str, u64>, clusters: Map<str, u64>) -> graph.Endpoint {
     if nodes.lookup(id) is .Some(i) { return .Node(i.to_u32()) }
     if clusters.lookup(id) is .Some(c) { return .Cluster(c.to_u32()) }
     .Node(0)
 }
 
-priv fn measure_edges<M: scene.Measure>(model: Flowchart, conf: Conf, wrap: f64, m: M, nodes: Map<str, u64>, clusters: Map<str, u64>) -> Vec<EdgeView> {
+pub fn measure_edges<M: scene.Measure>(model: Flowchart, conf: Conf, wrap: f64, m: M, nodes: Map<str, u64>, clusters: Map<str, u64>) -> Vec<EdgeView> {
     let out: Vec<EdgeView> = []
     for i in 0..model.edges.len() {
         let e = model.edges[i]
