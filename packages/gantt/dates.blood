@@ -1,0 +1,739 @@
+/// Calendar arithmetic and date formatting, independent of the clock and time zone.
+namespace gantt
+
+priv const MS_SECOND: i64 = 1000
+priv const MS_MINUTE: i64 = 60_000
+priv const MS_HOUR: i64 = 3_600_000
+priv const MS_DAY: i64 = 86_400_000
+/// Years beyond this are refused rather than allowed to overflow coordinates.
+pub const MAX_YEAR: i64 = 1_000_000
+
+@derive(Copy, Eq, Show)
+pub struct Parts {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+    pub hour: i64
+    pub minute: i64
+    pub second: i64
+    pub milli: i64
+    /// 0 is Sunday.
+    pub weekday: i64
+}
+
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    if a >= 0 { a / b } else { -((-a + b - 1) / b) }
+}
+
+pub fn floor_mod(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }
+
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = floor_div(yy, 400)
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let zz = z + 719468
+    let era = floor_div(zz, 146097)
+    let doe = zz - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let ys = if m <= 2 { y + 1 } else { y }
+    (ys, m, d)
+}
+
+pub fn is_leap(y: i64) -> bool {
+    floor_mod(y, 4) == 0 && (floor_mod(y, 100) != 0 || floor_mod(y, 400) == 0)
+}
+
+pub fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 => if is_leap(y) { 29 } else { 28 }
+        _ => 0
+    }
+}
+
+pub fn parts_from_ms(ms: i64) -> Parts {
+    let days = floor_div(ms, MS_DAY)
+    let rem = ms - days * MS_DAY
+    let (y, m, d) = civil_from_days(days)
+    let hour = rem / MS_HOUR
+    let rest = rem - hour * MS_HOUR
+    let minute = rest / MS_MINUTE
+    let rest2 = rest - minute * MS_MINUTE
+    let second = rest2 / MS_SECOND
+    let milli = rest2 - second * MS_SECOND
+    Parts { year: y, month: m, day: d, hour, minute, second, milli, weekday: floor_mod(days + 4, 7) }
+}
+
+pub fn parts_to_ms(y: i64, m: i64, d: i64, hour: i64, minute: i64, second: i64, milli: i64) -> i64 {
+    days_from_civil(y, m, d) * MS_DAY + hour * MS_HOUR + minute * MS_MINUTE + second * MS_SECOND + milli
+}
+
+pub fn add_days(ms: i64, days: i64) -> i64 { ms + days * MS_DAY }
+
+pub fn add_months(ms: i64, months: i64) -> i64 {
+    let p = parts_from_ms(ms)
+    let total = p.year * 12 + (p.month - 1) + months
+    let ny = floor_div(total, 12)
+    let nm = floor_mod(total, 12) + 1
+    let dmax = days_in_month(ny, nm)
+    let nd = std.num.min(p.day, dmax)
+    parts_to_ms(ny, nm, nd, p.hour, p.minute, p.second, p.milli)
+}
+
+/// Adds `value` of `unit`; calendar units clamp the day to the end of a shorter month.
+pub fn add_unit(ms: i64, value: f64, unit: str) -> i64 {
+    match unit {
+        "ms" => ms + std.f64.round(value).to_i64(),
+        "s" => ms + std.f64.round(value * 1000.0).to_i64(),
+        "m" => ms + std.f64.round(value * 60_000.0).to_i64(),
+        "h" => ms + std.f64.round(value * 3_600_000.0).to_i64(),
+        "d" => ms + std.f64.round(value * 86_400_000.0).to_i64(),
+        "w" => ms + std.f64.round(value * 604_800_000.0).to_i64(),
+        "M" => add_months(ms, std.f64.trunc(value).to_i64()),
+        "y" => add_months(ms, std.f64.trunc(value).to_i64() * 12),
+        _ => ms,
+    }
+}
+
+/// The week number of a year for %U (Sunday) and %W (Monday), with days before the first start as 0.
+fn week_of_year(p: Parts, week_start: i64) -> i64 {
+    let day = days_from_civil(p.year, p.month, p.day)
+    let jan1 = days_from_civil(p.year, 1, 1)
+    let jan_wd = floor_mod(jan1 + 4, 7)
+    let offset = floor_mod(jan_wd - week_start, 7)
+    let first = jan1 + floor_mod(7 - offset, 7)
+    if day < first { 0 } else { (day - first) / 7 + 1 }
+}
+
+fn month_name(m: i64) -> str {
+    match m {
+        1 => "January", 2 => "February", 3 => "March", 4 => "April",
+        5 => "May", 6 => "June", 7 => "July", 8 => "August",
+        9 => "September", 10 => "October", 11 => "November", _ => "December",
+    }
+}
+
+fn weekday_name(w: i64) -> str {
+    match w {
+        0 => "Sunday", 1 => "Monday", 2 => "Tuesday", 3 => "Wednesday",
+        4 => "Thursday", 5 => "Friday", _ => "Saturday",
+    }
+}
+
+fn month_from_name(name: str) -> i64 {
+    let low = std.text.ascii_lower_str(name)
+    for m in 1..13 {
+        let full = std.text.ascii_lower_str(month_name(m.to_i64()))
+        let short = full[0..3].clone()
+        if low == full || low == short { return m.to_i64() }
+    }
+    0
+}
+
+fn weekday_from_name(name: str) -> i64 {
+    let low = std.text.ascii_lower_str(name)
+    for w in 0..7 {
+        let full = std.text.ascii_lower_str(weekday_name(w.to_i64()))
+        let short = full[0..3].clone()
+        if low == full || low == short { return w.to_i64() }
+    }
+    -1
+}
+
+fn pad_num(mut out: str, value: i64, width: u64, fill: str) {
+    let v = value
+    if v < 0 {
+        out.push("-")
+        v = -v
+    }
+    let digits = ""
+    std.text.push_u64(mut digits, v.to_u64())
+    let need = width - if digits.len() < width { digits.len() } else { width }
+    for _ in 0..need { out.push(fill) }
+    out.push(digits)
+}
+
+fn push_pad2(mut out: str, v: i64) { pad_num(mut out, v, 2, "0") }
+fn push_pad3(mut out: str, v: i64) { pad_num(mut out, v, 3, "0") }
+fn push_pad4(mut out: str, v: i64) { pad_num(mut out, v, 4, "0") }
+
+fn ordinal_suffix(n: i64) -> str {
+    let v = floor_mod(n, 100)
+    if v >= 11 && v <= 13 { "th" }
+    else { match floor_mod(n, 10) { 1 => "st", 2 => "nd", 3 => "rd", _ => "th" } }
+}
+
+/// Formats `ms` with Mermaid's dateFormat tokens.
+pub fn format_date(ms: i64, template: str) -> str {
+    let tmpl = template.trim().clone()
+    if tmpl.is_empty() { return format_date(ms, "YYYY-MM-DD") }
+    if tmpl == "X" {
+        let s = ""
+        std.text.push_i64(mut s, floor_div(ms, 1000))
+        return s
+    }
+    if tmpl == "x" {
+        let s = ""
+        std.text.push_i64(mut s, ms)
+        return s
+    }
+    let p = parts_from_ms(ms)
+    let out = ""
+    let n = tmpl.len()
+    let i: u64 = 0
+    while i < n {
+        let rest = tmpl[i..n].clone()
+        if rest.starts_with("[") {
+            let end = rest.find_from("]", 1) catch { NotFound => rest.len() }
+            if end > 1 { out.push(rest[1..end]) }
+            i += end + 1
+            continue
+        }
+        if rest.starts_with("YYYY") { push_pad4(mut out, p.year); i += 4 }
+        else if rest.starts_with("YY") { push_pad2(mut out, floor_mod(p.year, 100)); i += 2 }
+        else if rest.starts_with("MMMM") { out.push(month_name(p.month)); i += 4 }
+        else if rest.starts_with("MMM") { let s = month_name(p.month); out.push(s[0..3].clone()); i += 3 }
+        else if rest.starts_with("MM") { push_pad2(mut out, p.month); i += 2 }
+        else if rest.starts_with("M") { out.push("${p.month}"); i += 1 }
+        else if rest.starts_with("Do") { out.push("${p.day}${ordinal_suffix(p.day)}"); i += 2 }
+        else if rest.starts_with("DD") { push_pad2(mut out, p.day); i += 2 }
+        else if rest.starts_with("D") { out.push("${p.day}"); i += 1 }
+        else if rest.starts_with("dddd") { out.push(weekday_name(p.weekday)); i += 4 }
+        else if rest.starts_with("ddd") { let s = weekday_name(p.weekday); out.push(s[0..3].clone()); i += 3 }
+        else if rest.starts_with("dd") { let s = weekday_name(p.weekday); out.push(s[0..2].clone()); i += 2 }
+        else if rest.starts_with("d") { out.push("${p.weekday}"); i += 1 }
+        else if rest.starts_with("HH") { push_pad2(mut out, p.hour); i += 2 }
+        else if rest.starts_with("H") { out.push("${p.hour}"); i += 1 }
+        else if rest.starts_with("hh") { let h = if p.hour % 12 == 0 { 12 } else { p.hour % 12 }; push_pad2(mut out, h); i += 2 }
+        else if rest.starts_with("h") { let h = if p.hour % 12 == 0 { 12 } else { p.hour % 12 }; out.push("${h}"); i += 1 }
+        else if rest.starts_with("mm") { push_pad2(mut out, p.minute); i += 2 }
+        else if rest.starts_with("m") { out.push("${p.minute}"); i += 1 }
+        else if rest.starts_with("ss") { push_pad2(mut out, p.second); i += 2 }
+        else if rest.starts_with("s") { out.push("${p.second}"); i += 1 }
+        else if rest.starts_with("SSS") { push_pad3(mut out, p.milli); i += 3 }
+        else if rest.starts_with("SS") { push_pad2(mut out, p.milli / 10); i += 2 }
+        else if rest.starts_with("S") { out.push("${p.milli / 100}"); i += 1 }
+        else if rest.starts_with("A") { out.push(if p.hour < 12 { "AM" } else { "PM" }); i += 1 }
+        else if rest.starts_with("a") { out.push(if p.hour < 12 { "am" } else { "pm" }); i += 1 }
+        else if rest.starts_with("Q") { out.push("${floor_div(p.month - 1, 3) + 1}"); i += 1 }
+        else if rest.starts_with("Z") { out.push("+0000"); i += 1 }
+        else {
+            let d = std.text.decode_char(tmpl, i)
+            std.text.push_char(mut out, d.c)
+            i += d.len
+        }
+    }
+    out
+}
+
+@derive(Copy)
+struct Read {
+    pos: u64,
+    ok: bool = true,
+}
+
+fn read_digits(s: str, r: Read, min: u64, max: u64) -> (i64, Read) {
+    let n = s.len()
+    let at = r.pos
+    let count: u64 = 0
+    let value: i64 = 0
+    while at + count < n && count < max {
+        let b = s.byte(at + count)
+        if b < 48 || b > 57 { break }
+        value = value * 10 + (b - 48).to_i64()
+        count += 1
+    }
+    if count < min { return (0, Read { pos: r.pos, ok: false }) }
+    (value, Read { pos: at + count })
+}
+
+fn read_word(s: str, r: Read) -> (str, Read) {
+    let n = s.len()
+    let at = r.pos
+    let start = at
+    while at < n {
+        let b = s.byte(at)
+        let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if !alpha { break }
+        at += 1
+    }
+    if at == start { return ("", Read { pos: start, ok: false }) }
+    (s[start..at].clone(), Read { pos: at })
+}
+
+/// Strictly parses `input` with Mermaid's dateFormat tokens. Fields left out come from `anchor`.
+pub fn parse_date(input: str, template: str, anchor: i64) -> Option<i64> {
+    let text = input.trim().clone()
+    let tmpl = template.trim().clone()
+    if tmpl.is_empty() { return parse_date(input, "YYYY-MM-DD", anchor) }
+    if tmpl == "X" || tmpl == "x" {
+        if text.is_empty() { return .None }
+        let b0 = text.byte(0)
+        if !(b0 == 45 || (b0 >= 48 && b0 <= 57)) { return .None }
+        let i: u64 = if b0 == 45 { 1 } else { 0 }
+        if i >= text.len() { return .None }
+        while i < text.len() {
+            let b = text.byte(i)
+            if b < 48 || b > 57 { return .None }
+            i += 1
+        }
+        let v = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+        if !std.f64.is_finite(v) { return .None }
+        let ms = if tmpl == "X" { std.f64.round(v * 1000.0).to_i64() } else { std.f64.round(v).to_i64() }
+        return .Some(ms)
+    }
+    let y_opt: Option<i64> = .None
+    let mo_opt: Option<i64> = .None
+    let d_opt: Option<i64> = .None
+    let h_opt: Option<i64> = .None
+    let mi_opt: Option<i64> = .None
+    let s_opt: Option<i64> = .None
+    let ms_opt: Option<i64> = .None
+    let wd_opt: Option<i64> = .None
+    let afternoon: Option<bool> = .None
+    let twelve = false
+    let r = Read { pos: 0 }
+    let n = tmpl.len()
+    let ti: u64 = 0
+    while ti < n && r.ok {
+        let rest = tmpl[ti..n].clone()
+        if rest.starts_with("[") {
+            let end = rest.find_from("]", 1) catch { NotFound => rest.len() }
+            let lit = if end > 1 { rest[1..end].clone() } else { "" }
+            if r.pos + lit.len() > text.len() || text[r.pos..r.pos + lit.len()] != lit {
+                return .None
+            }
+            r.pos += lit.len()
+            ti += end + 1
+            continue
+        }
+        if rest.starts_with("YYYY") {
+            let (v, nr) = read_digits(text, r, 4, 4)
+            if !nr.ok { return .None }
+            r.pos = nr.pos; y_opt = .Some(v); ti += 4
+        } else if rest.starts_with("YY") {
+            let (v, nr) = read_digits(text, r, 2, 2)
+            if !nr.ok { return .None }
+            r.pos = nr.pos; y_opt = .Some(v + if v > 68 { 1900 } else { 2000 }); ti += 2
+        } else if rest.starts_with("MMMM") || rest.starts_with("MMM") {
+            let long = rest.starts_with("MMMM")
+            let (word, nr) = read_word(text, r)
+            if !nr.ok { return .None }
+            let m = month_from_name(word)
+            if m == 0 { return .None }
+            if !long && word.len() < 3 { return .None }
+            r.pos = nr.pos; mo_opt = .Some(m); ti += if long { 4 } else { 3 }
+        } else if rest.starts_with("MM") {
+            let (v, nr) = read_digits(text, r, 1, 2)
+            if !nr.ok { return .None }
+            r.pos = nr.pos; mo_opt = .Some(v); ti += 2
+        } else if rest.starts_with("M") {
+            let (v, nr) = read_digits(text, r, 1, 2)
+            if !nr.ok { return .None }
+            r.pos = nr.pos; mo_opt = .Some(v); ti += 1
+        } else if rest.starts_with("Do") {
+            let (v, nr) = read_digits(text, r, 1, 2)
+            if !nr.ok { return .None }
+            r.pos = nr.pos
+            let suf = ordinal_suffix(v)
+            if r.pos + suf.len() > text.len() || text[r.pos..r.pos + suf.len()] != suf { return .None }
+            r.pos += suf.len(); d_opt = .Some(v); ti += 2
+        } else if rest.starts_with("DD") {
+            let (v, nr) = read_digits(text, r, 1, 2)
+            if !nr.ok { return .None }
+            r.pos = nr.pos; d_opt = .Some(v); ti += 2
+        } else if rest.starts_with("D") {
+            let (v, nr) = read_digits(text, r, 1, 2)
+            if !nr.ok { return .None }
+            r.pos = nr.pos; d_opt = .Some(v); ti += 1
+        } else if rest.starts_with("dddd") || rest.starts_with("ddd") || rest.starts_with("dd") || rest.starts_with("d") {
+            let tok: u64 = if rest.starts_with("dddd") { 4 } else if rest.starts_with("ddd") { 3 } else if rest.starts_with("dd") { 2 } else { 1 }
+            if tok == 1 {
+                let (v, nr) = read_digits(text, r, 1, 1)
+                if !nr.ok { return .None }
+                if v < 0 || v > 6 { return .None }
+                r.pos = nr.pos; wd_opt = .Some(v)
+            } else {
+                let (word, nr) = read_word(text, r)
+                if !nr.ok { return .None }
+                let w = weekday_from_name(word)
+                if w < 0 { return .None }
+                r.pos = nr.pos; wd_opt = .Some(w)
+            }
+            ti += tok
+        } else if rest.starts_with("HH") || rest.starts_with("H") {
+            let tok = if rest.starts_with("HH") { 2 } else { 1 }
+            let (v, nr) = read_digits(text, r, 1, 2)
+            if !nr.ok { return .None }
+            r.pos = nr.pos; h_opt = .Some(v); ti += tok
+        } else if rest.starts_with("hh") || rest.starts_with("h") {
+            let tok = if rest.starts_with("hh") { 2 } else { 1 }
+            let (v, nr) = read_digits(text, r, 1, 2)
+            if !nr.ok { return .None }
+            r.pos = nr.pos; h_opt = .Some(v); twelve = true; ti += tok
+        } else if rest.starts_with("mm") || rest.starts_with("m") {
+            let tok = if rest.starts_with("mm") { 2 } else { 1 }
+            let (v, nr) = read_digits(text, r, 1, 2)
+            if !nr.ok { return .None }
+            r.pos = nr.pos; mi_opt = .Some(v); ti += tok
+        } else if rest.starts_with("ss") || rest.starts_with("s") {
+            let tok = if rest.starts_with("ss") { 2 } else { 1 }
+            let (v, nr) = read_digits(text, r, 1, 2)
+            if !nr.ok { return .None }
+            r.pos = nr.pos; s_opt = .Some(v); ti += tok
+        } else if rest.starts_with("SSS") || rest.starts_with("SS") || rest.starts_with("S") {
+            let tok = if rest.starts_with("SSS") { 3 } else if rest.starts_with("SS") { 2 } else { 1 }
+            let (v, nr) = read_digits(text, r, tok, tok)
+            if !nr.ok { return .None }
+            r.pos = nr.pos
+            ms_opt = .Some(if tok == 3 { v } else if tok == 2 { v * 10 } else { v * 100 })
+            ti += tok
+        } else if rest.starts_with("A") || rest.starts_with("a") {
+            let (word, nr) = read_word(text, r)
+            if !nr.ok { return .None }
+            let up = std.text.ascii_upper_str(word)
+            if up == "AM" { afternoon = .Some(false) }
+            else if up == "PM" { afternoon = .Some(true) }
+            else { return .None }
+            r.pos = nr.pos; ti += 1
+        } else if rest.starts_with("Z") {
+            if r.pos >= text.len() { return .None }
+            let b = text.byte(r.pos)
+            if b == 90 { r.pos += 1; ti += 1; continue }
+            if b != 43 && b != 45 { return .None }
+            let sign: i64 = if b == 43 { 1 } else { -1 }
+            r.pos += 1
+            let (hh, nr1) = read_digits(text, r, 2, 2)
+            if !nr1.ok { return .None }
+            r.pos = nr1.pos
+            if r.pos < text.len() && text.byte(r.pos) == 58 { r.pos += 1 }
+            let (mm, nr2) = read_digits(text, r, 2, 2)
+            if !nr2.ok { return .None }
+            r.pos = nr2.pos
+            // Stored so strict round-trip still checks the fields; all regressions are UTC.
+            let _ = sign * (hh * 60 + mm)
+            ti += 1
+        } else {
+            let b = tmpl.byte(ti)
+            let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            if alpha { return .None }
+            if r.pos >= text.len() || text.byte(r.pos) != b { return .None }
+            r.pos += 1
+            ti += 1
+        }
+    }
+    if !r.ok || r.pos != text.len() { return .None }
+    let ap = parts_from_ms(anchor)
+    let year = y_opt ?? ap.year
+    let month = mo_opt ?? (if y_opt.is_some() { 1 } else { ap.month })
+    let day = d_opt ?? (if y_opt.is_none() && mo_opt.is_none() { ap.day } else { 1 })
+    let mut_hour = h_opt ?? 0
+    if twelve {
+        if afternoon is .Some(true) { if mut_hour < 12 { mut_hour += 12 } }
+        else if afternoon is .Some(false) { if mut_hour == 12 { mut_hour = 0 } }
+    }
+    let hour = mut_hour
+    let minute = mi_opt ?? 0
+    let second = s_opt ?? 0
+    let milli = ms_opt ?? 0
+    if year < -MAX_YEAR || year > MAX_YEAR { return .None }
+    if month < 1 || month > 12 { return .None }
+    if day < 1 || day > days_in_month(year, month) { return .None }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 || milli < 0 || milli > 999 { return .None }
+    let ms = parts_to_ms(year, month, day, hour, minute, second, milli)
+    let p = parts_from_ms(ms)
+    if wd_opt is .Some(w) && p.weekday != w { return .None }
+    if format_date(ms, tmpl) != text { return .None }
+    .Some(ms)
+}
+
+/// Formats `ms` with d3's axisFormat specifiers such as `%Y-%m-%d`.
+pub fn format_axis(ms: i64, spec: str) -> str {
+    if spec.is_empty() { return format_axis(ms, "%Y-%m-%d") }
+    let p = parts_from_ms(ms)
+    let out = ""
+    let n = spec.len()
+    let i: u64 = 0
+    while i < n {
+        let b = spec.byte(i)
+        if b != 37 {
+            let d = std.text.decode_char(spec, i)
+            std.text.push_char(mut out, d.c)
+            i += d.len
+            continue
+        }
+        i += 1
+        if i >= n { out.push("%"); break }
+        let mut_fill = "0"
+        let c0 = spec.byte(i)
+        if c0 == 45 || c0 == 95 || c0 == 48 {
+            mut_fill = if c0 == 95 { " " } else if c0 == 45 { "" } else { "0" }
+            i += 1
+        }
+        if i >= n { break }
+        let c = spec.byte(i)
+        i += 1
+        if c == 101 && mut_fill == "0" { mut_fill = " " }
+        match c {
+            97 => { let s = weekday_name(p.weekday); out.push(s[0..3].clone()) } // a
+            65 => out.push(weekday_name(p.weekday)) // A
+            98 => { let s = month_name(p.month); out.push(s[0..3].clone()) } // b
+            66 => out.push(month_name(p.month)) // B
+            100 => pad_num(mut out, p.day, 2, mut_fill) // d
+            101 => pad_num(mut out, p.day, 2, mut_fill) // e
+            72 => pad_num(mut out, p.hour, 2, mut_fill) // H
+            73 => { let h = if p.hour % 12 == 0 { 12 } else { p.hour % 12 }; pad_num(mut out, h, 2, mut_fill) } // I
+            106 => { // j day of year
+                let doy = days_from_civil(p.year, p.month, p.day) - days_from_civil(p.year, 1, 1) + 1
+                pad_num(mut out, doy, 3, mut_fill)
+            }
+            76 => pad_num(mut out, p.milli, 3, mut_fill) // L
+            109 => pad_num(mut out, p.month, 2, mut_fill) // m
+            77 => pad_num(mut out, p.minute, 2, mut_fill) // M
+            112 => out.push(if p.hour < 12 { "AM" } else { "PM" }) // p
+            113 => out.push("${floor_div(p.month - 1, 3) + 1}") // q
+            81 => { let s = ""; std.text.push_i64(mut s, ms); out.push(s) } // Q
+            115 => { let s = ""; std.text.push_i64(mut s, floor_div(ms, 1000)); out.push(s) } // s
+            83 => pad_num(mut out, p.second, 2, mut_fill) // S
+            117 => out.push("${if p.weekday == 0 { 7 } else { p.weekday }}") // u
+            85 => pad_num(mut out, week_of_year(p, 0), 2, mut_fill) // U
+            119 => out.push("${p.weekday}") // w
+            87 => pad_num(mut out, week_of_year(p, 1), 2, mut_fill) // W
+            121 => pad_num(mut out, floor_mod(p.year, 100), 2, mut_fill) // y
+            89 => pad_num(mut out, p.year, 4, mut_fill) // Y
+            90 => out.push("+0000") // Z
+            37 => out.push("%") // %
+            99 => { // c
+                out.push(format_axis(ms, "%x, %X"))
+            }
+            120 => { // x
+                out.push(format_axis(ms, "%-m/%-d/%Y"))
+            }
+            88 => { // X
+                out.push(format_axis(ms, "%-I:%M:%S %p"))
+            }
+            _ => {
+                let d = c.to_u32()
+                std.text.push_scalar(mut out, d)
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+enum TickUnit { Ms, Sec, Min, Hour, Day, Week, Month, Year }
+
+fn unit_ms(u: TickUnit) -> f64 {
+    match u {
+        .Ms => 1.0, .Sec => 1000.0, .Min => 60_000.0, .Hour => 3_600_000.0,
+        .Day => 86_400_000.0, .Week => 604_800_000.0, .Month => 2_592_000_000.0,
+        .Year => 31_536_000_000.0,
+    }
+}
+
+fn unit_field(ms: i64, u: TickUnit) -> i64 {
+    let p = parts_from_ms(ms)
+    match u {
+        .Sec => p.second,
+        .Min => p.minute,
+        .Hour => p.hour,
+        .Day => p.day - 1,
+        .Month => p.month - 1,
+        _ => 0,
+    }
+}
+
+fn floor_unit(ms: i64, u: TickUnit, week_start: i64) -> i64 {
+    match u {
+        .Ms => ms,
+        .Sec => floor_div(ms, MS_SECOND) * MS_SECOND,
+        .Min => floor_div(ms, MS_MINUTE) * MS_MINUTE,
+        .Hour => floor_div(ms, MS_HOUR) * MS_HOUR,
+        .Day => floor_div(ms, MS_DAY) * MS_DAY,
+        .Week => {
+            let days = floor_div(ms, MS_DAY)
+            let wd = floor_mod(days + 4, 7)
+            let diff = floor_mod(wd - week_start, 7)
+            (days - diff) * MS_DAY
+        }
+        .Month => { let p = parts_from_ms(ms); parts_to_ms(p.year, p.month, 1, 0, 0, 0, 0) }
+        .Year => { let p = parts_from_ms(ms); parts_to_ms(p.year, 1, 1, 0, 0, 0, 0) }
+    }
+}
+
+fn step_unit(ms: i64, n: i64, u: TickUnit) -> i64 {
+    match u {
+        .Ms => ms + n,
+        .Sec => ms + n * MS_SECOND,
+        .Min => ms + n * MS_MINUTE,
+        .Hour => ms + n * MS_HOUR,
+        .Day => ms + n * MS_DAY,
+        .Week => ms + n * 7 * MS_DAY,
+        .Month => add_months(ms, n),
+        .Year => add_months(ms, n * 12),
+    }
+}
+
+fn aligned_at_or_before(ms: i64, u: TickUnit, step: i64, week_start: i64) -> i64 {
+    let d = floor_unit(ms, u, week_start)
+    if step <= 1 { return d }
+    if u == .Week {
+        let epoch_week = floor_unit(0, .Week, week_start)
+        let weeks = floor_div(d - epoch_week, 7 * MS_DAY)
+        let off = floor_mod(weeks, step)
+        return d - off * 7 * MS_DAY
+    }
+    if u == .Ms {
+        let span = step
+        return floor_div(ms, span) * span
+    }
+    if u == .Year {
+        let p = parts_from_ms(d)
+        let y = floor_div(p.year, step) * step
+        return parts_to_ms(y, 1, 1, 0, 0, 0, 0)
+    }
+    if u == .Month || u == .Day || u == .Hour || u == .Min || u == .Sec {
+        let cur = d
+        let max_steps: i64 = match u { .Month => 12, .Day => 31, .Hour => 24, .Min => 60, _ => 60 }
+        let k: i64 = 0
+        while k < max_steps && floor_mod(unit_field(cur, u), step) != 0 {
+            cur = step_unit(cur, -1, u)
+            k += 1
+        }
+        return cur
+    }
+    d
+}
+
+fn next_aligned(tick: i64, u: TickUnit, step: i64, week_start: i64) -> i64 {
+    if step <= 1 { return step_unit(tick, 1, u) }
+    if u == .Week { return tick + step * 7 * MS_DAY }
+    if u == .Ms { return tick + step }
+    if u == .Year { return add_months(tick, step * 12) }
+    let cur = tick
+    let max_steps: i64 = match u { .Month => 12, .Day => 31, .Hour => 24, .Min => 60, _ => 60 }
+    let k: i64 = 0
+    while k < max_steps + 2 {
+        cur = step_unit(cur, 1, u)
+        if floor_mod(unit_field(cur, u), step) == 0 { return cur }
+        k += 1
+    }
+    step_unit(tick, 1, u)
+}
+
+fn tick_range(start: i64, stop: i64, u: TickUnit, step: i64, week_start: i64, limit: u64) -> Option<Vec<i64>> {
+    if stop < start { return .Some([]) }
+    let out: Vec<i64> = []
+    let a = aligned_at_or_before(start - 1, u, step, week_start)
+    let cur = next_aligned(a, u, step, week_start)
+    let guard: u64 = 0
+    while cur <= stop {
+        if out.len() >= limit || guard > limit + 8 { return .None }
+        out.push(cur)
+        let nxt = next_aligned(cur, u, step, week_start)
+        if nxt <= cur { return .None }
+        cur = nxt
+        guard += 1
+    }
+    .Some(std.mem.take(mut out))
+}
+
+fn parse_interval(interval: str) -> Option<(i64, TickUnit)> {
+    let s = std.text.ascii_lower_str(interval.trim())
+    if s.is_empty() { return .None }
+    let n = s.len()
+    let i: u64 = 0
+    let value: i64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { break }
+        value = value * 10 + (b - 48).to_i64()
+        if value > 1_000_000 { return .None }
+        i += 1
+    }
+    if i == 0 || value <= 0 || s.byte(0) == 48 { return .None }
+    let unit = s[i..n].clone()
+    let u: TickUnit = match unit {
+        "millisecond" => .Ms, "second" => .Sec, "minute" => .Min, "hour" => .Hour,
+        "day" => .Day, "week" => .Week, "month" => .Month, "year" => .Year,
+        _ => return .None,
+    }
+    .Some((value, u))
+}
+
+pub fn weekday_index(name: str) -> i64 {
+    let s = std.text.ascii_lower_str(name.trim())
+    match s {
+        "sunday" => 0, "monday" => 1, "tuesday" => 2, "wednesday" => 3,
+        "thursday" => 4, "friday" => 5, "saturday" => 6, _ => 0,
+    }
+}
+
+pub fn interval_ticks(interval: str, weekday: str, start: i64, stop: i64, limit: u64) -> Option<Vec<i64>> {
+    let (step, u) = parse_interval(interval)?
+    let approx = unit_ms(u) * step.to_f64()
+    if approx > 0.0 && (stop - start).to_f64() / approx > limit.to_f64() * 1.5 { return .None }
+    let ws = weekday_index(weekday)
+    let r = tick_range(start, stop, u, step, ws, limit)
+    match r {
+        .Some(v) => if v.len() > limit { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+fn nice_step(value: f64) -> f64 {
+    if value <= 1.0 { return 1.0 }
+    let log = std.f64.log10(value)
+    let power = std.f64.pow(10.0, std.f64.floor(log))
+    let err = value / power
+    let factor = if err <= 1.0 { 1.0 } else if err <= 2.0 { 2.0 } else if err <= 5.0 { 5.0 } else { 10.0 }
+    factor * power
+}
+
+pub fn auto_ticks(start: i64, stop: i64, count: u64) -> Vec<i64> {
+    if stop < start || count == 0 { return [] }
+    let target = (stop - start).to_f64() / count.to_f64()
+    let units: [TickUnit; 18] = [
+        .Sec, .Sec, .Sec, .Sec, .Min, .Min, .Min, .Min, .Hour, .Hour, .Hour, .Hour,
+        .Day, .Day, .Week, .Month, .Month, .Year,
+    ]
+    let steps: [i64; 18] = [1, 5, 15, 30, 1, 5, 15, 30, 1, 3, 6, 12, 1, 2, 1, 1, 3, 1]
+    let limit = 4 * count + 8
+    let i = 0
+    while i < units.len() && unit_ms(units[i]) * steps[i].to_f64() <= target { i += 1 }
+    if i == units.len() {
+        let ystep = nice_step(target / unit_ms(.Year)).to_i64()
+        let r = tick_range(start, stop, .Year, if ystep < 1 { 1 } else { ystep }, 0, limit)
+        if r is .Some(v) { return v }
+    } else if i == 0 {
+        let mstep = std.f64.max(nice_step(target), 1.0).to_i64()
+        let r = tick_range(start, stop, .Ms, mstep, 0, limit)
+        if r is .Some(v) { return v }
+    } else {
+        let prev_ms = unit_ms(units[i - 1]) * steps[i - 1].to_f64()
+        let next_ms = unit_ms(units[i]) * steps[i].to_f64()
+        let chosen = if target / prev_ms < next_ms / target { i - 1 } else { i }
+        let r = tick_range(start, stop, units[chosen], steps[chosen], 0, limit)
+        if r is .Some(v) { return v }
+    }
+    let span_years = (stop - start).to_f64() / unit_ms(.Year)
+    let ystep = std.f64.max(1.0, std.f64.ceil(span_years / count.to_f64())).to_i64()
+    match tick_range(start, stop, .Year, ystep, 0, limit) {
+        .Some(v) => v,
+        .None => [],
+    }
+}

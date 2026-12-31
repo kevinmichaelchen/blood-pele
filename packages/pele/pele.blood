@@ -15,6 +15,9 @@ pub fn layout<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scen
         "radar-beta" => radar.draw(radar.parse(src, options)?, src, options, m),
         "quadrantChart" => quadrant.draw(quadrant.parse(src, options)?, src, options, m),
         "xychart" | "xychart-beta" => xychart.draw(xychart.parse(src, options)?, src, options, m)?,
+        "gantt" => gantt.draw(gantt.parse(src, options)?, src, options, m),
+        "timeline" => timeline.draw(timeline.parse(src, options)?, src, options, m),
+        "journey" => journey.draw(journey.parse(src, options)?, src, options, m),
         other => fail .Unsupported { header: other.clone() },
     }
 }

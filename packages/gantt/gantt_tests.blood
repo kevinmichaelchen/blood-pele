@@ -1,0 +1,479 @@
+namespace gantt
+
+priv fn drawn<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)
+}
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Gantt fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn count_class(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.class == class { n += 1 } }
+    n
+}
+
+priv fn count_sub(hay: str, pat: str) -> u64 {
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos <= hay.len() {
+        let at = hay.find_from(pat, pos) catch { NotFound => break }
+        n += 1
+        pos = at + pat.len()
+    }
+    n
+}
+
+priv fn ms(y: i64, mo: i64, d: i64) -> i64 {
+    parts_to_ms(y, mo, d, 0, 0, 0, 0)
+}
+
+priv fn surface_bands(s: scene.Scene) -> u64 {
+    let n: u64 = 0
+    for item in s.items {
+        if item is .Shape(sh) && sh.fill == .Surface {
+            let inside = true
+            let _ = inside
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn min_node_x(s: scene.Scene) -> f64 {
+    let x = 1.0e30
+    for item in s.items {
+        if item is .Open(g) && g.role == .Node && g.bounds is .Some(r) { x = std.f64.min(x, r.x) }
+    }
+    x
+}
+
+priv fn first_node_w(s: scene.Scene) -> f64 {
+    for item in s.items {
+        if item is .Open(g) && g.role == .Node && g.class == "task-bar" && g.bounds is .Some(r) { return r.w }
+    }
+    0.0
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+priv fn corpus_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("gantt\n    title A Gantt Diagram\n    dateFormat YYYY-MM-DD\n    section Section\n        A task          :a1, 2014-01-01, 30d\n        Another task    :after a1, 20d\n    section Another\n        Task in Another :2014-01-12, 12d\n        another task    :24d\n")
+    out.push("gantt\n    dateFormat  YYYY-MM-DD\n    title       Adding GANTT diagram functionality to mermaid\n    excludes    weekends\n    %% (`excludes` accepts specific dates in YYYY-MM-DD format, days of the week (\"sunday\") or \"weekends\", but not the word \"weekdays\".)\n\n    section A section\n    Completed task            :done,    des1, 2014-01-06,2014-01-08\n    Active task               :active,  des2, 2014-01-09, 3d\n    Future task               :         des3, after des2, 5d\n    Future task2              :         des4, after des3, 5d\n\n    section Critical tasks\n    Completed task in the critical line :crit, done, 2014-01-06,24h\n    Implement parser and jison          :crit, done, after des1, 2d\n    Create tests for parser             :crit, active, 3d\n    Future task in critical line        :crit, 5d\n    Create tests for renderer           :2d\n    Add to mermaid                      :until isadded\n    Functionality added                 :milestone, isadded, 2014-01-25, 0d\n\n    section Documentation\n    Describe gantt syntax               :active, a1, after des1, 3d\n    Add gantt diagram to demo page      :after a1  , 20h\n    Add another diagram to demo page    :doc1, after a1  , 48h\n\n    section Last section\n    Describe gantt syntax               :after doc1, 3d\n    Add gantt diagram to demo page      :20h\n    Add another diagram to demo page    :48h\n")
+    out.push("gantt\n    apple :a, 2017-07-20, 1w\n    banana :crit, b, 2017-07-23, 1d\n    cherry :active, c, after b a, 1d\n    kiwi   :d, 2017-07-20, until b c\n")
+    out.push("gantt\n    title A Gantt Diagram Excluding Fri - Sat weekends\n    dateFormat YYYY-MM-DD\n    excludes weekends\n    weekend friday\n    section Section\n        A task          :a1, 2024-01-01, 30d\n        Another task    :after a1, 20d\n")
+    out.push("gantt\n    dateFormat HH:mm\n    axisFormat %H:%M\n    Initial milestone : milestone, m1, 17:49, 2m\n    Task A : 10m\n    Task B : 5m\n    Final milestone : milestone, m2, 18:08, 4m\n")
+    out.push("gantt\n    dateFormat HH:mm\n    axisFormat %H:%M\n    Initial vert : vert, v1, 17:30, 2m\n    Task A : 3m\n    Task B : 8m\n    Final vert : vert, v2, 17:58, 4m\n")
+    out.push("gantt\n  tickInterval 1week\n  weekday monday\n")
+    out.push("---\ndisplayMode: compact\n---\ngantt\n    title A Gantt Diagram\n    dateFormat  YYYY-MM-DD\n\n    section Section\n    A task           :a1, 2014-01-01, 30d\n    Another task     :a2, 2014-01-20, 25d\n    Another one      :a3, 2014-02-10, 20d\n")
+    out.push("gantt\n    title A Gantt Diagram\n    %% This is a comment\n    dateFormat YYYY-MM-DD\n    section Section\n        A task          :a1, 2014-01-01, 30d\n        Another task    :after a1, 20d\n    section Another\n        Task in Another :2014-01-12, 12d\n        another task    :24d\n")
+    out.push("gantt\n    title Git Issues - days since last update\n    dateFormat X\n    axisFormat %s\n    section Issue19062\n    71   : 0, 71\n    section Issue19401\n    36   : 0, 36\n    section Issue193\n    34   : 0, 34\n    section Issue7441\n    9    : 0, 9\n    section Issue1300\n    5    : 0, 5\n")
+    out.push("---\n    # Frontmatter config, YAML comments\n    title: Ignored if specified in chart\n    displayMode: compact     #gantt specific setting but works at this level too\n    config:\n#        theme: forest\n#        themeCSS: \" #item36 { fill: CadetBlue } \"\n        themeCSS: \" // YAML supports multiline strings using a newline markers: \\n\n            #item36 { fill: CadetBlue }       \\n\n\n            // Custom marker workaround CSS from forum (below)    \\n\n            rect[id^=workaround] { height: calc(100% - 50px) ; transform: translate(9px, 25px); y: 0; width: 1.5px; stroke: none; fill: red; }   \\n\n            text[id^=workaround] { fill: red; y: 100%; font-size: 15px;}\n        \"\n        gantt:\n            useWidth: 400\n            rightPadding: 0\n            topAxis: true  #false\n            numberSectionStyles: 2\n---\ngantt\n    title Timeline - Gantt Sampler\n    dateFormat YYYY\n    axisFormat %y\n    %% this next line doesn't recognise 'decade' or 'year', but will silently ignore\n    tickInterval 1decade\n\n    section Issue19062\n    71   :            item71, 1900, 1930\n    section Issue19401\n    36   :            item36, 1913, 1935\n    section Issue1300\n    94   :            item94, 1910, 1915\n    5    :            item5,  1920, 1925\n    0    : milestone, item0,  1918, 1s\n    9    : vert,              1906, 1s   %% not yet official\n    64   : workaround,        1923, 1s   %% custom CSS object https://github.com/mermaid-js/mermaid/issues/3250\n")
+    out
+}
+
+test "every corpus example renders and passes the checker" {
+    let inputs = corpus_inputs()
+    assert inputs.len() == 11
+    let n: u64 = 0
+    for text in inputs {
+        let s = drawn_table(text) catch {
+            e => { dbg("corpus $n failed: ${e.message()}"); assert false; scene.Scene { kind: "gantt", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        for f in faults { dbg("corpus $n fault: $f") }
+        assert faults.is_empty()
+        n += 1
+    }
+    assert n == 11
+}
+
+test "dates are exact across leap years and month ends" {
+    assert parse_date("2024-02-29", "YYYY-MM-DD", ANCHOR_MS) == .Some(ms(2024, 2, 29))
+    assert parse_date("2023-02-29", "YYYY-MM-DD", ANCHOR_MS).is_none()
+    assert parse_date("2000-02-29", "YYYY-MM-DD", ANCHOR_MS).is_some()
+    assert parse_date("1900-02-29", "YYYY-MM-DD", ANCHOR_MS).is_none()
+    assert format_date(ms(2024, 2, 29), "YYYY-MM-DD") == "2024-02-29"
+    let jan31 = ms(2024, 1, 31)
+    assert add_unit(jan31, 1.0, "M") == ms(2024, 2, 29)
+    assert add_unit(jan31, 2.0, "M") == ms(2024, 3, 31)
+    assert add_unit(ms(2023, 1, 31), 1.0, "M") == ms(2023, 2, 28)
+    assert add_unit(ms(2024, 2, 29), 1.0, "y") == ms(2025, 2, 28)
+    assert add_unit(ms(2024, 1, 1), 1.0, "w") == ms(2024, 1, 8)
+    assert add_unit(ms(2024, 1, 1), 24.0, "h") == ms(2024, 1, 2)
+    assert add_unit(ms(2024, 1, 1), 90.0, "ms") == ms(2024, 1, 1) + 90
+    assert add_unit(ms(2024, 1, 1), 3.0, "s") == ms(2024, 1, 1) + 3000
+    assert add_unit(ms(2024, 1, 1), 2.0, "m") == ms(2024, 1, 1) + 120_000
+    assert parse_date("17:49", "HH:mm", ANCHOR_MS) == .Some(parts_to_ms(1970, 1, 1, 17, 49, 0, 0))
+    assert parse_date("71", "X", ANCHOR_MS) == .Some(71_000)
+    assert parse_date("71", "x", ANCHOR_MS) == .Some(71)
+}
+
+test "schedules absolute, relative, until, duration, and inclusive dates" {
+    let text = "gantt\n dateFormat YYYY-MM-DD\n section S\n A :a, 2024-01-01, 5d\n B :b, 2024-01-10, 2d\n C :c, after a b, 1d\n D :d, 2024-01-05, until b c\n"
+    let m = model_of(text)?
+    assert m.tasks[0].start_ms == .Some(ms(2024, 1, 1))
+    assert m.tasks[0].end_ms == .Some(ms(2024, 1, 6))
+    assert m.tasks[1].start_ms == .Some(ms(2024, 1, 10))
+    assert m.tasks[1].end_ms == .Some(ms(2024, 1, 12))
+    // `after a b` uses the latest of a (Jan 6) and b (Jan 12).
+    assert m.tasks[2].start_ms == .Some(ms(2024, 1, 12))
+    assert m.tasks[2].end_ms == .Some(ms(2024, 1, 13))
+    // `until b c` uses the earliest start of b (Jan 10) and c (Jan 12).
+    assert m.tasks[3].start_ms == .Some(ms(2024, 1, 5))
+    assert m.tasks[3].end_ms == .Some(ms(2024, 1, 10))
+    let inc = model_of("gantt\n dateFormat YYYY-MM-DD\n inclusiveEndDates\n A :a, 2024-01-01, 2024-01-05\n")?
+    assert inc.tasks[0].end_ms == .Some(ms(2024, 1, 6))
+    let hm = model_of("gantt\n dateFormat HH:mm\n axisFormat %H:%M\n Initial :milestone, m1, 17:49, 2m\n Task : 10m\n")?
+    assert hm.tasks[0].start_ms == .Some(parts_to_ms(1970, 1, 1, 17, 49, 0, 0))
+    assert hm.tasks[0].end_ms == .Some(parts_to_ms(1970, 1, 1, 17, 51, 0, 0))
+    assert hm.tasks[1].start_ms == .Some(parts_to_ms(1970, 1, 1, 17, 51, 0, 0))
+    assert hm.tasks[1].end_ms == .Some(parts_to_ms(1970, 1, 1, 18, 1, 0, 0))
+    // Durations in every unit.
+    let dur = model_of("gantt\n dateFormat YYYY-MM-DD\n section S\n a :a, 2024-01-01, 1w\n b :b, 2024-01-01, 3M\n c :c, 2024-01-01, 2y\n d :d, 2024-01-01, 24h\n")?
+    assert dur.tasks[0].end_ms == .Some(ms(2024, 1, 8))
+    assert dur.tasks[1].end_ms == .Some(ms(2024, 4, 1))
+    assert dur.tasks[2].end_ms == .Some(ms(2026, 1, 1))
+    assert dur.tasks[3].end_ms == .Some(ms(2024, 1, 2))
+    let small = model_of("gantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 500ms\n B :b, 2024-01-01, 30s\n C :c, 2024-01-01, 2m\n")?
+    assert small.tasks[0].end_ms == .Some(ms(2024, 1, 1) + 500)
+    assert small.tasks[1].end_ms == .Some(ms(2024, 1, 1) + 30_000)
+    assert small.tasks[2].end_ms == .Some(ms(2024, 1, 1) + 120_000)
+    let dmy = model_of("gantt\n dateFormat DD-MM-YYYY\n axisFormat %d/%m\n A :a, 03-02-2025, 2d\n")?
+    assert dmy.tasks[0].start_ms == .Some(ms(2025, 2, 3))
+    assert dmy.tasks[0].end_ms == .Some(ms(2025, 2, 5))
+    assert scene.to_svg(drawn_table("gantt\n dateFormat DD-MM-YYYY\n axisFormat %d/%m\n A :a, 03-02-2025, 2d\n")?).contains("03/02")
+}
+
+test "task without a start follows the previous task, never the clock" {
+    let m = model_of("gantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 2d\n B :3d\n C :4d\n")?
+    assert m.tasks[1].start_ms == .Some(ms(2024, 1, 3))
+    assert m.tasks[1].end_ms == .Some(ms(2024, 1, 6))
+    assert m.tasks[2].start_ms == .Some(ms(2024, 1, 6))
+    assert m.tasks[2].end_ms == .Some(ms(2024, 1, 10))
+    let first = model_of("gantt\n dateFormat YYYY-MM-DD\n A :2d\n")?
+    assert first.tasks[0].start_ms == .Some(ANCHOR_MS)
+    assert first.tasks[0].end_ms == .Some(ANCHOR_MS + 2 * 86_400_000)
+}
+
+test "excludes, includes, weekend and inclusive settings affect scheduling" {
+    let m = model_of("gantt\n dateFormat YYYY-MM-DD\n excludes weekends\n includes 2024-01-06\n section S\n A :a, 2024-01-05, 3d\n")?
+    assert m.excludes == ["weekends"]
+    assert m.includes == ["2024-01-06"]
+    // Jan 6 is a Saturday but included, so only Sunday Jan 7 pushes the end to Jan 9.
+    assert m.tasks[0].end_ms == .Some(ms(2024, 1, 9))
+    let plain = model_of("gantt\n dateFormat YYYY-MM-DD\n excludes weekends\n A :a, 2024-01-05, 3d\n")?
+    assert plain.tasks[0].end_ms == .Some(ms(2024, 1, 10))
+    let fri = model_of("gantt\n dateFormat YYYY-MM-DD\n excludes weekends\n weekend friday\n A :a, 2024-01-01, 30d\n")?
+    assert fri.weekend == "friday"
+    assert fri.tasks[0].end_ms == .Some(ms(2024, 2, 12))
+    let one = model_of("gantt\n dateFormat YYYY-MM-DD\n excludes 2024-01-08\n A :a, 2024-01-05, 3d\n")?
+    assert one.tasks[0].end_ms == .Some(ms(2024, 1, 9))
+    let incl = model_of("gantt\n dateFormat YYYY-MM-DD\n inclusiveEndDates\n A :a, 2024-01-01, 2024-01-05\n")?
+    assert incl.tasks[0].end_ms == .Some(ms(2024, 1, 6))
+    let merged = model_of("gantt\n dateFormat YYYY-MM-DD\n excludes weekends\n excludes 2024-01-08, monday\n includes 2024-01-02\n includes 2024-01-03\n A :a, 2024-01-01, 1d\n")?
+    assert merged.excludes == ["weekends", "2024-01-08", "monday"]
+    assert merged.includes == ["2024-01-02", "2024-01-03"]
+}
+
+test "hostile schedules finish at once or fail clearly" {
+    // A 100,000-year task is calendar arithmetic, not a day loop.
+    let m = model_of("gantt\n dateFormat YYYY-MM-DD\n excludes weekends\n A :a, 2024-01-01, 100000y\n")?
+    assert m.tasks[0].end_ms.is_some()
+    let end = m.tasks[0].end_ms.unwrap_or(0)
+    assert end > ms(102023, 1, 1)
+    // Excluding every weekday fails with a limit rather than spinning.
+    let text = "gantt\n dateFormat YYYY-MM-DD\n excludes weekends monday tuesday wednesday thursday friday\n A :a, 2019-02-01, 7d\n"
+    let src = scene.read(text)?
+    let limited = false
+    let dummy = Gantt {}
+    let parsed = parse(src) catch {
+        scene.Error.Limit { .. } => { limited = true; dummy }
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => { assert false; dummy }
+    }
+    let _ = parsed
+    assert limited
+}
+
+test "tags, ids, sections, milestones, vertical markers and compact mode" {
+    let text = "gantt\n dateFormat YYYY-MM-DD\n section Design\n A :active, a, 2024-01-01, 4d\n B :done, b, 2024-01-02, 5d\n section Build\n C :crit, milestone, c, 2024-01-10, 0d\n D :vert, v, 2024-01-03, 0d\n E : 2d\n"
+    let m = model_of(text)?
+    assert m.sections == ["Design", "Build"]
+    assert m.tasks.len() == 5
+    assert m.tasks[0].flags.active && !m.tasks[0].flags.done
+    assert m.tasks[1].flags.done
+    assert m.tasks[2].flags.crit && m.tasks[2].flags.milestone
+    assert m.tasks[3].flags.vert && m.tasks[3].order == -1
+    assert m.tasks[4].id == "task1"
+    assert m.tasks[0].section == "Design" && m.tasks[4].section == "Build"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_class(s, "task") == 4
+    assert count_class(s, "vert") == 1
+    assert count_class(s, "task-bar") == 4
+    assert count_role(s, .Node) == 4
+    assert count_role(s, .Cluster) >= 2
+    let compact_src = "---\nconfig:\n  gantt:\n    displayMode: compact\n---\ngantt\n dateFormat YYYY-MM-DD\n section S\n A :a, 2024-01-01, 5d\n B :b, 2024-01-06, 5d\n C :c, 2024-01-20, 5d\n"
+    let plain_src = "gantt\n dateFormat YYYY-MM-DD\n section S\n A :a, 2024-01-01, 5d\n B :b, 2024-01-06, 5d\n C :c, 2024-01-20, 5d\n"
+    let compact = drawn_table(compact_src)?
+    assert model_of(compact_src)?.display_mode == "compact"
+    let plain = drawn_table(plain_src)?
+    assert compact.height < plain.height
+    assert scene.check(compact).is_empty()
+}
+
+test "title, accessibility and front matter" {
+    let text = "---\ntitle: From front matter\n---\ngantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 2d\n"
+    let m = model_of(text)?
+    assert m.title == .Some("From front matter")
+    let svg = scene.to_svg(drawn_table(text)?)
+    assert svg.contains("From front matter")
+    let own = scene.to_svg(drawn_table("gantt\n title Own\n accTitle: Plan\n accDescr: Tasks for Q1\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 2d\n")?)
+    assert own.contains("Own")
+    assert own.contains("<title>Plan</title>") && own.contains("<desc>Tasks for Q1</desc>")
+    let first = "gantt\n accDescr {\n  Two lines\n  here\n }\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 2d\n"
+    let second = model_of(first)?
+    assert second.acc_descr == .Some("Two lines\nhere")
+}
+
+test "axis formats, tick interval, weekday and top axis" {
+    let src = "gantt\n dateFormat YYYY-MM-DD\n tickInterval 1week\n weekday monday\n axisFormat %a %e %b\n A :a, 2024-01-01, 30d\n"
+    let m = model_of(src)?
+    assert m.tick_interval == .Some("1week")
+    assert m.weekday == .Some("monday")
+    let svg = scene.to_svg(drawn_table(src)?)
+    assert svg.contains("Mon  1 Jan") && svg.contains("Mon  8 Jan")
+    assert !svg.contains(">Sun")
+    let config = "---\nconfig:\n  gantt:\n    tickInterval: 1week\n    weekday: wednesday\n    axisFormat: \"%a\"\n---\ngantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 30d\n"
+    let svg_cfg = scene.to_svg(drawn_table(config)?)
+    assert svg_cfg.contains(">Wed<") && !svg_cfg.contains(">Mon<")
+    let plain = drawn_table("gantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 30d\n")?
+    let top = drawn_table("gantt\n dateFormat YYYY-MM-DD\n topAxis\n A :a, 2024-01-01, 30d\n")?
+    assert top.height > plain.height
+    let top_cfg = drawn_table("---\nconfig:\n  gantt:\n    topAxis: true\n---\ngantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 30d\n")?
+    assert top_cfg.height == top.height
+    let day = scene.to_svg(drawn_table("gantt\n dateFormat D\n A :a, 5, 9\n")?)
+    assert day.contains(">05<")
+    assert scene.check(plain).is_empty() && scene.check(top).is_empty()
+}
+
+test "configuration keys change the drawing" {
+    let base = "gantt\n dateFormat YYYY-MM-DD\n section S\n A :a, 2024-01-01, 30d\n B :b, 2024-01-10, 30d\n"
+    let plain = drawn_table(base)?
+    let with_cfg = drawn_table("---\nconfig:\n  gantt:\n    barHeight: 60\n    barGap: 40\n    fontSize: 20\n    sectionFontSize: 22\n    useWidth: 1200\n---\n${base}")?
+    assert with_cfg.height > plain.height + 60.0
+    assert with_cfg.width == 1200.0
+    let svg = scene.to_svg(with_cfg)
+    assert svg.contains("font-size=\"20\"") && svg.contains("font-size=\"22\"")
+    let wide = drawn_table("---\nconfig:\n  gantt:\n    useWidth: 1200\n---\n${base}")?
+    assert wide.width == 1200.0
+    let left = drawn_table("---\nconfig:\n  gantt:\n    leftPadding: 300\n---\n${base}")?
+    assert min_node_x(left) > 300.0
+    let right = drawn_table("---\nconfig:\n  gantt:\n    rightPadding: 200\n---\n${base}")?
+    assert first_node_w(right) < first_node_w(plain)
+    let top_pad = drawn_table("---\nconfig:\n  gantt:\n    topPadding: 120\n---\n${base}")?
+    assert top_pad.height > plain.height + 80.0
+    let grid0 = drawn_table("---\nconfig:\n  gantt:\n    topPadding: 120\n    gridLineStartPadding: 0\n---\n${base}")?
+    let grid120 = drawn_table("---\nconfig:\n  gantt:\n    topPadding: 120\n    gridLineStartPadding: 120\n---\n${base}")?
+    assert scene.to_svg(grid0) != scene.to_svg(grid120)
+    let sections = "gantt\n dateFormat YYYY-MM-DD\n section A\n a :2024-01-01, 3d\n section B\n b :2d\n section C\n c :2d\n"
+    assert surface_bands(drawn_table(sections)?) == 2
+    assert surface_bands(drawn_table("---\nconfig:\n  gantt:\n    numberSectionStyles: 1\n---\n${sections}")?) == 3
+    let bad = scene.to_svg(drawn_table("---\nconfig:\n  gantt:\n    barHeight: \"tall\"\n    fontSize: -5\n    useWidth: .inf\n---\n${base}")?)
+    assert !bad.contains("NaN") && !bad.contains("inf")
+    assert scene.check(drawn_table("---\nconfig:\n  gantt:\n    axisFormat: \"%d/%m\"\n---\ngantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 10d\n")?).is_empty()
+}
+
+test "a gantt fills the width it is given and stays inside narrow widths" {
+    // Pele issue 121: a 1200 px space used to leave the chart at 800 px.
+    let wide = drawn_table("gantt\n dateFormat YYYY-MM-DD\n section A\n t1 :a1, 2026-01-01, 30d\n", scene.Options { max_width: .Some(1200.0) })?
+    assert wide.width == 1200.0
+    assert scene.check(wide).is_empty()
+    let narrow = drawn_table("gantt\n dateFormat YYYY-MM-DD\n section A\n A long task label that must fit :a1, 2026-01-01, 30d\n B :b, 2026-01-10, 20d\n", scene.Options { max_width: .Some(220.0) })?
+    assert narrow.width <= 220.0
+    assert scene.check(narrow).is_empty()
+    let tiny = drawn_table("gantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 3d\n", scene.Options { max_width: .Some(140.0) })?
+    assert tiny.width <= 140.0
+    assert scene.check(tiny).is_empty()
+}
+
+test "click links are safe and callbacks never emit code" {
+    let text = "gantt\n dateFormat YYYY-MM-DD\n A :cl1, 2014-01-07, 3d\n B :cl2, after cl1, 3d\n click cl1 href \"https://mermaidjs.github.io/\"\n click cl2 call printArguments(\"test1\", test3)\n"
+    let s = drawn_table(text)?
+    let svg = scene.to_svg(s)
+    assert svg.contains("<a href=\"https://mermaidjs.github.io/\" rel=\"noopener\">")
+    assert !svg.contains("printArguments")
+    assert count_sub(svg, "pele-task") >= 2
+    let unsafe = scene.to_svg(drawn_table("gantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 2d\n click a href \"javascript:alert(1)\"\n")?)
+    assert !unsafe.contains("javascript:") && !unsafe.contains("<a ")
+    // A click before its task is ignored, as in Mermaid.
+    let before = scene.to_svg(drawn_table("gantt\n dateFormat YYYY-MM-DD\n click a href \"https://example.com\"\n A :a, 2024-01-01, 2d\n")?)
+    assert !before.contains("https://example.com")
+    let multi = scene.to_svg(drawn_table("gantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 2d\n B :b, 2024-01-03, 2d\n click a,b href \"https://example.com/\"\n")?)
+    assert count_sub(multi, "<a href=\"https://example.com/\"") == 2
+    // The Mermaid theme key is not consumed, and never makes a chart unsafe.
+    let plain_svg = scene.to_svg(drawn_table("gantt\n dateFormat YYYY-MM-DD\n section A\n A :a, 2024-01-01, 2d\n")?)
+    let themed = scene.to_svg(drawn_table("---\nconfig:\n  theme: forest\n---\ngantt\n dateFormat YYYY-MM-DD\n section A\n A :a, 2024-01-01, 2d\n")?)
+    assert plain_svg == themed
+    assert scene.check(s).is_empty()
+}
+
+test "excluded days are shaded and todayMarker never uses a clock" {
+    let s = drawn_table("gantt\n dateFormat YYYY-MM-DD\n excludes weekends\n A :a, 2024-01-05, 3d\n B :b, 2024-01-01, 2024-01-15\n")?
+    assert count_class(s, "excluded") == 1
+    let n: u64 = 0
+    let inside = false
+    for item in s.items {
+        if item is .Open(g) && g.class == "excluded" { inside = true }
+        else if item is .Close { inside = false }
+        else if item is .Shape && inside { n += 1 }
+    }
+    assert n == 2
+    assert scene.check(s).is_empty()
+    let m = model_of("gantt\n todayMarker stroke:#0f0\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 3d\n")?
+    assert m.today_marker == "stroke:#0f0"
+    let off = scene.to_svg(drawn_table("gantt\n todayMarker off\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 3d\n")?)
+    let styled = scene.to_svg(drawn_table("gantt\n todayMarker stroke:#0f0\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 3d\n")?)
+    assert off == styled
+    assert !styled.contains("today")
+}
+
+test "wide and emoji labels stay inside the drawing" {
+    let s = drawn_table("gantt\n dateFormat YYYY-MM-DD\n section S\n 👩‍💻 server 🚀 a very wide label here :a, 2024-01-01, 1d\n B :b, 2024-01-02, 20d\n")?
+    assert scene.check(s).is_empty()
+    assert scene.to_svg(s).contains("👩‍💻")
+}
+
+test "broken gantt input reports the line" {
+    assert_syntax_err("gantt\n dateFormat YYYY-MM-DD\n A :crit\n", 3)
+    assert_syntax_err("gantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 2d, extra\n", 3)
+    assert_syntax_err("gantt\n dateFormat YYYY-MM-DD\n A :a, not-a-date, 2d\n", 3)
+    assert_syntax_err("gantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, bogus\n", 3)
+    assert_syntax_err("gantt\n dateFormat\n A :a, 2024-01-01, 2d\n", 2)
+    assert_syntax_err("gantt\n weekday someday\n A :a, 2024-01-01, 2d\n", 2)
+    assert_syntax_err("gantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 2d\n click a href \"unclosed\n", 4)
+    assert_syntax_err("gantt\n accDescr {\n never closed\n", 2)
+}
+
+test "random valid gantt diagrams parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let rounds: u64 = 5
+    let iter: u64 = 0
+    let dates = ["2024-01-01", "2024-01-15", "2024-02-28", "2024-03-01", "2024-12-31", "2023-01-31", "2024-02-29"]
+    let durs = ["500ms", "30s", "10m", "2h", "1d", "3d", "1w", "1M", "1y", "0d", "14d"]
+    while iter < rounds {
+        let n = random.pick(8) + 1
+        let text = "gantt\n dateFormat YYYY-MM-DD\n"
+        if random.pick(2) == 0 { text.push(" excludes weekends\n") }
+        if random.pick(4) == 0 { text.push(" weekend friday\n") }
+        if random.pick(4) == 0 { text.push(" inclusiveEndDates\n") }
+        if random.pick(4) == 0 { text.push(" topAxis\n") }
+        if random.pick(3) == 0 { text.push(" tickInterval 1week\n weekday monday\n") }
+        if random.pick(3) == 0 { text.push(" axisFormat %a %e %b\n") }
+        let secs = random.pick(3) + 1
+        for i in 0..n {
+            if i == 0 || random.pick(3) == 0 {
+                text.push(" section S${random.pick(secs)}\n")
+            }
+            let id = "t${i}"
+            let tags = ""
+            if random.pick(5) == 0 { tags.push("active, ") }
+            if random.pick(5) == 0 { tags.push("done, ") }
+            if random.pick(5) == 0 { tags.push("crit, ") }
+            let milestone = random.pick(8) == 0
+            if milestone { tags.push("milestone, ") }
+            let vert = random.pick(10) == 0
+            if vert { tags.push("vert, ") }
+            let start = if i > 0 && random.pick(3) == 0 {
+                "after t${random.pick(i)}"
+            } else {
+                dates[random.pick(dates.len())].clone()
+            }
+            let end = if milestone { "0d" } else { durs[random.pick(durs.len())].clone() }
+            text.push(" Task ${i} :${tags}${id}, ${start}, ${end}\n")
+        }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(160.0 + random.pick(700).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            e => { dbg("random gantt failed: ${e.message()} for ${text.clone()}"); assert false; scene.Scene { kind: "gantt", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("random gantt faults: ${faults[0].clone()} for ${text.clone()}") }
+        assert faults.is_empty()
+        if opts.max_width is .Some(w) { assert s.width <= w + 0.001 }
+        iter += 1
+    }
+}
+
+test "mutated gantt text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_inputs()
+    let fragments = [" :", ",", ": ", "after ", "until ", "excludes ", "includes ", "weekend friday\n", "weekday monday\n", "dateFormat YYYY-MM-DD\n", "inclusiveEndDates\n", "topAxis\n", "click a href \"https://x.test\"\n", "section X\n", "title T\n", "%% x\n", "\"", ";", "<br/>", "m", "d", "y", "0d", "999999999999999999999d", " 100000y"]
+    let rounds: u64 = 10
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            next.push(text[0..cut].clone())
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(8)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                next.push(text[endpos..len].clone())
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                next.push(text[endpos..len].clone())
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("gantt mutation trapped: ${text.clone()}") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

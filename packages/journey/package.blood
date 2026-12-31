@@ -1,0 +1,8 @@
+/// Mermaid user journey diagrams.
+Package {
+    name: "journey"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scene" }]
+}

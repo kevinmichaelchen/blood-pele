@@ -1,0 +1,567 @@
+/// Gantt diagrams: parsing, scheduling and the drawing model.
+namespace gantt
+
+/// Dates without a start are scheduled from this fixed instant, never from the clock.
+pub const ANCHOR_MS: i64 = 0
+
+@derive(Copy, Eq, Show)
+pub struct TaskFlags {
+    pub active: bool = false
+    pub done: bool = false
+    pub crit: bool = false
+    pub milestone: bool = false
+    pub vert: bool = false
+}
+
+pub struct Task {
+    pub id: str
+    pub label: str
+    pub section: str
+    pub flags: TaskFlags = TaskFlags {}
+    pub order: i64 = -1
+    pub line: u64 = 0
+    pub raw_start: Option<str> = .None
+    pub raw_end: str = ""
+    pub prev: Option<u64> = .None
+    pub start_ms: Option<i64> = .None
+    pub end_ms: Option<i64> = .None
+    pub manual_end: bool = false
+    pub clickable: bool = false
+}
+
+pub struct Gantt {
+    pub title: Option<str> = .None
+    pub acc_title: Option<str> = .None
+    pub acc_descr: Option<str> = .None
+    pub date_format: str = "YYYY-MM-DD"
+    pub axis_format: str = ""
+    pub tick_interval: Option<str> = .None
+    pub today_marker: str = ""
+    pub includes: Vec<str> = []
+    pub excludes: Vec<str> = []
+    pub inclusive_end_dates: bool = false
+    pub top_axis: bool = false
+    pub display_mode: str = ""
+    pub weekday: Option<str> = .None
+    pub weekend: str = "saturday"
+    pub sections: Vec<str> = []
+    pub tasks: Vec<Task> = []
+    pub links: Map<str, str> = Map.new<str, str>()
+    pub by_id: Map<str, u64> = Map.new<str, u64>()
+}
+
+priv fn is_space(b: u8) -> bool { b == 32 || b == 9 }
+
+/// Removes a trailing `%%` comment when it starts after whitespace; a bare `%%` inside a name stays.
+priv fn strip_comment(line: str) -> str {
+    let n = line.len()
+    let at: u64 = 0
+    while at + 1 < n {
+        if line.byte(at) == 37 && line.byte(at + 1) == 37 {
+            if at == 0 || is_space(line.byte(at - 1)) {
+                return line[0..at].trim().clone()
+            }
+        }
+        at += 1
+    }
+    line.trim().clone()
+}
+
+/// The text after `word` at the start of `line`, matched without case, as a whole word.
+priv fn after_word(line: str, word: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(line)
+    let want = std.text.ascii_lower_str(word)
+    if !low.starts_with(want) { return .None }
+    if low.len() == want.len() { return .Some("") }
+    if !is_space(low.byte(want.len())) { return .None }
+    .Some(line[want.len()..line.len()].trim().clone())
+}
+
+priv fn labelled(line: str, word: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(line)
+    let want = std.text.ascii_lower_str(word)
+    if !low.starts_with(want) { return .None }
+    let rest = line[want.len()..line.len()].trim().clone()
+    if rest.starts_with(":") { .Some(rest[1..rest.len()].trim().clone()) } else { .None }
+}
+
+priv fn split_commas(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let at: u64 = 0
+    let start: u64 = 0
+    while at <= n {
+        if at == n || text.byte(at) == 44 {
+            out.push(text[start..at].trim().clone())
+            start = at + 1
+        }
+        at += 1
+    }
+    out
+}
+
+priv fn split_ws_commas(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        while at < n && (is_space(text.byte(at)) || text.byte(at) == 44) { at += 1 }
+        if at >= n { break }
+        let start = at
+        while at < n && !is_space(text.byte(at)) && text.byte(at) != 44 { at += 1 }
+        out.push(text[start..at].clone())
+    }
+    out
+}
+
+fn merge_tokens(mut existing: Vec<str>, text: str) {
+    for token in split_ws_commas(std.text.ascii_lower_str(text)) {
+        let seen = false
+        for old in existing { if old == token { seen = true } }
+        if !seen { existing.push(token.clone()) }
+    }
+}
+
+fn is_weekday_word(s: str) -> bool {
+    match s {
+        "sunday" | "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" => true,
+        _ => false,
+    }
+}
+
+priv fn parse_click(mut model: Gantt, line: scene.Line, rest: str) fails { scene.Error } {
+    let low = std.text.ascii_lower_str(rest)
+    // Find `href` as a standalone word after the ids.
+    let href_at: u64 = 0
+    let has_href = false
+    let n = low.len()
+    let at: u64 = 0
+    while at + 4 <= n {
+        if low[at..at + 4] == "href" {
+            let before = at == 0 || is_space(low.byte(at - 1));
+            let after = at + 4 == n || is_space(low.byte(at + 4));
+            if before && after { href_at = at; has_href = true; break }
+        }
+        at += 1
+    }
+    if has_href {
+        let ids = rest[0..href_at].trim().clone()
+        let tail = rest[href_at + 4..rest.len()].trim().clone()
+        if tail.len() < 2 { fail .Syntax { line: line.at, message: "click href needs a quoted address." } }
+        let q = tail.byte(0)
+        if q != 34 && q != 39 { fail .Syntax { line: line.at, message: "click href needs a quoted address." } }
+        let end = tail.find_from(if q == 34 { "\"" } else { "'" }, 1) catch {
+            NotFound => fail .Syntax { line: line.at, message: "The click address has no closing quote." }
+        }
+        let url = tail[1..end].trim().clone()
+        for id_raw in split_commas(ids) {
+            let id = id_raw.trim().clone()
+            if model.by_id.lookup(id) is .Some(idx) {
+                model.tasks[idx].clickable = true
+                if !url.is_empty() && scene.safe_link(url) {
+                    model.links.insert(id, url.clone())
+                }
+            }
+        }
+        return
+    }
+    // Callback form: the targets come first and the callback is ignored.
+    let first_end = low.find(" ") catch { NotFound => n }
+    let ids = rest[0..first_end].trim().clone()
+    if !ids.is_empty() {
+        for id_raw in split_commas(ids) {
+            let id = id_raw.trim().clone()
+            if model.by_id.lookup(id) is .Some(idx) { model.tasks[idx].clickable = true }
+        }
+    }
+}
+
+priv fn parse_duration(raw: str) -> Option<(f64, str)> {
+    let s = raw.trim().clone()
+    if s.is_empty() { return .None }
+    let n = s.len()
+    let b0 = s.byte(0)
+    if b0 < 48 || b0 > 57 { return .None }
+    let i: u64 = 0
+    while i < n && s.byte(i) >= 48 && s.byte(i) <= 57 { i += 1 }
+    if i < n && s.byte(i) == 46 {
+        i += 1
+        let frac_start = i
+        while i < n && s.byte(i) >= 48 && s.byte(i) <= 57 { i += 1 }
+        if i == frac_start { return .None }
+    }
+    if i >= n { return .None }
+    let num = s[0..i].clone()
+    let unit = s[i..n].clone()
+    if unit != "ms" && unit != "s" && unit != "m" && unit != "h" && unit != "d" && unit != "w" && unit != "M" && unit != "y" {
+        return .None
+    }
+    let value = std.num.parse_f64(num) catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(value) || value < 0.0 || value > 1.0e12 { return .None }
+    .Some((value, unit))
+}
+
+/// Parses the diagram text into a model and schedules every task.
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Gantt fails { scene.Error } {
+    let m = Gantt { title: src.title.clone() }
+    let head = src.lines[0].text.clone()
+    let rest_head = head[src.header.len()..head.len()].trim().clone()
+    if !rest_head.is_empty() && rest_head != ";" {
+        fail .Syntax { line: src.lines[0].at, message: "Unexpected text after gantt: $rest_head" }
+    }
+    if src.text("gantt.displayMode") is .Some(v) {
+        m.display_mode = v.clone()
+    } else if src.text("displayMode") is .Some(v) {
+        m.display_mode = v.clone()
+    }
+    if src.text("gantt.weekend") is .Some(v) {
+        let d = std.text.ascii_lower_str(v.trim())
+        if is_weekday_word(d) { m.weekend = d }
+    }
+    let current_section = ""
+    let last_task: Option<u64> = .None
+    let task_count: u64 = 0
+    let last_order: i64 = 0
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        i += 1
+        let raw_text = strip_comment(line.text)
+        if raw_text.is_empty() { continue }
+        let text = raw_text
+        if after_word(text, "dateFormat") is .Some(v) {
+            if v.is_empty() { fail .Syntax { line: line.at, message: "dateFormat needs a format." } }
+            m.date_format = v
+        } else if after_word(text, "axisFormat") is .Some(v) {
+            if v.is_empty() { fail .Syntax { line: line.at, message: "axisFormat needs a format." } }
+            m.axis_format = v
+        } else if after_word(text, "tickInterval") is .Some(v) {
+            if v.is_empty() { fail .Syntax { line: line.at, message: "tickInterval needs an interval." } }
+            m.tick_interval = .Some(v)
+        } else if after_word(text, "todayMarker") is .Some(v) {
+            m.today_marker = v
+        } else if after_word(text, "excludes") is .Some(v) {
+            merge_tokens(mut m.excludes, v)
+        } else if after_word(text, "includes") is .Some(v) {
+            merge_tokens(mut m.includes, v)
+        } else if after_word(text, "weekday") is .Some(v) {
+            let d = std.text.ascii_lower_str(v.trim())
+            if !is_weekday_word(d) { fail .Syntax { line: line.at, message: "weekday needs a day name, got \"$v\"." } }
+            m.weekday = .Some(d)
+        } else if after_word(text, "weekend") is .Some(v) {
+            let d = std.text.ascii_lower_str(v.trim())
+            if !is_weekday_word(d) { fail .Syntax { line: line.at, message: "weekend needs a day name, got \"$v\"." } }
+            m.weekend = d
+        } else if std.text.eq_ignore_ascii_case(text, "inclusiveEndDates") {
+            m.inclusive_end_dates = true
+        } else if std.text.eq_ignore_ascii_case(text, "topAxis") {
+            m.top_axis = true
+        } else if after_word(text, "title") is .Some(v) {
+            if !v.is_empty() { m.title = .Some(v) }
+        } else if labelled(text, "accTitle") is .Some(v) {
+            m.acc_title = .Some(v)
+        } else if labelled(text, "accDescr") is .Some(v) {
+            m.acc_descr = .Some(v)
+        } else if std.text.ascii_lower_str(text).starts_with("accdescr") && text.ends_with("{") {
+            let parts: Vec<str> = []
+            let start_line = line.at
+            while i < src.lines.len() && src.lines[i].text != "}" {
+                parts.push(src.lines[i].text.clone())
+                i += 1
+            }
+            if i == src.lines.len() { fail .Syntax { line: start_line, message: "accDescr has no closing brace." } }
+            i += 1
+            m.acc_descr = .Some(std.text.join(parts, "\n"))
+        } else if after_word(text, "accTitle") is .Some(v) {
+            m.acc_title = .Some(v)
+        } else if after_word(text, "accDescr") is .Some(v) {
+            m.acc_descr = .Some(v)
+        } else if after_word(text, "section") is .Some(v) {
+            let name = v.trim().clone()
+            current_section = name.clone()
+            m.sections.push(name)
+        } else if after_word(text, "click") is .Some(v) {
+            parse_click(mut m, line, v)?
+        } else {
+            // Task line.
+            let colon = text.find(":") catch {
+                NotFound => fail .Syntax { line: line.at, message: "Expected a task such as \"Task :a1, 2024-01-01, 3d\"." }
+            }
+            let label = text[0..colon].trim().clone()
+            let data = text[colon + 1..text.len()].trim().clone()
+            let pieces = split_commas(data)
+            let mut_idx: u64 = 0
+            let flags = TaskFlags {}
+            while mut_idx < pieces.len() {
+                let word = std.text.ascii_lower_str(pieces[mut_idx].trim())
+                if word == "active" { flags.active = true; mut_idx += 1 }
+                else if word == "done" { flags.done = true; mut_idx += 1 }
+                else if word == "crit" { flags.crit = true; mut_idx += 1 }
+                else if word == "milestone" { flags.milestone = true; mut_idx += 1 }
+                else if word == "vert" { flags.vert = true; mut_idx += 1 }
+                else { break }
+            }
+            let count = pieces.len() - mut_idx
+            if count == 0 {
+                fail .Syntax { line: line.at, message: "Task \"$label\" needs a duration or an end date." }
+            }
+            if count > 3 {
+                fail .Syntax { line: line.at, message: "Task \"$label\" has too many fields. A task takes an id, a start, and an end or duration." }
+            }
+            let id = ""
+            let raw_start: Option<str> = .None
+            let raw_end = ""
+            if count == 3 {
+                id = pieces[mut_idx].trim().clone()
+                raw_start = .Some(pieces[mut_idx + 1].trim().clone())
+                raw_end = pieces[mut_idx + 2].trim().clone()
+            } else if count == 2 {
+                task_count += 1
+                id = "task${task_count}"
+                raw_start = .Some(pieces[mut_idx].trim().clone())
+                raw_end = pieces[mut_idx + 1].trim().clone()
+            } else {
+                task_count += 1
+                id = "task${task_count}"
+                raw_end = pieces[mut_idx].trim().clone()
+            }
+            if id.is_empty() {
+                fail .Syntax { line: line.at, message: "Task \"$label\" has an empty id." }
+            }
+            let order: i64 = if flags.vert { -1 } else { last_order }
+            if !flags.vert { last_order += 1 }
+            let idx = m.tasks.len()
+            m.tasks.push(Task {
+                id: id.clone(), label, section: current_section.clone(), flags,
+                order, line: line.at, raw_start, raw_end, prev: last_task,
+            })
+            m.by_id.insert(id, idx)
+            last_task = .Some(idx)
+            if m.tasks.len() > options.max_nodes { fail .Limit { what: "tasks", max: options.max_nodes } }
+        }
+    }
+    if m.sections.len() > options.max_nodes { fail .Limit { what: "sections", max: options.max_nodes } }
+    schedule(mut m)?
+    m
+}
+
+struct Excl {
+    weekday: Vec<bool>,
+    excluded_days: Vec<i64>,
+    included_days: Vec<i64>,
+    active: bool,
+}
+
+priv fn build_excl(m: Gantt) -> Excl {
+    let weekday: Vec<bool> = Vec.filled(7, false)
+    let excluded_days: Vec<i64> = []
+    let included_days: Vec<i64> = []
+    let any_tokens = !m.excludes.is_empty() || !m.includes.is_empty()
+    for token in m.excludes {
+        if token == "weekends" {
+            let ws = weekday_index(m.weekend)
+            weekday[ws.to_u64()] = true
+            weekday[((ws + 1) % 7).to_u64()] = true
+        } else if is_weekday_word(token) {
+            weekday[weekday_index(token).to_u64()] = true
+        } else {
+            let parsed: Option<i64> = match parse_date(token, m.date_format, ANCHOR_MS) {
+                .Some(v) => .Some(v),
+                .None => parse_date(token, "YYYY-MM-DD", ANCHOR_MS),
+            }
+            if parsed is .Some(ms) {
+                let day = floor_div(ms, 86_400_000)
+                if !excluded_days.contains(day) { excluded_days.push(day) }
+            }
+        }
+    }
+    for token in m.includes {
+        if token == "weekends" || is_weekday_word(token) { continue }
+        let parsed: Option<i64> = match parse_date(token, m.date_format, ANCHOR_MS) {
+            .Some(v) => .Some(v),
+            .None => parse_date(token, "YYYY-MM-DD", ANCHOR_MS),
+        }
+        if parsed is .Some(ms) {
+            let day = floor_div(ms, 86_400_000)
+            if !included_days.contains(day) { included_days.push(day) }
+        }
+    }
+    let mut_any_weekday = false
+    for wd in weekday { if wd { mut_any_weekday = true } }
+    let active = mut_any_weekday || !excluded_days.is_empty()
+    let _ = any_tokens
+    Excl { weekday, excluded_days, included_days, active }
+}
+
+priv fn invalid_in_range(ex: Excl, lo: i64, hi: i64) -> i64 {
+    if hi < lo || !ex.active { return 0 }
+    let count: i64 = 0
+    let lo_wd = floor_mod(lo + 4, 7)
+    for wd in 0..7 {
+        if ex.weekday[wd] {
+            let delta = floor_mod(wd.to_i64() - lo_wd, 7)
+            let first = lo + delta
+            if first <= hi { count += (hi - first) / 7 + 1 }
+        }
+    }
+    for d in ex.included_days {
+        if d >= lo && d <= hi {
+            let wd = floor_mod(d + 4, 7).to_u64()
+            if ex.weekday[wd] { count -= 1 }
+        }
+    }
+    for d in ex.excluded_days {
+        if d >= lo && d <= hi {
+            let wd = floor_mod(d + 4, 7).to_u64()
+            if !ex.weekday[wd] && !ex.included_days.contains(d) { count += 1 }
+        }
+    }
+    count
+}
+
+fn in_range(ms: i64) -> bool {
+    let year = parts_from_ms(ms).year
+    year >= -MAX_YEAR && year <= MAX_YEAR
+}
+
+priv fn extend_end(ex: Excl, start: i64, initial_end: i64) -> i64 fails { scene.Error } {
+    if !ex.active || initial_end <= start { return initial_end }
+    let start_day = floor_div(start, 86_400_000)
+    let end = initial_end
+    let mut_round: u64 = 0
+    while mut_round < 256 {
+        let k = floor_div(end - start, 86_400_000)
+        let hi = start_day + k
+        let add = invalid_in_range(ex, start_day + 1, hi)
+        let next = initial_end + add * 86_400_000
+        if next == end {
+            if !in_range(end) { fail .Limit { what: "date range", max: MAX_YEAR.to_u64() } }
+            return end
+        }
+        if !in_range(next) { fail .Limit { what: "date range", max: MAX_YEAR.to_u64() } }
+        end = next
+        mut_round += 1
+    }
+    fail .Limit { what: "excluded dates", max: 256 }
+}
+
+priv fn ref_ids(text: str, keyword: str) -> Option<Vec<str>> {
+    let low = std.text.ascii_lower_str(text.trim())
+    if !low.starts_with(keyword) { return .None }
+    if low.len() == keyword.len() { return .Some([]) }
+    if !is_space(low.byte(keyword.len())) { return .None }
+    let rest = text.trim()[keyword.len()..text.trim().len()].trim().clone()
+    .Some(split_ws_commas(rest))
+}
+
+priv fn schedule(mut m: Gantt) fails { scene.Error } {
+    let ex = build_excl(m)
+    let prev_processed: u64 = 0
+    let passes: u64 = 0
+    let max_passes: u64 = std.num.min(m.tasks.len() + 1, 256)
+    let mut_work: u64 = 0
+    let done = false
+    while !done && passes < max_passes {
+        let processed: u64 = 0
+        for ti in 0..m.tasks.len() {
+            mut_work += 1
+            if mut_work > 2_000_000 { fail .Limit { what: "scheduling steps", max: 2_000_000 } }
+            let raw_start_opt: Option<str> = m.tasks[ti].raw_start.clone()
+            let raw_end: str = m.tasks[ti].raw_end.clone()
+            let task_line: u64 = m.tasks[ti].line
+            let prev_opt: Option<u64> = m.tasks[ti].prev
+            // Start.
+            let start_opt: Option<i64> = .None
+            if raw_start_opt is .None {
+                if prev_opt is .Some(pi) {
+                    if m.tasks[pi].end_ms is .Some(e) { start_opt = .Some(e) }
+                } else {
+                    start_opt = .Some(ANCHOR_MS)
+                }
+            } else if raw_start_opt is .Some(raw_start) {
+                if ref_ids(raw_start, "after") is .Some(ids) {
+                    let found = false
+                    let best: Option<i64> = .None
+                    for id in ids {
+                        mut_work += 1
+                        if m.by_id.lookup(id) is .Some(idx) {
+                            found = true
+                            if m.tasks[idx].end_ms is .Some(e) {
+                                if best is .None || e > best.unwrap_or(e) { best = .Some(e) }
+                            }
+                        }
+                    }
+                    if best is .Some(v) { start_opt = .Some(v) }
+                    else if !found { start_opt = .Some(ANCHOR_MS) }
+                } else {
+                    let parsed = parse_date(raw_start, m.date_format, ANCHOR_MS)
+                    match parsed {
+                        .Some(v) => start_opt = .Some(v),
+                        .None => fail .Syntax { line: task_line, message: "Invalid date: $raw_start" },
+                    }
+                }
+            }
+            if start_opt is .None {
+                m.tasks[ti].start_ms = .None
+                m.tasks[ti].end_ms = .None
+                continue
+            }
+            let start = start_opt.unwrap_or(ANCHOR_MS)
+            if !in_range(start) { fail .Limit { what: "date range", max: MAX_YEAR.to_u64() } }
+            m.tasks[ti].start_ms = .Some(start)
+            // End.
+            let end_opt: Option<i64> = .None
+            let manual = false
+            if ref_ids(raw_end, "until") is .Some(ids) {
+                let found = false
+                let best: Option<i64> = .None
+                for id in ids {
+                    mut_work += 1
+                    if m.by_id.lookup(id) is .Some(idx) {
+                        found = true
+                        if m.tasks[idx].start_ms is .Some(s) {
+                            if best is .None || s < best.unwrap_or(s) { best = .Some(s) }
+                        }
+                    }
+                }
+                if best is .Some(v) { end_opt = .Some(v) }
+                else if !found { end_opt = .Some(ANCHOR_MS) }
+            } else {
+                match parse_date(raw_end, m.date_format, ANCHOR_MS) {
+                    .Some(v) => {
+                        let e = if m.inclusive_end_dates { add_days(v, 1) } else { v }
+                        if !in_range(e) { fail .Limit { what: "date range", max: MAX_YEAR.to_u64() } }
+                        end_opt = .Some(e)
+                        manual = true
+                    }
+                    .None => {
+                        match parse_duration(raw_end) {
+                            .None => fail .Syntax { line: task_line, message: "Invalid date or duration: ${raw_end}" },
+                            .Some((value, unit)) => {
+                                let e = add_unit(start, value, unit)
+                                if !in_range(e) { fail .Limit { what: "date range", max: MAX_YEAR.to_u64() } }
+                                end_opt = .Some(e)
+                                manual = false
+                            }
+                        }
+                    }
+                }
+            }
+            if end_opt is .None {
+                m.tasks[ti].end_ms = .None
+                continue
+            }
+            let mut_end = end_opt.unwrap_or(start)
+            if !manual && ex.active { mut_end = extend_end(ex, start, mut_end)? }
+            if !in_range(mut_end) { fail .Limit { what: "date range", max: MAX_YEAR.to_u64() } }
+            m.tasks[ti].end_ms = .Some(mut_end)
+            m.tasks[ti].manual_end = manual
+            processed += 1
+        }
+        let total = m.tasks.len()
+        if processed == total { done = true }
+        else if processed == prev_processed { done = true }
+        prev_processed = processed
+        passes += 1
+    }
+}

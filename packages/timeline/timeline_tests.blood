@@ -1,0 +1,314 @@
+namespace timeline
+
+priv fn drawn<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)
+}
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Timeline fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn count_class(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.class == class { n += 1 } }
+    n
+}
+
+priv fn bounds_of(s: scene.Scene, id: str) -> scene.Rect {
+    let out = scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for item in s.items {
+        if item is .Open(g) && g.id == id && g.bounds is .Some(r) { out = r }
+    }
+    out
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+priv fn corpus_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("timeline\n    title History of Social Media Platform\n    2002 : LinkedIn\n    2004 : Facebook\n         : Google\n    2005 : YouTube\n    2006 : Twitter\n")
+    out.push("timeline\n    title History of Social Media Platform\n    2002 : LinkedIn\n    2004 : Facebook : Google\n    2005 : YouTube\n    2006 : Twitter\n")
+    out.push("timeline\n    title Timeline of Industrial Revolution\n    section 17th-20th century\n        Industry 1.0 : Machinery, Water power, Steam <br>power\n        Industry 2.0 : Electricity, Internal combustion engine, Mass production\n        Industry 3.0 : Electronics, Computers, Automation\n    section 21st century\n        Industry 4.0 : Internet, Robotics, Internet of Things\n        Industry 5.0 : Artificial intelligence, Big data, 3D printing\n")
+    out.push("timeline\n        title England's History Timeline\n        section Stone Age\n          7600 BC : Britain's oldest known house was built in Orkney, Scotland\n          6000 BC : Sea levels rise and Britain becomes an island.<br> The people who live here are hunter-gatherers.\n        section Bronze Age\n          2300 BC : People arrive from Europe and settle in Britain. <br>They bring farming and metalworking.\n                  : New styles of pottery and ways of burying the dead appear.\n          2200 BC : The last major building works are completed at Stonehenge.<br> People now bury their dead in stone circles.\n                  : The first metal objects are made in Britain.Some other nice things happen. it is a good time to be alive.\n\n")
+    out.push("timeline\n        title MermaidChart 2023 Timeline\n        section 2023 Q1 <br> Release Personal Tier\n          Bullet 1 : sub-point 1a : sub-point 1b\n               : sub-point 1c\n          Bullet 2 : sub-point 2a : sub-point 2b\n        section 2023 Q2 <br> Release XYZ Tier\n          Bullet 3 : sub-point <br> 3a : sub-point 3b\n               : sub-point 3c\n          Bullet 4 : sub-point 4a : sub-point 4b\n")
+    out.push("timeline TD\n  title MermaidChart 2023 Timeline\n    section 2023 Q1 <br> Release Personal Tier\n      Bullet 1 : sub-point 1a : sub-point 1b\n      Bullet 2 : sub-point 2a : sub-point 2b\n    section 2023 Q2 <br> Release XYZ Tier\n      Bullet 3 : sub-point <br> 3a : sub-point 3b\n      Bullet 4 : sub-point 4a : sub-point 4b\n")
+    out.push("    timeline\n        title History of Social Media Platform\n          2002 : LinkedIn\n          2004 : Facebook : Google\n          2005 : YouTube\n          2006 : Twitter\n\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'base'\n  timeline:\n    disableMulticolor: true\n---\n    timeline\n        title History of Social Media Platform\n          2002 : LinkedIn\n          2004 : Facebook : Google\n          2005 : YouTube\n          2006 : Twitter\n\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'default'\n  themeVariables:\n    cScale0: '#ff0000'\n    cScaleLabel0: '#ffffff'\n    cScale1: '#00ff00'\n    cScale2: '#0000ff'\n    cScaleLabel2: '#ffffff'\n---\n       timeline\n        title History of Social Media Platform\n          2002 : LinkedIn\n          2004 : Facebook : Google\n          2005 : YouTube\n          2006 : Twitter\n          2007 : Tumblr\n          2008 : Instagram\n          2010 : Pinterest\n\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'base'\n---\n    timeline\n        title History of Social Media Platform\n          2002 : LinkedIn\n          2004 : Facebook : Google\n          2005 : YouTube\n          2006 : Twitter\n          2007 : Tumblr\n          2008 : Instagram\n          2010 : Pinterest\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'forest'\n---\n    timeline\n        title History of Social Media Platform\n          2002 : LinkedIn\n          2004 : Facebook : Google\n          2005 : YouTube\n          2006 : Twitter\n          2007 : Tumblr\n          2008 : Instagram\n          2010 : Pinterest\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'dark'\n---\n    timeline\n        title History of Social Media Platform\n          2002 : LinkedIn\n          2004 : Facebook : Google\n          2005 : YouTube\n          2006 : Twitter\n          2007 : Tumblr\n          2008 : Instagram\n          2010 : Pinterest\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'default'\n---\n    timeline\n        title History of Social Media Platform\n          2002 : LinkedIn\n          2004 : Facebook : Google\n          2005 : YouTube\n          2006 : Twitter\n          2007 : Tumblr\n          2008 : Instagram\n          2010 : Pinterest\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'neutral'\n---\n    timeline\n        title History of Social Media Platform\n          2002 : LinkedIn\n          2004 : Facebook : Google\n          2005 : YouTube\n          2006 : Twitter\n          2007 : Tumblr\n          2008 : Instagram\n          2010 : Pinterest\n")
+    out
+}
+
+test "every corpus example renders and passes the checker" {
+    let inputs = corpus_inputs()
+    assert inputs.len() == 14
+    let n: u64 = 0
+    for text in inputs {
+        let s = drawn_table(text) catch {
+            e => { dbg("corpus $n failed: ${e.message()}"); assert false; scene.Scene { kind: "timeline", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        for f in faults { dbg("corpus $n fault: $f") }
+        assert faults.is_empty()
+        n += 1
+    }
+    assert n == 14
+}
+
+test "parses sections, periods, several events and orphan events" {
+    let m = model_of("timeline\n title T\n Early : e0\n section One\n 2001 : a : b\n : c\n 2002\n section Two\n 2003 : d\n")?
+    assert m.title == .Some("T")
+    assert m.sections == ["One", "Two"]
+    assert m.periods.len() == 4
+    assert m.periods[0].text == "Early" && m.periods[0].events == ["e0"] && m.periods[0].section_index == -1
+    assert m.periods[1].text == "2001" && m.periods[1].events == ["a", "b", "c"] && m.periods[1].section_index == 0
+    assert m.periods[2].text == "2002" && m.periods[2].events.is_empty()
+    assert m.periods[3].section_index == 1
+    let s = drawn_table("timeline\n section One\n 2001 : a : b\n 2002 : c\n")?
+    assert count_role(s, .Node) == 5
+    assert count_role(s, .Edge) == 3
+    assert count_role(s, .Cluster) == 1
+    assert scene.check(s).is_empty()
+}
+
+test "horizontal and top-to-bottom directions place boxes differently" {
+    let src = "timeline\n title Directions\n section S\n 2001 : first\n 2002 : second : third\n 2003 : fourth\n 2004 : fifth\n"
+    let lr_m = model_of(src)?
+    assert lr_m.direction == .Lr
+    let td_m = model_of("timeline TD\n title Directions\n section S\n 2001 : first\n 2002 : second : third\n 2003 : fourth\n 2004 : fifth\n")?
+    assert td_m.direction == .Td
+    let lr = drawn_table(src)?
+    let td = drawn_table("timeline TD\n title Directions\n section S\n 2001 : first\n 2002 : second : third\n 2003 : fourth\n 2004 : fifth\n")?
+    assert lr.width > lr.height || lr.width > 300.0
+    assert td.height > lr.height
+    assert td.width < lr.width
+    let p0 = bounds_of(lr, "period-0")
+    let e0 = bounds_of(lr, "event-0-0")
+    assert e0.y > p0.y
+    let p1 = bounds_of(td, "period-0")
+    let e1 = bounds_of(td, "event-0-0")
+    assert e1.x > p1.x
+    assert scene.check(lr).is_empty() && scene.check(td).is_empty()
+}
+
+test "leading periods, empty sections and repeated sections all draw" {
+    let text = "timeline\n Early : e\n section Same\n A\n section Empty\n section Same\n B : b\n"
+    let m = model_of(text)?
+    assert m.periods[0].section_index == -1
+    assert m.sections.len() == 3
+    let s = drawn_table(text)?
+    assert count_role(s, .Node) == 5
+    assert count_role(s, .Cluster) == 3
+    assert scene.to_svg(s).contains("Early")
+    assert scene.check(s).is_empty()
+}
+
+test "long text wraps, long words break, and width stays put" {
+    let base = drawn_table("timeline\n 2001 : short\n")?
+    let long = drawn_table("timeline\n 2001 : This is a very long event description that should wrap onto several lines rather than run off the edge of the drawing\n")?
+    assert long.width == base.width
+    assert long.height > base.height
+    assert scene.check(long).is_empty()
+    let word = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let cut = drawn_table("timeline\n 2001 : ${word}\n")?
+    assert cut.width <= base.width + 1.0
+    assert scene.check(cut).is_empty()
+    let br = drawn_table("timeline\n 2001 : a<br />b\n")?
+    assert scene.check(br).is_empty()
+    let br_lines: u64 = 0
+    for item in br.items { if item is .Text(t) { if t.text == "a" || t.text == "b" { br_lines += 1 } } }
+    assert br_lines == 2
+    let svg = scene.to_svg(cut)
+    let pieces: u64 = 0
+    for item in cut.items {
+        if item is .Text(t) { if t.text.contains("x") { pieces += 1 } }
+    }
+    assert pieces > 2
+    assert svg.contains(">x")
+}
+
+test "multicolor, disableMulticolor and cScale palette" {
+    let social = "timeline\n 2002 : LinkedIn\n 2004 : Facebook\n 2005 : YouTube\n"
+    let multi = scene.to_svg(drawn_table(social)?)
+    assert multi.contains("--pele-series-1") && multi.contains("--pele-series-2")
+    let single = scene.to_svg(drawn_table("---\nconfig:\n  timeline:\n    disableMulticolor: true\n---\n${social}")?)
+    assert single.contains("--pele-series-1") && !single.contains("--pele-series-2")
+    let directive = scene.to_svg(drawn_table("%%{init: {\"timeline\": {\"disableMulticolor\": true}}}%%\n${social}")?)
+    assert directive == single
+    let palette = scene.to_svg(drawn_table("---\nconfig:\n  themeVariables:\n    cScale0: '#ff0000'\n    cScale1: '#00ff00'\n---\ntimeline\n 2002 : a\n 2004 : b\n")?)
+    assert palette.contains("#ff0000") && palette.contains("#00ff00")
+}
+
+test "max_width turns narrow timelines and shrinks wide ones" {
+    let many = "timeline\n 2001 : one\n 2002 : two\n 2003 : three\n 2004 : four\n 2005 : five\n 2006 : six\n 2007 : seven\n 2008 : eight\n"
+    let natural = drawn_table(many)?
+    assert natural.width > 600.0
+    let narrow = drawn_table(many, scene.Options { max_width: .Some(240.0) })?
+    assert narrow.width <= 240.0
+    assert narrow.height > narrow.width
+    assert scene.check(narrow).is_empty()
+    let medium = drawn_table(many, scene.Options { max_width: .Some(800.0) })?
+    assert medium.width <= 800.0
+    assert scene.check(medium).is_empty()
+}
+
+test "tags show as text and scripts are never emitted" {
+    let s = drawn_table("timeline\n 2001 : #35;1 &amp; <b>bold</b> <script>alert(1)</script> [link](http://example.com) fa:fa-check\n")?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<script") && !svg.contains("<a ")
+    assert !svg.contains("font-weight=\"bold\"")
+    assert svg.contains("&lt;script&gt;")
+    assert scene.check(s).is_empty()
+}
+
+test "title, accessibility and front matter" {
+    let src = "---\ntitle: From front matter\n---\ntimeline\n 2001 : a\n"
+    assert scene.to_svg(drawn_table(src)?).contains("From front matter")
+    let own = scene.to_svg(drawn_table("---\ntitle: From front matter\n---\ntimeline\n title Own\n 2001 : a\n")?)
+    assert own.contains("Own") && !own.contains("From front matter")
+    let acc = scene.to_svg(drawn_table("timeline\n accTitle: Short name\n accDescr {\n  A longer\n  description\n }\n 2001 : a\n")?)
+    assert acc.contains("<title>Short name</title>") && acc.contains("<desc>A longer\ndescription</desc>")
+}
+
+test "empty timelines draw a positive size" {
+    let empties = ["timeline", "timeline TD", "timeline\n title Only", "timeline\n section S", "timeline TD\n section S\n section T"]
+    for text in empties {
+        let s = drawn_table(text) catch { e => { dbg("empty timeline failed: ${e.message()}"); assert false; scene.Scene { kind: "timeline", width: 1.0, height: 1.0 } } }
+        assert s.width > 0.0 && s.height > 0.0
+        assert !scene.to_svg(s).contains("NaN")
+        assert scene.check(s).is_empty()
+    }
+}
+
+test "broken timeline input reports the line" {
+    assert_syntax_err("timeline\n : orphan event\n", 2)
+    assert_syntax_err("timeline\n 2001 :no space\n", 2)
+    assert_syntax_err("timeline XL\n 2001 : a\n", 1)
+    assert_syntax_err("timeline\n accDescr {\n never closed\n", 2)
+    assert_syntax_err("timeline\n section\n", 2)
+    assert_syntax_err("timeline\n 12:30 : event\n", 2)
+}
+
+test "measurement keeps emoji and wide labels inside boxes" {
+    let s = drawn_table("timeline\n 2001 : 👩‍💻 server 🚀 wide label\n")?
+    assert scene.check(s).is_empty()
+    assert scene.to_svg(s).contains("👩‍💻")
+}
+
+test "random valid timelines parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let words = ["LinkedIn", "Facebook", "Google", "a longer event description that wraps", "short", "YouTube", "Café ☕", "another quite long event name for wrapping", "Web"]
+    let rounds: u64 = 5
+    let iter: u64 = 0
+    while iter < rounds {
+        let has_sections = random.pick(2) == 0
+        let n_sec = if has_sections { random.pick(3) + 1 } else { 0 }
+        let use_td = random.pick(3) == 0
+        let text = if use_td { "timeline TD\n" } else { "timeline\n" }
+        if random.pick(2) == 0 { text.push(" title Random timeline\n") }
+        if random.pick(4) == 0 { text.push(" accTitle: Name\n") }
+        let n_periods = random.pick(7) + 1
+        for i in 0..n_periods {
+            if i == 0 && random.pick(3) == 0 {
+                text.push(" Early : ${words[random.pick(words.len())]}\n")
+            }
+            if has_sections && (i == 0 || random.pick(3) == 0) {
+                text.push(" section S${random.pick(n_sec)}\n")
+            }
+            let year = 2000 + i
+            text.push(" ${year} : ${words[random.pick(words.len())]}")
+            let extra = random.pick(3)
+            for _ in 0..extra { text.push(" : ${words[random.pick(words.len())]}") }
+            text.push("\n")
+            if random.pick(4) == 0 { text.push(" : ${words[random.pick(words.len())]}\n") }
+        }
+        if random.pick(4) == 0 {
+            text = "---\nconfig:\n  timeline:\n    disableMulticolor: true\n---\n${text}"
+        }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(180.0 + random.pick(800).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            e => { dbg("random timeline failed: ${e.message()} for ${text.clone()}"); assert false; scene.Scene { kind: "timeline", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("random timeline faults: ${faults[0].clone()} for ${text.clone()}") }
+        assert faults.is_empty()
+        if opts.max_width is .Some(w) { assert s.width <= w + 0.001 }
+        iter += 1
+    }
+}
+
+test "mutated timeline text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_inputs()
+    let fragments = [" : ", " :", ":", "section X\n", "title T\n", "timeline TD\n", "timeline LR\n", "accDescr {\n", "}\n", "<br>", "<script>", "\"", "#35;", "%% x\n", " : a : b", "\n : orphan\n", "é", "👩‍💻"]
+    let rounds: u64 = 10
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            next.push(text[0..cut].clone())
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(8)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                next.push(text[endpos..len].clone())
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                next.push(text[endpos..len].clone())
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("timeline mutation trapped: ${text.clone()}") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

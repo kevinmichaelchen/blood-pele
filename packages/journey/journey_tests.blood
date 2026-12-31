@@ -1,0 +1,390 @@
+namespace journey
+
+priv fn drawn<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)
+}
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Journey fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn count_class(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.class == class { n += 1 } }
+    n
+}
+
+priv fn count_prefix(s: scene.Scene, prefix: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.class.starts_with(prefix) { n += 1 } }
+    n
+}
+
+priv fn count_sub(hay: str, pat: str) -> u64 {
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos <= hay.len() {
+        let at = hay.find_from(pat, pos) catch { NotFound => break }
+        n += 1
+        pos = at + pat.len()
+    }
+    n
+}
+
+priv fn face_ys(s: scene.Scene) -> Vec<f64> {
+    let ys: Vec<f64> = []
+    let in_face = false
+    for item in s.items {
+        if item is .Open(g) { in_face = g.class.starts_with("face ") }
+        else if item is .Close { in_face = false }
+        else if item is .Shape(sh) && in_face {
+            match sh.geom {
+                .Ellipse { cy, rx, .. } => if rx > 9.0 { ys.push(cy) },
+                _ => {}
+            }
+        }
+    }
+    ys
+}
+
+priv fn legend_paints(s: scene.Scene) -> Vec<scene.Paint> {
+    let out: Vec<scene.Paint> = []
+    let inside = false
+    let seen_shape = false
+    for item in s.items {
+        if item is .Open(g) && g.class == "legend-item" { inside = true; seen_shape = false }
+        else if item is .Close && inside { inside = false }
+        else if item is .Shape(sh) && inside && !seen_shape {
+            out.push(sh.fill)
+            seen_shape = true
+        }
+    }
+    out
+}
+
+priv fn dots_inside_cards(s: scene.Scene) -> bool {
+    let flags: Vec<bool> = []
+    let task_depth: i64 = 0
+    let rect = scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for item in s.items {
+        match item {
+            .Open(g) => {
+                let is_task = g.class == "task" && g.role == .Node;
+                flags.push(is_task)
+                if is_task {
+                    task_depth += 1;
+                    if g.bounds is .Some(r) { rect = r }
+                }
+            }
+            .Close => {
+                if flags.len() > 0 {
+                    let was = flags.pop() ?? false;
+                    if was { task_depth -= 1 }
+                }
+            }
+            .Shape(sh) => if task_depth > 0 {
+                match sh.geom {
+                    .Ellipse { cx, cy, rx, ry } => {
+                        if rx < 4.5 && !(cx - rx >= rect.x - 0.1 && cx + rx <= rect.x + rect.w + 0.1 && cy - ry >= rect.y - 0.1 && cy + ry <= rect.y + rect.h + 0.1) {
+                            return false
+                        }
+                    }
+                    _ => {}
+                }
+            },
+            .Text(_) => {}
+        }
+    }
+    true
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+priv fn corpus_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("journey\n    title My working day\n    section Go to work\n      Make tea: 5: Me\n      Go upstairs: 3: Me\n      Do work: 1: Me, Cat\n    section Go home\n      Go downstairs: 5: Me\n      Sit down: 5: Me\n")
+    out
+}
+
+test "every corpus example renders and passes the checker" {
+    let inputs = corpus_inputs()
+    assert inputs.len() == 1
+    let n: u64 = 0
+    for text in inputs {
+        let s = drawn_table(text) catch {
+            e => { dbg("corpus $n failed: ${e.message()}"); assert false; scene.Scene { kind: "journey", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        for f in faults { dbg("corpus $n fault: $f") }
+        assert faults.is_empty()
+        n += 1
+    }
+    assert n == 1
+}
+
+test "parses tasks, scores, actors and sections" {
+    let m = model_of("journey\n title T\n section S\n A task: 5: Bob, Alice\n B task: 3:\n C: 3.5: Me: ignored\n D: : Me\n E: abc: X\n")?
+    assert m.title == .Some("T")
+    assert m.sections == ["S"]
+    assert m.tasks.len() == 5
+    assert m.tasks[0].task == "A task" && m.tasks[0].score == .Some(5.0)
+    assert m.tasks[0].people == ["Bob", "Alice"] && m.tasks[0].section == "S"
+    assert m.tasks[1].score == .Some(3.0) && m.tasks[1].people == [""]
+    assert m.tasks[2].score == .Some(3.5) && m.tasks[2].people == ["Me"]
+    assert m.tasks[3].score == .Some(0.0) && m.tasks[3].people == ["Me"]
+    assert m.tasks[4].score.is_none() && m.tasks[4].people == ["X"]
+}
+
+test "draws tasks, sections, faces, actors and a legend with the right roles" {
+    let s = drawn_table(corpus_inputs()[0])?
+    assert scene.check(s).is_empty()
+    assert count_class(s, "task") == 5
+    assert count_class(s, "actor") == 6
+    assert count_class(s, "legend-item") == 2
+    assert count_role(s, .Cluster) == 2
+    assert count_role(s, .Node) == 5
+    assert count_prefix(s, "face ") == 5
+    let svg = scene.to_svg(s)
+    assert count_sub(svg, "pele-face happy") == 3
+    assert count_sub(svg, "pele-face neutral") == 1
+    assert count_sub(svg, "pele-face sad") == 1
+    assert svg.contains("data-id=\"Go to work\"")
+    assert svg.contains(">Make tea<")
+}
+
+test "faces follow scores, clamp out of range and stay neutral for non-numbers" {
+    let s = drawn_table("journey\n a: 5\n b: 3\n c: 1\n big: 100\n neg: -7\n bad: abc\n")?
+    let ys = face_ys(s)
+    assert ys.len() == 6
+    assert ys[0] == ys[3]
+    assert ys[2] == ys[4]
+    assert ys[1] > ys[0]
+    // Bad score is neutral at level 3, the same as b.
+    assert ys[5] == ys[1]
+    let svg = scene.to_svg(s)
+    assert count_sub(svg, "pele-face happy") == 2
+    assert count_sub(svg, "pele-face sad") == 2
+    assert count_sub(svg, "pele-face neutral") == 2
+    assert scene.check(s).is_empty()
+    // Even spacing between 5, 4, 3, 2, 1.
+    let grid = drawn_table("journey\n a: 5\n b: 4\n c: 3\n d: 2\n e: 1\n")?
+    let gys = face_ys(grid)
+    assert gys.len() == 5
+    let step = gys[1] - gys[0]
+    for i in 1..5 { assert std.f64.abs((gys[i] - gys[i - 1]) - step) < 0.001 }
+}
+
+test "actors are sorted, colored by name, kept inside cards, and legend matches" {
+    let s = drawn_table(corpus_inputs()[0])?
+    let paints = legend_paints(s)
+    assert paints.len() == 2
+    assert paints[0] == .Series(0) && paints[1] == .Series(1)
+    assert dots_inside_cards(s)
+    let crowd = drawn_table("journey\n crowd: 3: person, person, person, person, person, person, person, person, person, person, person, person\n")?
+    assert dots_inside_cards(crowd)
+    assert scene.check(crowd).is_empty()
+    let many = "journey\n one: 3:"
+    for i in 0..60 { many.push(" Person number ${i},") }
+    many.push("\n")
+    let wide = drawn_table(many)?
+    assert scene.check(wide).is_empty()
+}
+
+test "long text wraps and long words break inside their cards" {
+    let base = drawn_table("journey\n short: 3\n")?
+    let long = drawn_table("journey\n a task name that is much longer than the card and should wrap onto several lines: 3\n")?
+    assert long.width == base.width
+    assert long.height > base.height
+    assert scene.check(long).is_empty()
+    let word = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let cut = drawn_table("journey\n ${word}: 3\n")?
+    assert cut.width <= base.width + 1.0
+    assert scene.check(cut).is_empty()
+    let pieces: u64 = 0
+    for item in cut.items { if item is .Text(t) { if t.text.contains("x") { pieces += 1 } } }
+    assert pieces > 2
+}
+
+test "narrow width turns the journey vertical and keeps the legend" {
+    let src = corpus_inputs()[0]
+    let wide = drawn_table(src)?
+    let narrow = drawn_table(src, scene.Options { max_width: .Some(260.0) })?
+    assert narrow.width <= 260.0
+    assert narrow.height > narrow.width
+    assert count_class(narrow, "task") == 5
+    assert count_class(narrow, "legend-item") == 2
+    assert count_role(narrow, .Edge) == 3
+    let ys: Vec<f64> = []
+    for item in narrow.items {
+        if item is .Open(g) && g.class == "task" && g.role == .Node && g.bounds is .Some(r) { ys.push(r.y) }
+    }
+    assert ys.len() == 5
+    for i in 1..5 { assert ys[i] > ys[i - 1] }
+    assert narrow.height != wide.height
+    assert scene.check(narrow).is_empty()
+    let wide_opts = drawn_table("journey\n a: 5: Me, Cat\n b: 3: Cat\n c: 1: Dog\n", scene.Options { max_width: .Some(1400.0) })?
+    assert wide_opts.width <= 1400.0
+    assert scene.check(wide_opts).is_empty()
+}
+
+test "title, accessibility and front matter" {
+    assert scene.to_svg(drawn_table("---\ntitle: From front matter\n---\njourney\n a: 3\n")?).contains("From front matter")
+    let own = scene.to_svg(drawn_table("---\ntitle: From front matter\n---\njourney\n title Own\n a: 3\n")?)
+    assert own.contains("Own") && !own.contains("From front matter")
+    let acc = scene.to_svg(drawn_table("journey\n accTitle: Short name\n accDescr {\n  A longer\n  description\n }\n a: 3\n")?)
+    assert acc.contains("<title>Short name</title>") && acc.contains("<desc>A longer\ndescription</desc>")
+}
+
+test "tags show as text and scripts are never emitted" {
+    let s = drawn_table("journey\n title fa:fa-check <u>T</u>\n <b>bold</b> <script>alert(1)</script> a<T>: 3: <i>Me</i>\n")?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<script") && !svg.contains("<a ") && !svg.contains("pele-icon")
+    assert svg.contains("&lt;u&gt;T&lt;/u&gt;")
+    assert svg.contains("&lt;b&gt;bold&lt;/b&gt;")
+    assert svg.contains("fa:fa-check")
+    let br = drawn_table("journey\n first<br />second: 3\n")?
+    assert scene.check(br).is_empty()
+    let svg_br = scene.to_svg(br)
+    assert svg_br.contains(">first<") && svg_br.contains(">second<")
+    assert scene.check(s).is_empty()
+}
+
+test "empty journeys and sections without tasks draw a positive size" {
+    for text in ["journey", "journey\n title Only", "journey\n section S\n section T"] {
+        let s = drawn_table(text)?
+        assert s.width > 0.0 && s.height > 0.0
+        assert count_class(s, "grid") == 0
+        assert !scene.to_svg(s).contains("NaN")
+        assert scene.check(s).is_empty()
+    }
+}
+
+test "broken journey input reports the line" {
+    assert_syntax_err("journey\n A task\n", 2)
+    assert_syntax_err("journey\n A task:\n", 2)
+    assert_syntax_err("journey\n : 5\n", 2)
+    assert_syntax_err("journey\n A; B: 3\n", 2)
+    assert_syntax_err("journey\n accDescr {\n never closed\n", 2)
+    assert_syntax_err("journey extra\n a: 3\n", 1)
+}
+
+test "emoji and wide labels stay inside their cards" {
+    let s = drawn_table("journey\n 👩‍💻 server 🚀 wide task label with lots of text: 4: 👩‍💻 Alice, 猫\n")?
+    assert scene.check(s).is_empty()
+    assert scene.to_svg(s).contains("👩‍💻")
+}
+
+test "random valid journey diagrams parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let names = ["Alice", "Bob", "Carol", "Dan", "Eve", "Frank", "Grace", "Hank"]
+    let tasks = ["Make tea", "Go upstairs", "A much longer task description for wrapping", "Ship it", "Review", "短いタスク", "Café ☕"]
+    let rounds: u64 = 5
+    let iter: u64 = 0
+    while iter < rounds {
+        let text = "journey\n"
+        if random.pick(2) == 0 { text.push(" title Random journey\n") }
+        let n = random.pick(7) + 1
+        let n_sec = random.pick(4) + 1
+        let cur_sec = -1
+        for i in 0..n {
+            if random.pick(3) == 0 || i == 0 {
+                let s = random.pick(n_sec)
+                text.push(" section S${s}\n")
+                cur_sec = s.to_i64()
+            }
+            let _ = cur_sec
+            let name = tasks[random.pick(tasks.len())]
+            let score_kind = random.pick(4)
+            let score = if score_kind == 0 { "${random.pick(7)}" } else if score_kind == 1 { "3.5" } else if score_kind == 2 { "abc" } else { "${random.pick(6)}" }
+            let line = " ${name}: ${score}"
+            if random.pick(4) != 0 {
+                let k = random.pick(3)
+                line.push(":")
+                for _ in 0..k { line.push(" ${names[random.pick(names.len())]}, ${names[random.pick(names.len())]}") }
+            }
+            text.push(line)
+            text.push("\n")
+        }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(180.0 + random.pick(800).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            e => { dbg("random journey failed: ${e.message()} for ${text.clone()}"); assert false; scene.Scene { kind: "journey", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("random journey faults: ${faults[0].clone()} for ${text.clone()}") }
+        assert faults.is_empty()
+        if opts.max_width is .Some(w) { assert s.width <= w + 0.001 }
+        iter += 1
+    }
+}
+
+test "mutated journey text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_inputs()
+    let fragments = [" :", ":", ": ", "section X\n", "title T\n", "accDescr {\n", "}\n", "<br>", "<script>", "\"", "%% x\n", " 5: Me", "abc", ",", ";", "é", "👩‍💻"]
+    let rounds: u64 = 10
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            next.push(text[0..cut].clone())
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(8)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                next.push(text[endpos..len].clone())
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                next.push(text[endpos..len].clone())
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("journey mutation trapped: ${text.clone()}") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}
