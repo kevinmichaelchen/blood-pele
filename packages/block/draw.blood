@@ -1,0 +1,1044 @@
+/// Block diagram measuring, layout and drawing.
+namespace block
+
+priv const PAD_IN: f64 = 12.0
+priv const GAP: f64 = 12.0
+priv const TITLE_GAP: f64 = 8.0
+priv const STUB: f64 = 4.0
+priv const EDGE_MARGIN: f64 = 2.0
+priv const OUTER_MARGIN: f64 = 12.0
+priv const LABEL_GAP: f64 = 6.0
+priv const ROUTE_BUDGET: u64 = 800_000
+
+@derive(Copy)
+pub struct Conf {
+    pub base: f64,
+    pub small: f64,
+    pub gap: f64,
+    pub pad_in: f64,
+    pub pad_out: f64,
+    pub wrap: f64,
+}
+
+priv fn cfg_num(src: scene.Source, key: str, fallback: f64, lo: f64, hi: f64) -> f64 {
+    if src.number(key) is .Some(v) {
+        if std.f64.is_finite(v) && v >= lo && v <= hi { return v }
+    }
+    fallback
+}
+
+priv fn make_conf(src: scene.Source, options: scene.Options, tight: bool, wrap: f64) -> Conf {
+    let base = if std.f64.is_finite(options.font_size) && options.font_size >= 4.0 && options.font_size <= 200.0 { options.font_size } else { 16.0 }
+    let default_pad = if std.f64.is_finite(options.padding) && options.padding >= 0.0 && options.padding <= 500.0 { options.padding } else { 8.0 }
+    let pad_out = cfg_num(src, "block.padding", default_pad, 0.0, 500.0)
+    Conf {
+        base,
+        small: std.f64.max(8.0, std.f64.round(base * 0.85)),
+        gap: if tight { 6.0 } else { GAP },
+        pad_in: if tight { 8.0 } else { PAD_IN },
+        pad_out,
+        wrap,
+    }
+}
+
+@derive(Copy)
+pub struct CellPlace { pub block: u64, pub row: u64, pub col: u64, pub span: u64 }
+
+priv fn plan_grid(children: [u64], columns: u64, blocks: [Block]) -> (Vec<CellPlace>, u64, u64) {
+    let places: Vec<CellPlace> = []
+    if children.len() == 0 { return (places, 0, 0) }
+    let mut_total_span: u64 = 0
+    for ch in children {
+        let s = std.num.max(1, blocks[ch].span)
+        mut_total_span += s
+    }
+    let cols = if columns == 0 { std.num.max(1, mut_total_span) } else { columns }
+    let row: u64 = 0
+    let col: u64 = 0
+    let max_row: u64 = 0
+    let used: u64 = 0
+    for ch in children {
+        if col >= cols { row += 1; col = 0 }
+        let want = std.num.max(1, blocks[ch].span)
+        let rem = cols - col
+        let s = std.num.min(want, rem)
+        places.push(CellPlace { block: ch, row, col, span: s })
+        if row > max_row { max_row = row }
+        if col + s > used { used = col + s }
+        col += s
+        if col >= cols { col = 0; row += 1 }
+    }
+    let rows = max_row + 1
+    (places, rows, used)
+}
+
+priv fn grid_natural(children: [u64], columns: u64, blocks: [Block], nat_w: [f64], nat_h: [f64], gap: f64) -> (f64, f64) {
+    let p = plan_grid(children, columns, blocks)
+    let places = p.0
+    if places.len() == 0 { return (0.0, 0.0) }
+    let mut_cell_w = 0.0
+    let mut_cell_h = 0.0
+    for pl in places {
+        let ch = pl.block
+        let nw = nat_w[ch]
+        let nh = nat_h[ch]
+        let sf = pl.span.to_f64()
+        let need = (nw - (sf - 1.0) * gap) / sf
+        if need > mut_cell_w { mut_cell_w = need }
+        if nh > mut_cell_h { mut_cell_h = nh }
+    }
+    if mut_cell_w < 0.0 { mut_cell_w = 0.0 }
+    let used = p.2.to_f64()
+    let rows = p.1.to_f64()
+    let w = if used > 0.0 { used * mut_cell_w + (used - 1.0) * gap } else { 0.0 }
+    let h = if rows > 0.0 { rows * mut_cell_h + (rows - 1.0) * gap } else { 0.0 }
+    (w, h)
+}
+
+priv fn flow_shape(s: Shape) -> flowchart.Shape {
+    match s {
+        .Rect => .Rect,
+        .Rounded => .Rounded,
+        .Stadium => .Stadium,
+        .Subproc => .Subproc,
+        .Cyl => .Cyl,
+        .Circle => .Circle,
+        .DoubleCircle => .DoubleCircle,
+        .Odd => .Odd,
+        .Diamond => .Diamond,
+        .Hexagon => .Hexagon,
+        .LeanR => .LeanR,
+        .LeanL => .LeanL,
+        .TrapB => .TrapB,
+        .TrapT => .TrapT,
+        .Arrow => .Rect,
+    }
+}
+
+priv fn shape_name(s: Shape) -> str {
+    match s {
+        .Rect => "rect", .Rounded => "rounded", .Stadium => "stadium", .Subproc => "fr-rect",
+        .Cyl => "cyl", .Circle => "circle", .DoubleCircle => "dbl-circ", .Odd => "odd",
+        .Diamond => "diam", .Hexagon => "hex", .LeanR => "lean-r", .LeanL => "lean-l",
+        .TrapB => "trap-b", .TrapT => "trap-t", .Arrow => "block-arrow",
+    }
+}
+
+@derive(Copy)
+pub struct ArrowDirs { pub left: bool, pub right: bool, pub up: bool, pub down: bool }
+
+priv fn arrow_dirs(raw: str) -> ArrowDirs {
+    let d = ArrowDirs { left: false, right: false, up: false, down: false }
+    for part in raw.split(",") {
+        let t = std.text.ascii_lower_str(part.trim())
+        if t == "left" { d.left = true }
+        else if t == "right" { d.right = true }
+        else if t == "up" { d.up = true }
+        else if t == "down" { d.down = true }
+        else if t == "x" { d.left = true; d.right = true }
+        else if t == "y" { d.up = true; d.down = true }
+    }
+    if !d.left && !d.right && !d.up && !d.down { d.right = true }
+    d
+}
+
+priv fn label_has_text(label: scene.Label) -> bool {
+    for line in label.lines {
+        for c in line.text.chars() {
+            let u: u32 = c
+            if u != 32 && u != 9 && u != 10 && u != 13 && u != 160 { return true }
+        }
+    }
+    false
+}
+
+priv fn arrow_natural(label: scene.Label, dirs: str) -> (f64, f64) {
+    let has_label = label_has_text(label)
+    let w = if has_label { std.f64.max(label.width + 26.0, 52.0) } else { 42.0 }
+    let h = if has_label { std.f64.max(label.height + 20.0, 34.0) } else { 30.0 }
+    let _ = dirs
+    (w, h)
+}
+
+priv fn shape_natural(shape: Shape, label: scene.Label) -> (f64, f64) {
+    if shape == .Arrow { return arrow_natural(label, "") }
+    let s = flowchart.shape_size(flow_shape(shape), label.width, label.height)
+    (std.f64.max(s.w, 20.0), std.f64.max(s.h, 20.0))
+}
+
+priv fn node_natural(block: Block, label: scene.Label, gap: f64) -> (f64, f64) {
+    if block.space { return (0.0, 0.0) }
+    if block.composite { return (0.0, 0.0) }
+    if block.shape == .Arrow { return arrow_natural(label, block.arrow_dirs) }
+    let _ = gap
+    shape_natural(block.shape, label)
+}
+
+priv fn title_height(label: scene.Label) -> f64 {
+    if label.height > 0.0 { label.height + TITLE_GAP } else { 0.0 }
+}
+
+priv fn resolve_style(model: Model, idx: u64) -> flowchart.Style {
+    let blk = model.blocks[idx]
+    let st = flowchart.Style {}
+    let classes: Vec<str> = []
+    for c in blk.classes { classes.push(c.clone()) }
+    for pair in model.class_assign { if pair.0 == blk.id { classes.push(pair.1.clone()) } }
+    if classes.len() == 0 {
+        if model.class_defs.lookup("default") is .Some(def) { st = flowchart.merge_style(st, def) }
+    } else {
+        for name in classes {
+            if model.class_defs.lookup(name) is .Some(def) { st = flowchart.merge_style(st, def) }
+        }
+    }
+    if model.styles.lookup(blk.id.clone()) is .Some(direct) { st = flowchart.merge_style(st, direct) }
+    st
+}
+
+priv fn edge_style(model: Model, edge_index: u64, edge: Edge) -> flowchart.Style {
+    let st = model.edge_default
+    if model.link_styles.lookup(edge_index) is .Some(s) { st = flowchart.merge_style(st, s) }
+    let _ = edge
+    st
+}
+
+priv fn shift_segs(segs: Vec<scene.Seg>, ox: f64, oy: f64) -> Vec<scene.Seg> {
+    let out: Vec<scene.Seg> = []
+    for s in segs {
+        out.push(match s {
+            .Move { x, y } => .Move { x: x + ox, y: y + oy },
+            .Line { x, y } => .Line { x: x + ox, y: y + oy },
+            .Quad { cx, cy, x, y } => .Quad { cx: cx + ox, cy: cy + oy, x: x + ox, y: y + oy },
+            .Cubic { ax, ay, bx, by, x, y } => .Cubic {
+                ax: ax + ox, ay: ay + oy, bx: bx + ox, by: by + oy, x: x + ox, y: y + oy,
+            },
+            .Arc { rx, ry, large, sweep, x, y } => .Arc { rx, ry, large, sweep, x: x + ox, y: y + oy },
+            .Close => .Close,
+        })
+    }
+    out
+}
+
+priv fn rounded_path(pts: Vec<flowchart.P>) -> Vec<scene.Seg> {
+    let out: Vec<scene.Seg> = Vec.new()
+    if pts.len() == 0 { return out }
+    out.push(.Move { x: pts[0].x, y: pts[0].y })
+    if pts.len() == 2 {
+        out.push(.Line { x: pts[1].x, y: pts[1].y })
+        return out
+    }
+    let n = pts.len()
+    for i in 1..n {
+        if i + 1 >= n {
+            out.push(.Line { x: pts[i].x, y: pts[i].y })
+            break
+        }
+        let a = pts[i - 1]
+        let b = pts[i]
+        let c = pts[i + 1]
+        let lin = std.f64.hypot(b.x - a.x, b.y - a.y)
+        let lout = std.f64.hypot(c.x - b.x, c.y - b.y)
+        if lin < 0.001 || lout < 0.001 {
+            out.push(.Line { x: b.x, y: b.y })
+            continue
+        }
+        let r = std.f64.min(7.0, std.f64.min(lin / 2.0, lout / 2.0))
+        let ix = b.x - (b.x - a.x) / lin * r
+        let iy = b.y - (b.y - a.y) / lin * r
+        let ox = b.x + (c.x - b.x) / lout * r
+        let oy = b.y + (c.y - b.y) / lout * r
+        out.push(.Line { x: ix, y: iy })
+        if std.f64.hypot(ix - ox, iy - oy) < 0.001 {
+            out.push(.Line { x: ox, y: oy })
+        } else {
+            out.push(.Quad { cx: b.x, cy: b.y, x: ox, y: oy })
+        }
+    }
+    out
+}
+
+priv fn path_segs(pts: Vec<flowchart.P>) -> Vec<scene.Seg> {
+    let out: Vec<scene.Seg> = []
+    if pts.len() == 0 { return out }
+    out.push(.Move { x: pts[0].x, y: pts[0].y })
+    for i in 1..pts.len() { out.push(.Line { x: pts[i].x, y: pts[i].y }) }
+    out
+}
+
+priv fn side_vec(side: u8) -> (f64, f64) {
+    match side {
+        0 => (-1.0, 0.0),
+        1 => (1.0, 0.0),
+        2 => (0.0, -1.0),
+        _ => (0.0, 1.0),
+    }
+}
+
+priv fn anchor_rect(r: scene.Rect, side: u8) -> flowchart.P {
+    match side {
+        0 => flowchart.P { x: r.x, y: r.y + r.h / 2.0 },
+        1 => flowchart.P { x: r.x + r.w, y: r.y + r.h / 2.0 },
+        2 => flowchart.P { x: r.x + r.w / 2.0, y: r.y },
+        _ => flowchart.P { x: r.x + r.w / 2.0, y: r.y + r.h },
+    }
+}
+
+struct PairGroup {
+    pub a: str,
+    pub b: str,
+    pub edges: Vec<u64>,
+}
+
+pub struct EdgeView {
+    pub edge_id: str,
+    pub from_id: str,
+    pub to_id: str,
+    pub start: Marker,
+    pub end: Marker,
+    pub thick: bool,
+    pub dotted: bool,
+    pub edge_index: u64,
+    pub label: scene.Label,
+    pub label_rect: Option<scene.Rect>,
+    pub points: Vec<flowchart.P>,
+}
+
+pub struct Built {
+    pub width: f64,
+    pub height: f64,
+    pub title_name: Option<str>,
+    pub descr: Option<str>,
+    pub title_label: scene.Label,
+    pub pad: f64,
+    pub base: f64,
+    pub small: f64,
+    pub labels: Vec<scene.Label>,
+    pub rects: Vec<scene.Rect>,
+    pub shape_rects: Vec<scene.Rect>,
+    pub edges: Vec<EdgeView>,
+    pub ox: f64,
+    pub oy: f64,
+}
+
+priv fn place_label_pts(pts: Vec<flowchart.P>, w: f64, h: f64, obstacles: Vec<scene.Rect>, taken: Vec<scene.Rect>) -> scene.Rect {
+    let bw = w + 10.0
+    let bh = h + 6.0
+    for i in 0..pts.len() {
+        if i + 1 >= pts.len() { break }
+        let a = pts[i]
+        let b = pts[i + 1]
+        let len = std.f64.hypot(b.x - a.x, b.y - a.y)
+        if len < 4.0 { continue }
+        for step in 0..5 {
+            let t = if step == 0 { 0.5 } else if step == 1 { 0.25 } else if step == 2 { 0.75 } else if step == 3 { 0.1 } else { 0.9 }
+            let cx = a.x + (b.x - a.x) * t
+            let cy = a.y + (b.y - a.y) * t
+            let r = scene.Rect { x: cx - bw / 2.0, y: cy - bh / 2.0, w: bw, h: bh }
+            let hit = false
+            for o in obstacles { if o.grow(3.0).overlaps(r) { hit = true } }
+            for o in taken { if o.grow(2.0).overlaps(r) { hit = true } }
+            if !hit { return r }
+        }
+    }
+    // Fall back to the middle of the longest segment.
+    let bi: u64 = 0
+    let bl: f64 = 0.0
+    for i in 0..pts.len() {
+        if i + 1 >= pts.len() { break }
+        let l = std.f64.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
+        if l > bl { bl = l; bi = i }
+    }
+    if bi + 1 < pts.len() {
+        let cx = (pts[bi].x + pts[bi + 1].x) / 2.0
+        let cy = (pts[bi].y + pts[bi + 1].y) / 2.0
+        let step: f64 = 10.0
+        if obstacles.len() <= 32 {
+        for ring in 0..25 {
+            let span = ring.to_i64()
+            let side = span * 2 + 1
+            for iy in 0..side {
+                let dy = (iy - span).to_f64() * step
+                for ix in 0..side {
+                    let dx = (ix - span).to_f64() * step
+                    if ring != 0 && std.f64.max(std.f64.abs(dx), std.f64.abs(dy)) < (ring.to_f64() - 1.0) * step + step * 0.5 { continue }
+                    let r = scene.Rect { x: cx + dx - bw / 2.0, y: cy + dy - bh / 2.0, w: bw, h: bh }
+                    let hit = false
+                    for o in obstacles { if o.grow(3.0).overlaps(r) { hit = true } }
+                    for o in taken { if o.grow(2.0).overlaps(r) { hit = true } }
+                    if !hit { return r }
+                }
+            }
+        }
+        }
+        return scene.Rect { x: cx - bw / 2.0, y: cy - bh / 2.0, w: bw, h: bh }
+    }
+    scene.Rect { x: 0.0, y: 0.0, w: bw, h: bh }
+}
+
+priv fn loop_path_clear(pts: Vec<flowchart.P>, obstacles: Vec<scene.Rect>) -> bool {
+    let gp: Vec<graph.Point> = Vec.new()
+    for p in pts { gp.push(graph.Point { x: p.x, y: p.y }) }
+    let gr: Vec<graph.Rect> = Vec.new()
+    for r in obstacles {
+        let g = r.grow(2.0)
+        gr.push(graph.Rect { x: g.x, y: g.y, w: g.w, h: g.h })
+    }
+    graph.clear(gp, gr)
+}
+
+pub fn build<M: scene.Measure>(
+    model: Model,
+    src: scene.Source,
+    options: scene.Options,
+    tight: bool,
+    wrap: f64,
+    m: M,
+) -> Built {
+    let conf = make_conf(src, options, tight, wrap)
+    let n = model.blocks.len()
+    let label_font = scene.Font { size: conf.base }
+    let title_font = scene.Font { size: conf.base, bold: true }
+    let label_wrap: Option<f64> = if wrap > 0.0 { .Some(wrap) } else { .None }
+    let title_wrap: Option<f64> = if wrap > 0.0 { .Some(std.f64.max(wrap + 20.0, 60.0)) } else { .None }
+    let labels: Vec<scene.Label> = Vec.new()
+    for i in 0..n {
+        let blk = model.blocks[i]
+        if blk.space {
+            labels.push(scene.Label {})
+            continue
+        }
+        if blk.composite {
+            if blk.has_label && !blk.label.is_empty() {
+                labels.push(scene.layout(blk.label.clone(), title_font, title_wrap, false, m))
+            } else {
+                labels.push(scene.Label {})
+            }
+        } else {
+            let raw = if blk.has_label { blk.label.clone() } else { blk.id.clone() }
+            labels.push(scene.layout(raw, label_font, label_wrap, false, m))
+        }
+    }
+    // Natural sizes bottom-up (children always have higher indexes than their parent).
+    let nat_w: Vec<f64> = Vec.filled(n, 0.0)
+    let nat_h: Vec<f64> = Vec.filled(n, 0.0)
+    let mut_bi = n
+    while mut_bi > 0 {
+        mut_bi -= 1
+        let blk = model.blocks[mut_bi]
+        if blk.space { continue }
+        if blk.composite {
+            let gl = grid_natural(blk.children, blk.columns, model.blocks, nat_w, nat_h, conf.gap)
+            let th = title_height(labels[mut_bi])
+            nat_w[mut_bi] = std.f64.max(1.0, gl.0 + 2.0 * conf.pad_in)
+            nat_h[mut_bi] = std.f64.max(1.0, gl.1 + 2.0 * conf.pad_in + th)
+        } else {
+            let sz = node_natural(blk, labels[mut_bi], conf.gap)
+            nat_w[mut_bi] = sz.0
+            nat_h[mut_bi] = sz.1
+        }
+    }
+    let root_nat = grid_natural(model.root_children, model.columns, model.blocks, nat_w, nat_h, conf.gap)
+    let root_w = std.f64.max(root_nat.0, 1.0)
+    let root_h = std.f64.max(root_nat.1, 1.0)
+
+    // Top-down placement.
+    let rects: Vec<scene.Rect> = Vec.filled(n, scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let shape_rects: Vec<scene.Rect> = Vec.filled(n, scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let stack: Vec<(i64, scene.Rect)> = []
+    stack.push((-1, scene.Rect { x: 0.0, y: 0.0, w: root_w, h: root_h }))
+    while stack.len() > 0 {
+        let item = stack.pop() ?? (-1, scene.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })
+        let container = item.0
+        let outer = item.1
+        let children: [u64] = if container < 0 { model.root_children.view_of() } else { model.blocks[container.to_u64()].children.view_of() }
+        let columns: u64 = if container < 0 { model.columns } else { model.blocks[container.to_u64()].columns }
+        let mut_inner_x = outer.x
+        let mut_inner_y = outer.y
+        let mut_inner_w = outer.w
+        if container >= 0 {
+            let th = title_height(labels[container.to_u64()])
+            mut_inner_x = outer.x + conf.pad_in
+            mut_inner_y = outer.y + conf.pad_in + th
+            mut_inner_w = outer.w - 2.0 * conf.pad_in
+        }
+        let plan = plan_grid(children, columns, model.blocks)
+        let places = plan.0
+        if places.len() == 0 { continue }
+        let mut_cell_w = 0.0
+        let mut_cell_h = 0.0
+        for pl in places {
+            let ch = pl.block
+            let sf = pl.span.to_f64()
+            let need = (nat_w[ch] - (sf - 1.0) * conf.gap) / sf
+            if need > mut_cell_w { mut_cell_w = need }
+            if nat_h[ch] > mut_cell_h { mut_cell_h = nat_h[ch] }
+        }
+        if mut_cell_w < 0.0 { mut_cell_w = 0.0 }
+        let used = plan.2.to_f64()
+        if used > 0.0 {
+            let fit_w = (mut_inner_w - (used - 1.0) * conf.gap) / used
+            if fit_w > mut_cell_w { mut_cell_w = fit_w }
+        }
+        for pl in places {
+            let ch = pl.block
+            let blk = model.blocks[ch]
+            let x = mut_inner_x + pl.col.to_f64() * (mut_cell_w + conf.gap)
+            let y = mut_inner_y + pl.row.to_f64() * (mut_cell_h + conf.gap)
+            let w = pl.span.to_f64() * mut_cell_w + (pl.span.to_f64() - 1.0) * conf.gap
+            if blk.space { continue }
+            let h = if blk.composite { nat_h[ch] } else { mut_cell_h }
+            let r = scene.Rect { x, y, w, h }
+            rects[ch] = r
+            if blk.composite {
+                stack.push((ch.to_i64(), r))
+            } else {
+                let sr = if blk.shape == .Circle || blk.shape == .DoubleCircle || blk.shape == .Diamond || blk.shape == .Arrow {
+                    let sz = node_natural(blk, labels[ch], conf.gap)
+                    scene.Rect { x: r.x + (r.w - sz.0) / 2.0, y: r.y + (r.h - sz.1) / 2.0, w: std.f64.max(1.0, sz.0), h: std.f64.max(1.0, sz.1) }
+                } else if blk.shape == .Stadium || blk.shape == .Hexagon || blk.shape == .LeanR || blk.shape == .LeanL || blk.shape == .TrapB || blk.shape == .TrapT || blk.shape == .Odd {
+                    let sz = node_natural(blk, labels[ch], conf.gap)
+                    let mut_hh = std.f64.max(1.0, sz.1)
+                    if mut_hh > r.h { mut_hh = r.h }
+                    scene.Rect { x: r.x, y: r.y + (r.h - mut_hh) / 2.0, w: r.w, h: mut_hh }
+                } else { r }
+                shape_rects[ch] = sr
+            }
+        }
+    }
+
+    // Build edges.
+    let block_at: Map<str, u64> = Map.new()
+    for i in 0..n { block_at.insert(model.blocks[i].id.clone(), i) }
+    let small_font = scene.Font { size: conf.small }
+    let edge_labels: Vec<scene.Label> = Vec.new()
+    for ed in model.edges {
+        if ed.label.is_empty() { edge_labels.push(scene.Label {}) }
+        else { edge_labels.push(scene.layout(ed.label.clone(), small_font, .Some(220.0), false, m)) }
+    }
+    let edges: Vec<EdgeView> = Vec.new()
+    let taken: Vec<scene.Rect> = Vec.new()
+    let pair_groups: Vec<PairGroup> = Vec.new()
+    let pair_at: Map<str, u64> = Map.new()
+    let loop_counts: Map<str, u64> = Map.new()
+    let edge_offset: Vec<f64> = Vec.filled(model.edges.len(), 0.0)
+    let loop_offset: Vec<f64> = Vec.filled(model.edges.len(), 0.0)
+    for ei in 0..model.edges.len() {
+        let ed = model.edges[ei]
+        if ed.invisible { continue }
+        let fi0 = block_at.lookup(ed.from_id.clone()) ?? std.u64.MAX
+        let ti0 = block_at.lookup(ed.to_id.clone()) ?? std.u64.MAX
+        if fi0 == std.u64.MAX || ti0 == std.u64.MAX { continue }
+        if fi0 == ti0 {
+            let c = loop_counts.lookup(ed.from_id.clone()) ?? 0
+            loop_offset[ei] = c.to_f64() * 16.0
+            loop_counts.insert(ed.from_id.clone(), c + 1)
+            continue
+        }
+        let k1 = "${ed.from_id}->${ed.to_id}"
+        let k2 = "${ed.to_id}->${ed.from_id}"
+        let found = pair_at.lookup(k1) ?? pair_at.lookup(k2) ?? std.u64.MAX
+        if found != std.u64.MAX {
+            pair_groups[found].edges.push(ei)
+        } else {
+            let es: Vec<u64> = Vec.new()
+            es.push(ei)
+            let idx = pair_groups.len()
+            pair_groups.push(PairGroup { a: ed.from_id.clone(), b: ed.to_id.clone(), edges: es })
+            pair_at.insert(k1, idx)
+            pair_at.insert(k2, idx)
+        }
+    }
+    for g in pair_groups {
+        let cnt = g.edges.len()
+        for k in 0..cnt {
+            let ei = g.edges[k]
+            let off = (k.to_f64() - (cnt - 1).to_f64() / 2.0) * 20.0
+            edge_offset[ei] = off
+        }
+    }
+    let budget = graph.work(ROUTE_BUDGET)
+    for ei in 0..model.edges.len() {
+        let ed = model.edges[ei]
+        if ed.invisible { continue }
+        let fi = block_at.lookup(ed.from_id.clone()) ?? std.u64.MAX
+        let ti = block_at.lookup(ed.to_id.clone()) ?? std.u64.MAX
+        if fi == std.u64.MAX || ti == std.u64.MAX { continue }
+        let fblk = model.blocks[fi]
+        let tblk = model.blocks[ti]
+        let fr = if fblk.composite { rects[fi] } else { shape_rects[fi] }
+        let tr = if tblk.composite { rects[ti] } else { shape_rects[ti] }
+        let mut_points: Vec<flowchart.P> = Vec.new()
+        if fi == ti && fi < n {
+            // Self loop on a side with room, moving further out for later loops.
+            let kloop = (loop_offset[ei] / 16.0).to_u64()
+            let out = std.f64.max(4.0, conf.gap * 0.6)
+            let mut_found = false
+            let mut_pts: Vec<flowchart.P> = Vec.new()
+            let other_rects: Vec<scene.Rect> = Vec.new()
+            let check_loops = !graph.spent(budget)
+            if check_loops {
+                for k in 0..n {
+                    if k == fi || k == ti { continue }
+                    if model.blocks[k].space { continue }
+                    if model.blocks[k].composite { other_rects.push(rects[k]) }
+                    else { other_rects.push(shape_rects[k]) }
+                }
+            }
+            for step in 0..4 {
+                if mut_found { continue }
+                let side = (step + kloop) % 4
+                let pts: Vec<flowchart.P> = Vec.new()
+                if side == 0 || side == 1 {
+                    let ry = std.f64.min(10.0, fr.h * 0.25)
+                    let cy = fr.y + fr.h / 2.0
+                    let dx = if side == 1 { 0.0 - out } else { out }
+                    let x0 = if side == 1 { fr.x } else { fr.right() }
+                    pts.push(flowchart.P { x: x0, y: cy - ry })
+                    pts.push(flowchart.P { x: x0 + dx, y: cy - ry })
+                    pts.push(flowchart.P { x: x0 + dx, y: cy + ry })
+                    pts.push(flowchart.P { x: x0, y: cy + ry })
+                } else {
+                    let rx = std.f64.min(10.0, fr.w * 0.25)
+                    let cx = fr.x + fr.w / 2.0
+                    let dy = if side == 3 { 0.0 - out } else { out }
+                    let y0 = if side == 3 { fr.y } else { fr.bottom() }
+                    pts.push(flowchart.P { x: cx - rx, y: y0 })
+                    pts.push(flowchart.P { x: cx - rx, y: y0 + dy })
+                    pts.push(flowchart.P { x: cx + rx, y: y0 + dy })
+                    pts.push(flowchart.P { x: cx + rx, y: y0 })
+                }
+                if !check_loops || graph.spent(budget) || loop_path_clear(pts, other_rects) {
+                    for p in pts { mut_pts.push(flowchart.P { x: p.x, y: p.y }) }
+                    mut_found = true
+                }
+            }
+            if !mut_found {
+                let ry = std.f64.min(10.0, fr.h * 0.25)
+                let cy = fr.y + fr.h / 2.0
+                mut_pts.push(flowchart.P { x: fr.right(), y: cy - ry })
+                mut_pts.push(flowchart.P { x: fr.right() + out, y: cy - ry })
+                mut_pts.push(flowchart.P { x: fr.right() + out, y: cy + ry })
+                mut_pts.push(flowchart.P { x: fr.right(), y: cy + ry })
+            }
+            for p in mut_pts { mut_points.push(flowchart.P { x: p.x, y: p.y }) }
+        } else {
+            let fcx = fr.x + fr.w / 2.0
+            let fcy = fr.y + fr.h / 2.0
+            let tcx = tr.x + tr.w / 2.0
+            let tcy = tr.y + tr.h / 2.0
+            let dx = tcx - fcx
+            let dy = tcy - fcy
+            let overlap_x = std.f64.min(fr.right(), tr.right()) - std.f64.max(fr.x, tr.x)
+            let overlap_y = std.f64.min(fr.bottom(), tr.bottom()) - std.f64.max(fr.y, tr.y)
+            let fr_in_tr = fr.x >= tr.x - 1.0 && fr.y >= tr.y - 1.0 && fr.right() <= tr.right() + 1.0 && fr.bottom() <= tr.bottom() + 1.0 && fblk.composite == false && tblk.composite
+            let tr_in_fr = tr.x >= fr.x - 1.0 && tr.y >= fr.y - 1.0 && tr.right() <= fr.right() + 1.0 && tr.bottom() <= fr.bottom() + 1.0 && tblk.composite == false && fblk.composite
+            let fs: u8 = if overlap_x > 1.0 && overlap_y <= 1.0 {
+                if dy >= 0.0 { 3 } else { 2 }
+            } else if overlap_y > 1.0 && overlap_x <= 1.0 {
+                if dx >= 0.0 { 1 } else { 0 }
+            } else if std.f64.abs(dy) < 0.75 && std.f64.abs(dx) >= 0.75 {
+                if dx >= 0.0 { 1 } else { 0 }
+            } else if std.f64.abs(dx) < 0.75 && std.f64.abs(dy) >= 0.75 {
+                if dy >= 0.0 { 3 } else { 2 }
+            } else if std.f64.abs(dx) >= std.f64.abs(dy) {
+                if dx >= 0.0 { 1 } else { 0 }
+            } else {
+                if dy >= 0.0 { 3 } else { 2 }
+            }
+            let ts: u8 = match fs { 0 => 1, 1 => 0, 2 => 3, _ => 2 }
+            if fr_in_tr {
+                // Inner node to its enclosing composite: connect to the nearest outer side.
+                let d0 = fcx - tr.x
+                let d1 = tr.right() - fcx
+                let d2 = fcy - tr.y
+                let d3 = tr.bottom() - fcy
+                let mut_s: u8 = 0
+                let mut_d = d0
+                if d1 < mut_d { mut_s = 1; mut_d = d1 }
+                if d2 < mut_d { mut_s = 2; mut_d = d2 }
+                if d3 < mut_d { mut_s = 3 }
+                fs = mut_s; ts = mut_s
+            } else if tr_in_fr {
+                let d0 = tcx - fr.x
+                let d1 = fr.right() - tcx
+                let d2 = tcy - fr.y
+                let d3 = fr.bottom() - tcy
+                let mut_s: u8 = 0
+                let mut_d = d0
+                if d1 < mut_d { mut_s = 1; mut_d = d1 }
+                if d2 < mut_d { mut_s = 2; mut_d = d2 }
+                if d3 < mut_d { mut_s = 3 }
+                fs = mut_s; ts = mut_s
+            }
+            let mut_enter_composite = false
+            if tblk.parent is .Some(tp) {
+                if tp < n && model.blocks[tp].composite {
+                    let same = if fblk.parent is .Some(fp) { fp == tp } else { false }
+                    if !same { mut_enter_composite = true }
+                }
+            }
+            if mut_enter_composite && !fr_in_tr && !tr_in_fr {
+                if std.f64.abs(dx) >= std.f64.abs(dy) {
+                    fs = if dx >= 0.0 { 1 } else { 0 }
+                    ts = if dy >= 0.0 { 2 } else { 3 }
+                } else {
+                    fs = if dy >= 0.0 { 3 } else { 2 }
+                    ts = if dx >= 0.0 { 0 } else { 1 }
+                }
+            }
+            let mut_start = anchor_rect(fr, fs)
+            let mut_end = anchor_rect(tr, ts)
+            let mut_start_dir = side_vec(fs)
+            let mut_end_dir = side_vec(ts)
+            if tr_in_fr {
+                let sv = side_vec(fs)
+                mut_start_dir = (0.0 - sv.0, 0.0 - sv.1)
+            }
+            let vertical = (fs == 2 || fs == 3) && (ts == 2 || ts == 3)
+            let horizontal = (fs == 0 || fs == 1) && (ts == 0 || ts == 1)
+            if vertical {
+                let lo = std.f64.max(fr.x + 6.0, tr.x + 6.0)
+                let hi = std.f64.min(fr.right() - 6.0, tr.right() - 6.0)
+                if hi > lo {
+                    let mut_x = std.f64.clamp(fcx, lo, hi)
+                    mut_start.x = mut_x
+                    mut_end.x = mut_x
+                }
+            } else if horizontal {
+                let lo = std.f64.max(fr.y + 6.0, tr.y + 6.0)
+                let hi = std.f64.min(fr.bottom() - 6.0, tr.bottom() - 6.0)
+                if hi > lo {
+                    let mut_y = std.f64.clamp(fcy, lo, hi)
+                    mut_start.y = mut_y
+                    mut_end.y = mut_y
+                }
+            }
+            let mut_off = edge_offset[ei]
+            if mut_off != 0.0 {
+                if vertical {
+                    mut_start.x = std.f64.clamp(mut_start.x + mut_off, fr.x + 4.0, fr.right() - 4.0)
+                    mut_end.x = std.f64.clamp(mut_end.x + mut_off, tr.x + 4.0, tr.right() - 4.0)
+                } else {
+                    mut_start.y = std.f64.clamp(mut_start.y + mut_off, fr.y + 4.0, fr.bottom() - 4.0)
+                    mut_end.y = std.f64.clamp(mut_end.y + mut_off, tr.y + 4.0, tr.bottom() - 4.0)
+                }
+            }
+            let start = mut_start
+            let end = mut_end
+            if graph.spent(budget) {
+                mut_points.push(start)
+                mut_points.push(end)
+            } else {
+                let obstacles: Vec<scene.Rect> = Vec.new()
+                for k in 0..n {
+                    if model.blocks[k].space || model.blocks[k].composite { continue }
+                    obstacles.push(shape_rects[k])
+                }
+                let gobs: Vec<graph.Rect> = Vec.new()
+                for r in obstacles { gobs.push(graph.Rect { x: r.x, y: r.y, w: r.w, h: r.h }) }
+                let routed = graph.route(
+                    graph.Point { x: start.x, y: start.y },
+                    graph.Point { x: mut_start_dir.0, y: mut_start_dir.1 },
+                    graph.Point { x: end.x, y: end.y },
+                    graph.Point { x: mut_end_dir.0, y: mut_end_dir.1 },
+                    gobs, STUB, EDGE_MARGIN, mut budget,
+                )
+                for p in routed { mut_points.push(flowchart.P { x: p.x, y: p.y }) }
+            }
+        }
+        let mut_lr: Option<scene.Rect> = .None
+        let el = scene.copy_label(edge_labels[ei])
+        if el.height > 0.0 && el.width > 0.0 && mut_points.len() >= 2 {
+            let label_work = shape_rects.len() * 8 + 24
+            let lr = if graph.spent(budget) || !graph.charge(mut budget, label_work) {
+                let a = mut_points[0]
+                let b = mut_points[mut_points.len() - 1]
+                let bw = el.width + 10.0
+                let bh = el.height + 6.0
+                let cx = (a.x + b.x) / 2.0
+                let cy = (a.y + b.y) / 2.0
+                scene.Rect { x: cx - bw / 2.0, y: cy - bh / 2.0, w: bw, h: bh }
+            } else {
+                let obs: Vec<scene.Rect> = Vec.new()
+                for k in 0..n {
+                    if !model.blocks[k].space && !model.blocks[k].composite { obs.push(shape_rects[k]) }
+                }
+                place_label_pts(mut_points, el.width, el.height, obs, taken)
+            }
+            mut_lr = .Some(lr)
+            taken.push(lr)
+        }
+        edges.push(EdgeView {
+            edge_id: "${ed.from_id}-${ed.to_id}-${ei}",
+            from_id: ed.from_id.clone(),
+            to_id: ed.to_id.clone(),
+            start: ed.start,
+            end: ed.end,
+            thick: ed.thick,
+            dotted: ed.dotted,
+            edge_index: ei,
+            label: el,
+            label_rect: mut_lr,
+            points: mut_points,
+        })
+    }
+
+    // Content bounds.
+    let mut_x0 = 0.0
+    let mut_y0 = 0.0
+    let mut_x1 = root_w
+    let mut_y1 = root_h
+    for i in 0..n {
+        if model.blocks[i].space { continue }
+        let r = if model.blocks[i].composite { rects[i] } else { shape_rects[i] }
+        mut_x0 = std.f64.min(mut_x0, r.x)
+        mut_y0 = std.f64.min(mut_y0, r.y)
+        mut_x1 = std.f64.max(mut_x1, r.right())
+        mut_y1 = std.f64.max(mut_y1, r.bottom())
+    }
+    for e in edges {
+        for p in e.points {
+            mut_x0 = std.f64.min(mut_x0, p.x)
+            mut_y0 = std.f64.min(mut_y0, p.y)
+            mut_x1 = std.f64.max(mut_x1, p.x)
+            mut_y1 = std.f64.max(mut_y1, p.y)
+        }
+        if e.label_rect is .Some(lr) {
+            mut_x0 = std.f64.min(mut_x0, lr.x)
+            mut_y0 = std.f64.min(mut_y0, lr.y)
+            mut_x1 = std.f64.max(mut_x1, lr.right())
+            mut_y1 = std.f64.max(mut_y1, lr.bottom())
+        }
+    }
+    mut_x0 -= OUTER_MARGIN
+    mut_y0 -= OUTER_MARGIN
+    mut_x1 += OUTER_MARGIN
+    mut_y1 += OUTER_MARGIN
+    let title_wrap = if options.max_width is .Some(w) && std.f64.is_finite(w) { std.f64.max(40.0, w - 2.0 * conf.pad_out) } else { 4000.0 }
+    let title_label = if model.title is .Some(t) && !t.is_empty() {
+        scene.layout(t.clone(), title_font, .Some(title_wrap), false, m)
+    } else { scene.Label {} }
+    let th = if title_label.height > 0.0 { title_label.height + 12.0 } else { 0.0 }
+    let cw = std.f64.max(mut_x1 - mut_x0, 1.0)
+    let ch = std.f64.max(mut_y1 - mut_y0, 1.0)
+    let inner_w = std.f64.max(cw, title_label.width)
+    let width = std.f64.ceil(inner_w + 2.0 * conf.pad_out)
+    let height = std.f64.ceil(ch + th + 2.0 * conf.pad_out)
+    let ox = conf.pad_out + (inner_w - cw) / 2.0 - mut_x0
+    let oy = conf.pad_out + th - mut_y0
+    let name: Option<str> = if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let _ = src
+    Built {
+        width, height, title_name: name, descr: .None, title_label,
+        pad: conf.pad_out, base: conf.base, small: conf.small,
+        labels, rects, shape_rects, edges, ox, oy,
+    }
+}
+
+pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let natural = build(model, src, options, false, 0.0, m)
+    if options.max_width is .None { return draw_built(model, natural, options, src) }
+    let avail = options.max_width ?? 0.0
+    if !std.f64.is_finite(avail) || avail <= 0.0 || natural.width <= avail { return draw_built(model, natural, options, src) }
+    let wrap = std.f64.max(32.0, avail - 2.0 * 30.0)
+    let tight = build(model, src, options, true, std.f64.min(wrap, 240.0), m)
+    if tight.width < natural.width { return draw_built(model, tight, options, src) }
+    draw_built(model, natural, options, src)
+}
+
+priv fn draw_arrow_polygon(r: scene.Rect, dirs_raw: str) -> Vec<flowchart.P> {
+    let d = arrow_dirs(dirs_raw)
+    let cx = r.x + r.w / 2.0
+    let cy = r.y + r.h / 2.0
+    let tw = r.w / 2.0
+    let th = r.h / 2.0
+    let has_h = d.left || d.right
+    let has_v = d.up || d.down
+    let hl = if has_h && has_v { std.f64.min(r.w, r.h) * 0.24 }
+        else if has_h { r.w * 0.28 }
+        else if has_v { r.h * 0.28 }
+        else { 0.0 }
+    let bl = if d.left { r.x + hl } else if has_v { cx - tw * 0.8 } else { r.x }
+    let br = if d.right { r.right() - hl } else if has_v { cx + tw * 0.8 } else { r.right() }
+    let bt = if d.up { r.y + hl } else if has_h { cy - th * 0.68 } else { r.y }
+    let bb = if d.down { r.bottom() - hl } else if has_h { cy + th * 0.68 } else { r.bottom() }
+    let pts: Vec<flowchart.P> = []
+    // Clockwise from top-left, inserting three head points per requested side.
+    pts.push(flowchart.P { x: bl, y: bt })
+    if d.up {
+        pts.push(flowchart.P { x: cx - tw, y: bt })
+        pts.push(flowchart.P { x: cx, y: r.y })
+        pts.push(flowchart.P { x: cx + tw, y: bt })
+    }
+    pts.push(flowchart.P { x: br, y: bt })
+    if d.right {
+        pts.push(flowchart.P { x: br, y: cy - th })
+        pts.push(flowchart.P { x: r.right(), y: cy })
+        pts.push(flowchart.P { x: br, y: cy + th })
+    }
+    pts.push(flowchart.P { x: br, y: bb })
+    if d.down {
+        pts.push(flowchart.P { x: cx + tw, y: bb })
+        pts.push(flowchart.P { x: cx, y: r.bottom() })
+        pts.push(flowchart.P { x: cx - tw, y: bb })
+    }
+    pts.push(flowchart.P { x: bl, y: bb })
+    if d.left {
+        pts.push(flowchart.P { x: bl, y: cy + th })
+        pts.push(flowchart.P { x: r.x, y: cy })
+        pts.push(flowchart.P { x: bl, y: cy - th })
+    }
+    pts
+}
+
+priv fn arrow_label_shift(dirs_raw: str) -> (f64, f64) {
+    let d = arrow_dirs(dirs_raw)
+    let dx: f64 = (if d.left { 8.0 } else { 0.0 }) - (if d.right { 8.0 } else { 0.0 })
+    let dy: f64 = (if d.up { 7.0 } else { 0.0 }) - (if d.down { 7.0 } else { 0.0 })
+    (dx, dy)
+}
+
+priv fn add_marker(mut s: scene.Scene, kind: Marker, tip: flowchart.P, away: flowchart.P, paint: scene.Paint, width: f64) {
+    if kind == .None { return }
+    let len = std.f64.hypot(away.x, away.y)
+    if len < 0.0001 { return }
+    let ux = away.x / len
+    let uy = away.y / len
+    let px = -uy
+    let py = ux
+    if kind == .Arrow {
+        let bx = tip.x + ux * 9.0
+        let by = tip.y + uy * 9.0
+        let a = flowchart.P { x: bx + px * 4.0, y: by + py * 4.0 }
+        let b = flowchart.P { x: bx - px * 4.0, y: by - py * 4.0 }
+        let segs: Vec<scene.Seg> = [.Move { x: tip.x, y: tip.y }, .Line { x: a.x, y: a.y }, .Line { x: b.x, y: b.y }, .Close]
+        s.shape(scene.Shape { geom: .Path { segs }, fill: paint, stroke: .None })
+        return
+    }
+    if kind == .Circle {
+        let cx = tip.x - ux * 4.0
+        let cy = tip.y - uy * 4.0
+        s.shape(scene.Shape { geom: .Ellipse { cx, cy, rx: 3.8, ry: 3.8 }, fill: paint, stroke: .None })
+        return
+    }
+    let cx = tip.x + ux * 3.0
+    let cy = tip.y + uy * 3.0
+    let r = 3.8
+    let segs: Vec<scene.Seg> = [
+        .Move { x: cx - px * r - ux * r, y: cy - py * r - uy * r },
+        .Line { x: cx + px * r + ux * r, y: cy + py * r + uy * r },
+        .Move { x: cx + px * r - ux * r, y: cy + py * r - uy * r },
+        .Line { x: cx - px * r + ux * r, y: cy - py * r + uy * r },
+    ]
+    s.shape(scene.Shape { geom: .Path { segs }, fill: .None, stroke: paint, width: std.f64.max(width, 1.4) })
+    let _ = len
+}
+
+priv fn draw_built(model: Model, b: Built, options: scene.Options, src: scene.Source) -> scene.Scene {
+    let s = scene.Scene {
+        kind: "block", width: b.width, height: b.height,
+        title: b.title_name.clone(), descr: b.descr.clone(),
+    }
+    let ox = b.ox
+    let oy = b.oy
+    if b.title_label.height > 0.0 {
+        scene.put(mut s, scene.copy_label(b.title_label), b.width / 2.0, b.pad + b.title_label.height / 2.0, .Middle, .Ink)
+    }
+    // Clusters (composites) first.
+    for i in 0..model.blocks.len() {
+        let blk = model.blocks[i]
+        if !blk.composite { continue }
+        let r0 = b.rects[i]
+        if r0.w <= 0.0 || r0.h <= 0.0 { continue }
+        let r = scene.Rect { x: r0.x + ox, y: r0.y + oy, w: r0.w, h: r0.h }
+        let st = resolve_style(model, i)
+        let fill: scene.Paint = if st.fill is .Some(c) { flowchart.style_paint_color(c) } else { .Surface }
+        let stroke: scene.Paint = if st.stroke is .Some(c) { flowchart.style_paint_color(c) } else { .Border }
+        let width = st.stroke_width ?? 1.0
+        let dash: scene.Dash = st.dash ?? .Solid
+        s.open(scene.Group { role: .Cluster, class: "cluster composite", id: blk.id.clone(), bounds: .Some(r) })
+        s.shape(scene.Shape { geom: .Box { rect: r, radius: 4.0 }, fill, stroke, width, dash })
+        let label = b.labels[i]
+        if label.height > 0.0 {
+            let ink = flowchart.style_ink(st, st.fill is .Some)
+            let th = title_height(label)
+            scene.put(mut s, scene.copy_label(label), r.x + 10.0, r.y + 4.0 + th / 2.0, .Start, ink)
+        }
+        s.close()
+    }
+    // Edges.
+    for e in b.edges {
+        if e.points.len() < 2 { continue }
+        let est = edge_style(model, e.edge_index, model.edges[e.edge_index])
+        let stroke: scene.Paint = if est.stroke is .Some(c) { flowchart.style_paint_color(c) } else { .Line }
+        let width: f64 = if est.stroke_width is .Some(w) { w } else if e.thick { 2.5 } else { 1.2 }
+        let dash: scene.Dash = if est.dash is .Some(d) { d } else if e.dotted { .Dotted } else { .Solid }
+        let pts: Vec<flowchart.P> = Vec.new()
+        for p in e.points { pts.push(flowchart.P { x: p.x + ox, y: p.y + oy }) }
+        s.open(scene.Group { role: .Edge, class: "edge", id: e.edge_id.clone(), from: e.from_id.clone(), to: e.to_id.clone() })
+        s.shape(scene.Shape { geom: .Path { segs: rounded_path(pts) }, fill: .None, stroke, width, dash })
+        if e.start != .None {
+            let a = pts[0]
+            let c = pts[1]
+            add_marker(mut s, e.start, a, flowchart.P { x: c.x - a.x, y: c.y - a.y }, stroke, width)
+        }
+        if e.end != .None {
+            let ln = pts.len()
+            let a = pts[ln - 1]
+            let c = pts[ln - 2]
+            add_marker(mut s, e.end, a, flowchart.P { x: c.x - a.x, y: c.y - a.y }, stroke, width)
+        }
+        s.close()
+    }
+    // Nodes.
+    for i in 0..model.blocks.len() {
+        let blk = model.blocks[i]
+        if blk.space || blk.composite { continue }
+        let r = b.shape_rects[i]
+        if r.w <= 0.0 || r.h <= 0.0 { continue }
+        let sr = scene.Rect { x: r.x + ox, y: r.y + oy, w: r.w, h: r.h }
+        let st = resolve_style(model, i)
+        let fill: scene.Paint = if st.fill is .Some(c) { flowchart.style_paint_color(c) } else { .Surface }
+        let stroke: scene.Paint = if st.stroke is .Some(c) { flowchart.style_paint_color(c) } else { .Border }
+        let width = st.stroke_width ?? 1.0
+        let dash: scene.Dash = st.dash ?? .Solid
+        let label = b.labels[i]
+        let ink = flowchart.style_ink(st, st.fill is .Some)
+        s.open(scene.Group { role: .Node, class: "node shape-${shape_name(blk.shape)}", id: blk.id.clone(), bounds: .Some(sr) })
+        if blk.shape == .Arrow {
+            let pts = draw_arrow_polygon(sr, blk.arrow_dirs)
+            let segs: Vec<scene.Seg> = Vec.new()
+            if pts.len() > 0 {
+                segs.push(.Move { x: pts[0].x, y: pts[0].y })
+                for k in 1..pts.len() { segs.push(.Line { x: pts[k].x, y: pts[k].y }) }
+                segs.push(.Close)
+            }
+            s.shape(scene.Shape { geom: .Path { segs }, fill, stroke, width, dash })
+            if label.height > 0.0 {
+                let sh = arrow_label_shift(blk.arrow_dirs)
+                scene.put(mut s, scene.copy_label(label), sr.x + sr.w / 2.0 + sh.0, sr.y + sr.h / 2.0 + sh.1, .Middle, ink)
+            }
+        } else {
+            flowchart.draw_shape(mut s, flow_shape(blk.shape), sr, fill, stroke, width, dash)
+            if label.height > 0.0 {
+                scene.put(mut s, scene.copy_label(label), sr.x + sr.w / 2.0, sr.y + sr.h / 2.0, .Middle, ink)
+            }
+        }
+        s.close()
+    }
+    // Edge labels.
+    for e in b.edges {
+        if e.label.height <= 0.0 || e.label_rect is .None { continue }
+        let lr0 = e.label_rect ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let lr = scene.Rect { x: lr0.x + ox, y: lr0.y + oy, w: lr0.w, h: lr0.h }
+        let est = edge_style(model, e.edge_index, model.edges[e.edge_index])
+        let ink: scene.Paint = if est.color is .Some(c) { flowchart.style_paint_color(c) } else { .Ink }
+        s.open(scene.Group { role: .Label, class: "edge-label", id: e.edge_id.clone(), bounds: .Some(lr) })
+        s.shape(scene.Shape { geom: .Box { rect: lr, radius: 3.0 }, fill: .Background, stroke: .None })
+        scene.put(mut s, scene.copy_label(e.label), lr.x + lr.w / 2.0, lr.y + lr.h / 2.0, .Middle, ink)
+        s.close()
+    }
+    let _ = options
+    let _ = src
+    s
+}

@@ -43,6 +43,10 @@ test "a wide character anywhere in any diagram never traps" {
         "swimlane-beta LR\n  subgraph A\n    a[Start] --> b[End]\n  end\n",
         "usecase-beta\n  actor A\n  systemBoundary S\n    U(\"Use\")\n  end\n  A --> U\n",
         "agentflow-beta TB\n  flow F[\"Flow\"]\n    a[\"A\"]@{ shape: input } --> b[\"B\"]@{ shape: action }\n  end\n",
+        "architecture-beta\nservice a(server)[A]\nservice b(database)[B]\na:R --> L:b\n",
+        "block-beta\ncolumns 2\na[\"A\"] b[\"B\"]\na --> b\n",
+        "requirementDiagram\nrequirement a {\nid: 1\ntext: short\n}\n",
+        "C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"Uses\")\n",
     ]
     let drawn: u64 = 0
     for text in texts {

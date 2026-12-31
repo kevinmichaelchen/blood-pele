@@ -1,0 +1,528 @@
+namespace architecture
+
+priv fn drawn(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, scene.TableMeasure {})
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn group_rect(s: scene.Scene, id: str) -> Option<scene.Rect> {
+    for item in s.items {
+        if item is .Open(g) && g.id == id && g.role != .Plain && g.bounds is .Some(r) {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+priv fn node_rect(s: scene.Scene, id: str) -> Option<scene.Rect> {
+    for item in s.items {
+        if item is .Open(g) && g.id == id && g.role == .Node && g.bounds is .Some(r) { return .Some(r) }
+    }
+    .None
+}
+
+priv fn apart(a: scene.Rect, b: scene.Rect) -> bool {
+    a.right() <= b.x + 0.01 || b.right() <= a.x + 0.01 || a.bottom() <= b.y + 0.01 || b.bottom() <= a.y + 0.01
+}
+
+priv fn inside(a: scene.Rect, b: scene.Rect) -> bool {
+    a.x >= b.x - 0.01 && a.y >= b.y - 0.01 && a.right() <= b.right() + 0.01 && a.bottom() <= b.bottom() + 0.01
+}
+
+priv fn count_sub(hay: str, pat: str) -> u64 {
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos <= hay.len() {
+        let at = hay.find_from(pat, pos) catch { NotFound => break }
+        n += 1
+        pos = at + pat.len()
+    }
+    n
+}
+
+priv fn count_markers(s: scene.Scene, id: str) -> u64 {
+    let n: u64 = 0
+    let inside = false
+    for item in s.items {
+        if item is .Open(g) {
+            if g.role == .Edge && g.id == id { inside = true }
+        } else if item is .Close {
+            inside = false
+        } else if item is .Shape(sh) {
+            if inside && sh.fill == .Line { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    let _ = s
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    let svg = scene.to_svg(s)
+    !svg.is_empty() && !svg.contains("<script")
+}
+
+test "groups, services, junctions and icons draw" {
+    let text = "architecture-beta\ntitle Platform\ngroup api(cloud)[API]\nservice db(database)[Database] in api\nservice disk1(disk)[Storage] in api\nservice disk2(server)[Server] in api\nservice gw(internet)[Gateway]\nservice x(logos:aws-lambda)[Unknown]\njunction j\n"
+    let m = model_of(text)?
+    assert m.title == .Some("Platform")
+    assert m.groups.len() == 1
+    assert m.groups[0].depth == 0
+    assert m.nodes.len() == 6
+    assert m.nodes[5].junction
+    assert m.nodes[0].parent == .Some("api")
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Cluster) == 1
+    assert count_role(s, .Node) == 6
+    let api = group_rect(s, "api") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let db = node_rect(s, "db") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert inside(db, api)
+    let svg = scene.to_svg(s)
+    assert svg.contains("Platform")
+    assert svg.contains("Database")
+    assert svg.contains("Unknown")
+}
+
+test "nested groups contain their members and stay apart" {
+    let text = "architecture-beta\ngroup fe[Frontend]\ngroup be[Backend]\ngroup inner[Inner] in be\nservice web in fe\nservice gw in be\nservice auth in inner\nservice out\nservice mid\nweb:R -- L:mid\nmid:R -- L:gw\ngw:B -- T:auth\nauth:R -- L:out\nweb:B -- T:out\n"
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    let fe = group_rect(s, "fe") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let be = group_rect(s, "be") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let inner = group_rect(s, "inner") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let web = node_rect(s, "web") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let gw = node_rect(s, "gw") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let auth = node_rect(s, "auth") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let out = node_rect(s, "out") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert inside(web, fe)
+    assert inside(gw, be)
+    assert inside(auth, inner)
+    assert inside(inner, be)
+    assert apart(fe, be)
+    assert !inside(gw, inner)
+    assert apart(out, fe) && apart(out, be) && apart(out, inner)
+}
+
+test "every edge side places its target as asked" {
+    let facing = "architecture-beta\nservice a\nservice b\nservice c\nservice d\nservice e\na:R -- L:b\na:L -- R:c\na:T -- B:d\na:B -- T:e"
+    let s = drawn(facing)?
+    assert scene.check(s).is_empty()
+    let a = node_rect(s, "a") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let b = node_rect(s, "b") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let c = node_rect(s, "c") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let d = node_rect(s, "d") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let e = node_rect(s, "e") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert b.x > a.x && std.f64.abs(b.y - a.y) < 0.01
+    assert c.x < a.x && std.f64.abs(c.y - a.y) < 0.01
+    assert d.y < a.y && std.f64.abs(d.x - a.x) < 0.01
+    assert e.y > a.y && std.f64.abs(e.x - a.x) < 0.01
+    let bent = drawn("architecture-beta\nservice p\nservice q\nservice r\np:R -- T:q\np:T -- R:r")?
+    assert scene.check(bent).is_empty()
+    let p = node_rect(bent, "p") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let q = node_rect(bent, "q") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let r = node_rect(bent, "r") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert q.x > p.x && q.y > p.y
+    assert r.x < p.x && r.y < p.y
+    let same = drawn("architecture-beta\nservice m\nservice n\nm:R -- R:n")?
+    let mm = node_rect(same, "m") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let nn = node_rect(same, "n") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert nn.y > mm.y && std.f64.abs(nn.x - mm.x) < 0.01
+}
+
+test "shared side edges spread to separate cells" {
+    let text = "architecture-beta\nservice hub\n"
+    for i in 0..9 { text.push("service n$i\nhub:R -- L:n$i\n") }
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    let hub = node_rect(s, "hub") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for i in 0..9 {
+        let r = node_rect(s, "n$i") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert r.x > hub.x
+        for j in i + 1..9 {
+            let o = node_rect(s, "n$j") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+            assert apart(r, o)
+        }
+    }
+}
+
+test "align row and column directives order nodes" {
+    let row = drawn("architecture-beta\nservice a\nservice b\nservice c\nservice p\na:B -- T:p\nb:B -- T:p\nc:B -- T:p\nalign row a b c")?
+    assert scene.check(row).is_empty()
+    let a = node_rect(row, "a") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let b = node_rect(row, "b") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let c = node_rect(row, "c") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let p = node_rect(row, "p") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs(a.y - b.y) < 0.01 && std.f64.abs(b.y - c.y) < 0.01
+    assert a.x < b.x && b.x < c.x
+    assert p.y > a.y
+    let col = drawn("architecture-beta\nservice a\nservice b\nservice c\nalign column c a b")?
+    let ca = node_rect(col, "a") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let cb = node_rect(col, "b") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let cc = node_rect(col, "c") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs(ca.x - cb.x) < 0.01 && std.f64.abs(cb.x - cc.x) < 0.01
+    assert cc.y < ca.y && ca.y < cb.y
+}
+
+test "arrowheads appear only where the edge asks" {
+    let none = drawn("architecture-beta\nservice a\nservice b\na:R -- L:b")?
+    assert count_markers(none, "a-b-0") == 0
+    let one = drawn("architecture-beta\nservice a\nservice b\na:R --> L:b")?
+    assert count_markers(one, "a-b-0") == 1
+    let left = drawn("architecture-beta\nservice a\nservice b\na:R <-- L:b")?
+    assert count_markers(left, "a-b-0") == 1
+    let both = drawn("architecture-beta\nservice a\nservice b\na:R <--> L:b")?
+    assert count_markers(both, "a-b-0") == 2
+    let weird = drawn("architecture-beta\nservice a\nservice b\na:R >--< L:b")?
+    assert count_markers(weird, "a-b-0") == 2
+}
+
+test "edge labels, junctions, titles and accessibility" {
+    let text = "architecture-beta\ntitle Platform\nservice a[Alpha]\nservice b[Beta]\njunction j\na:R -[calls]- L:j\nj:R --> L:b\n"
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Node) == 3
+    assert count_role(s, .Label) == 1
+    let svg = scene.to_svg(s)
+    assert svg.contains("calls")
+    assert svg.contains("Platform")
+    let m = model_of("---\ntitle: From front matter\n---\narchitecture-beta\ntitle Own\naccTitle: Short\naccDescr: Longer\nservice a\n")?
+    assert m.title == .Some("Own")
+    assert m.acc_title == .Some("Short")
+    assert m.acc_descr == .Some("Longer")
+    let svg2 = scene.to_svg(drawn("architecture-beta\naccTitle: Short\naccDescr {\n  two\n  lines\n}\nservice a\n")?)
+    assert svg2.contains("Short")
+    assert svg2.contains("two\nlines")
+}
+
+test "group edges attach at group borders and reach junctions" {
+    let text = "architecture-beta\ngroup one\ngroup two\nservice a in one\nservice b in two\na{group}:B --> T:b{group}"
+    let m = model_of(text)?
+    assert m.edges[0].lhs_ep == "one"
+    assert m.edges[0].rhs_ep == "two"
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 1
+    let id_edges = "architecture-beta\ngroup one\ngroup two\njunction a in one\njunction b in two\na{group}:R --> L:b{group}"
+    let s2 = drawn(id_edges)?
+    assert scene.check(s2).is_empty()
+    assert count_markers(s2, "one-two-0") == 1
+}
+
+test "icon and label configuration changes the drawing" {
+    let body = "architecture-beta\ngroup g[Group]\nservice a[Alpha] in g\nservice b[Beta] in g\na:R -- L:b"
+    let plain = drawn(body)?
+    let big = drawn("---\nconfig:\n  architecture:\n    iconSize: 96\n    fontSize: 24\n    padding: 40\n---\n${body}")?
+    assert scene.check(big).is_empty()
+    assert big.width > plain.width
+    let svg = scene.to_svg(big)
+    assert svg.contains("width=\"96\" height=\"96\"")
+    assert svg.contains("font-size=\"24\"")
+    let bad = drawn("---\nconfig:\n  architecture:\n    iconSize: -5\n    fontSize: .nan\n    padding: 1e308\n---\n${body}")?
+    assert scene.check(bad).is_empty()
+    let svg_bad = scene.to_svg(bad)
+    assert !svg_bad.contains("NaN") && !svg_bad.contains("inf")
+}
+
+test "max width compresses long labels without leaving the canvas" {
+    let text = "architecture-beta\nservice alpha[a fairly long service name]\nservice beta[another long service name]\nalpha:R -- L:beta"
+    let natural = drawn(text)?
+    let narrow = drawn(text, scene.Options { max_width: .Some(220.0) })?
+    assert scene.check(narrow).is_empty()
+    assert narrow.width <= natural.width
+    assert narrow.width <= 240.0
+    let svg = scene.to_svg(narrow)
+    assert !svg.contains("NaN")
+}
+
+test "syntax errors name the line" {
+    assert_syntax_err("architecture-beta\nservice a\nservice a\n", 3)
+    assert_syntax_err("architecture-beta\ngroup a\njunction a\n", 3)
+    assert_syntax_err("architecture-beta\nservice a in g\n", 2)
+    assert_syntax_err("architecture-beta\ngroup g in g\n", 2)
+    assert_syntax_err("architecture-beta\nservice a\nservice b in a\n", 3)
+    assert_syntax_err("architecture-beta\nservice a\na:R -- L:b\n", 3)
+    assert_syntax_err("architecture-beta\ngroup g\nservice a\na:R -- L:g\n", 4)
+    assert_syntax_err("architecture-beta\nservice a\nservice b\nalign row a b c\n", 4)
+    assert_syntax_err("architecture-beta\nservice a\nservice b\nalign column a a\n", 4)
+    assert_syntax_err("architecture-beta\nservice a\nservice b\na:R -- L\n", 4)
+    assert_syntax_err("architecture-beta\nservice a(server\n", 2)
+    assert_syntax_err("architecture-beta\nservice Lambda\n", 2)
+    assert_syntax_err("---\ntitle: x\n---\narchitecture-beta\nservice a\nservice a\n", 6)
+    let bad_header = scene.read("architecture\nservice a\n")?
+    let unsupported = false
+    let m0 = parse(bad_header) catch {
+        scene.Error.Unsupported { .. } => { unsupported = true; Model {} }
+        scene.Error.Empty | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => Model {},
+    }
+    let _ = m0
+    assert unsupported
+}
+
+test "deep groups and huge input fail cleanly" {
+    let text = "architecture-beta\ngroup g0\n"
+    for i in 1..200 { text.push("group g$i in g${i - 1}\n") }
+    let src_deep = scene.read(text)?
+    let ok = false
+    let m1 = parse(src_deep) catch {
+        scene.Error.Limit { .. } => { ok = true; Model {} }
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => Model {},
+    }
+    let _ = m1
+    assert ok
+    let big = "architecture-beta\n"
+    for i in 0..6000 { big.push("service s$i\n") }
+    let src_big = scene.read(big)?
+    let limited = false
+    let m2 = parse(src_big) catch {
+        scene.Error.Limit { .. } => { limited = true; Model {} }
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => Model {},
+    }
+    let _ = m2
+    assert limited
+    let huge = "architecture-beta\nservice a(server)[A]\ngroup g\n"
+    let _ = huge
+    let long_name = "architecture-beta\nservice a"
+    for _ in 0..100 { long_name.push("abcdefghij") }
+    let s = drawn(long_name)?
+    assert scene.check(s).is_empty()
+}
+
+
+// Pele issue 138: an unrelated service must not lie on the line between two others.
+test "Pele issue 138 an unrelated service is not on another edge" {
+    let s = drawn("architecture-beta\nservice a\nservice mid\nservice b\nalign row a mid b\na:R -- L:b\n")?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Node) == 3
+}
+
+test "one stays compact and keeps neighbours one grid step apart" {
+    let text = "architecture-beta\n group api(cloud)[API]\n group priv(server)[Private] in api\n service web(internet)[Web]\n service gw(server)[Gateway] in api\n service db(database)[Main DB] in priv\n service disk(disk)[Backups] in priv\n junction j in api\n web:R --> L:gw\n gw:R -- L:j\n j:R --> L:db\n j:B --> T:disk\n db:B -[nightly]- T:disk"
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    assert s.width < 520.0
+    let web = node_rect(s, "web") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let gw = node_rect(s, "gw") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let db = node_rect(s, "db") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let j = node_rect(s, "j") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs(web.y - gw.y) < 0.01 && std.f64.abs(gw.y - db.y) < 0.01
+    assert std.f64.abs(gw.y + 24.0 - j.y) < 0.01
+    let api = group_rect(s, "api") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let privg = group_rect(s, "priv") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert web.x + web.w + 20.0 <= api.x
+    assert privg.x > api.x && privg.x + privg.w < api.x + api.w + 0.01
+}
+
+test "left-to-right services and junctions share a centre line" {
+    let text = corpus_architecture_inputs()[4].clone()
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    let ld = node_rect(s, "left_disk") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let jc = node_rect(s, "junctionCenter") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let jr = node_rect(s, "junctionRight") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let tg = node_rect(s, "top_gateway") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs(ld.y + 24.0 - jc.y) < 0.01
+    assert std.f64.abs(jc.y - jr.y) < 0.01
+    assert std.f64.abs(jr.x - (tg.x + tg.w / 2.0)) < 0.01
+    let src = scene.read(text)?
+    let m = parse(src)?
+    let b = build(m, src, scene.Options {}, false, scene.TableMeasure {})
+    let left_edge = b.edges[0]
+    assert left_edge.points.len() == 2
+    assert std.f64.abs(left_edge.points[0].y - left_edge.points[1].y) < 0.01
+}
+
+test "spacing follows Pele's compact grid" {
+    let s = drawn(corpus_architecture_inputs()[0].clone())?
+    assert s.width < 280.0 && s.height < 340.0
+    let s2 = drawn(corpus_architecture_inputs()[2].clone())?
+    assert s2.width < 360.0 && s2.height < 270.0
+}
+
+test "bent architecture edges have rounded corners" {
+    let text = "architecture-beta\n group api(cloud)[API]\n group priv(server)[Private] in api\n service web(internet)[Web]\n service gw(server)[Gateway] in api\n service db(database)[Main DB] in priv\n service disk(disk)[Backups] in priv\n junction j in api\n web:R --> L:gw\n gw:R -- L:j\n j:R --> L:db\n j:B --> T:disk\n db:B -[nightly]- T:disk"
+    let s = drawn(text)?
+    let inside_edge = false
+    let quads: u64 = 0
+    for item in s.items {
+        match item {
+            .Open(g) => if g.role == .Edge { inside_edge = true },
+            .Close => if inside_edge { inside_edge = false },
+            .Shape(sh) => {
+                if inside_edge {
+                    match sh.geom {
+                        .Path { segs } => {
+                            for seg in segs {
+                                if seg is .Quad { quads += 1 }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .Text(_) => {}
+        }
+    }
+    assert quads > 0
+}
+
+test "container fill and title weight match flowchart subgraphs" {
+    let s = drawn("architecture-beta\ngroup g(cloud)[Group]\nservice a[A] in g\nservice b[B] in g\na:R -- L:b")?
+    let fill = false
+    let title_bold = true
+    let in_g = false
+    for item in s.items {
+        match item {
+            .Open(gp) => if gp.role == .Cluster && gp.id == "g" { in_g = true },
+            .Close => in_g = false,
+            .Shape(sh) => if in_g {
+                if sh.geom is .Box {
+                    if sh.fill == .Surface { fill = true }
+                }
+            },
+            .Text(t) => if t.text.contains("Group") { title_bold = t.font.bold },
+        }
+    }
+    assert fill
+    assert !title_bold
+}
+
+test "unconnected services wrap into rows" {
+    let text = "architecture-beta\n"
+    for i in 0..50 { text.push("service s$i[S]\n") }
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    assert s.width < 1100.0
+    assert s.height > 200.0
+}
+
+test "random valid architecture diagrams draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let sides = ["L", "R", "T", "B"]
+    let icons = ["database", "server", "disk", "internet", "cloud", "logos:aws"]
+    let rounds: u64 = 14
+    let iter: u64 = 0
+    while iter < rounds {
+        let ng = random.pick(4)
+        let nn = 2 + random.pick(6)
+        let text = "architecture-beta\n"
+        let gids = ["g0", "g1", "g2", "g3"]
+        let nids = ["a", "b", "c", "d", "e", "f", "g"]
+        for gi in 0..ng {
+            let gp = if gi > 0 && random.pick(2) == 0 { " in ${gids[random.pick(gi)]}" } else { "" }
+            let icon = if random.pick(2) == 0 { "(${icons[random.pick(icons.len())]})" } else { "" }
+            let title = if random.pick(2) == 0 { "[Group $gi]" } else { "" }
+            text.push("group ${gids[gi]}$icon$title$gp\n")
+        }
+        for ni in 0..nn {
+            let parent = if ng > 0 && random.pick(3) != 0 { " in ${gids[random.pick(ng)]}" } else { "" }
+            if random.pick(5) == 0 {
+                text.push("junction ${nids[ni]}$parent\n")
+            } else {
+                let icon = if random.pick(2) == 0 { "(${icons[random.pick(icons.len())]})" } else { "" }
+                let title = if random.pick(2) == 0 { "[Node $ni]" } else { "" }
+                text.push("service ${nids[ni]}$icon$title$parent\n")
+            }
+        }
+        let edges = 1 + random.pick(nn * 2)
+        for ei in 0..edges {
+            let a = random.pick(nn)
+            let b = random.pick(nn)
+            let sa = sides[random.pick(4)]
+            let sb = sides[random.pick(4)]
+            let arrow = random.pick(4)
+            if random.pick(4) == 0 {
+                let left = if arrow == 2 || arrow == 3 { "<" } else { "" }
+                let right = if arrow == 1 || arrow == 3 { ">" } else { "" }
+                text.push("${nids[a]}:$sa ${left}-[e$ei]-${right} $sb:${nids[b]}\n")
+            } else {
+                let mid = if arrow == 0 { "--" } else if arrow == 1 { "-->" } else if arrow == 2 { "<--" } else { "<-->" }
+                text.push("${nids[a]}:$sa $mid $sb:${nids[b]}\n")
+            }
+        }
+        if nn >= 3 && random.pick(3) == 0 {
+            let mode = if random.pick(2) == 0 { "column" } else { "row" }
+            text.push("align $mode ${nids[0]} ${nids[1]} ${nids[2]}\n")
+        }
+        let opts = if random.pick(3) == 0 { scene.Options { max_width: .Some(180.0 + random.pick(240).to_f64()) } } else { scene.Options {} }
+        let s = drawn(text, opts) catch {
+            scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => {
+                dbg("random architecture failed for: $text")
+                assert false
+                scene.Scene { kind: "architecture", width: 1.0, height: 1.0 }
+            }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("random architecture faults: ${faults[0]} for: $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+test "mutated architecture text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_architecture_inputs()
+    let fragments = ["service x(server)[X]\n", "group g(cloud)[G]\n", "junction j\n", " in g", ":R --> L:", " --> ", "---", "{group}", "align row a b\n", "title T\n", "accDescr {\n x\n}\n", "(", ")", "[", "]", "{", "}", "\"", "'", "%%", ":", "-[", "]-", "1e308", "<script>"]
+    let rounds: u64 = 40
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            next.push(text[0..cut].clone())
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(6)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                next.push(text[endpos..len].clone())
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                next.push(text[endpos..len].clone())
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("architecture mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

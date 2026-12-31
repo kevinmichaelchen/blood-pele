@@ -1,0 +1,627 @@
+namespace c4
+
+priv fn drawn(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, scene.TableMeasure {})?
+}
+
+priv fn built_of(text: str) -> Built fails { scene.Error } {
+    let src = scene.read(text)?
+    let m = parse(src)?
+    build(m, src, scene.Options {}, false, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn group_all(s: scene.Scene, id: str, role: scene.Role) -> Option<scene.Group> {
+    for item in s.items {
+        if item is .Open(g) && g.id == id && g.role == role { return .Some(scene.Group { role: g.role, class: g.class.clone(), id: g.id.clone(), bounds: g.bounds, from: g.from.clone(), to: g.to.clone(), href: g.href.clone() }) }
+    }
+    .None
+}
+
+priv fn bounds_of(s: scene.Scene, id: str, role: scene.Role) -> Option<scene.Rect> {
+    for item in s.items {
+        if item is .Open(g) && g.id == id && g.role == role && g.bounds is .Some(r) { return .Some(r) }
+    }
+    .None
+}
+
+priv fn inside(a: scene.Rect, b: scene.Rect) -> bool {
+    a.x >= b.x - 0.01 && a.y >= b.y - 0.01 && a.right() <= b.right() + 0.01 && a.bottom() <= b.bottom() + 0.01
+}
+
+priv fn count_sub(hay: str, pat: str) -> u64 {
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos <= hay.len() {
+        let at = hay.find_from(pat, pos) catch { NotFound => break }
+        n += 1
+        pos = at + pat.len()
+    }
+    n
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {}) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = s
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {}) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    let svg = scene.to_svg(s)
+    !svg.is_empty() && !svg.contains("<script") && !svg.contains("href=\"javascript:") && !svg.contains("href='javascript:")
+}
+
+@derive(Copy)
+priv struct TestPt { pub x: f64, pub y: f64 }
+
+priv fn pt_seg_dist(px: f64, py: f64, a: TestPt, b: TestPt) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    if len2 < 1.0e-12 { return std.f64.hypot(px - a.x, py - a.y) }
+    let t = std.f64.clamp(((px - a.x) * dx + (py - a.y) * dy) / len2, 0.0, 1.0)
+    let qx = a.x + dx * t
+    let qy = a.y + dy * t
+    std.f64.hypot(px - qx, py - qy)
+}
+
+priv fn pt_rect_dist(px: f64, py: f64, r: scene.Rect) -> f64 {
+    let dx = std.f64.max(std.f64.max(r.x - px, px - r.right()), 0.0)
+    let dy = std.f64.max(std.f64.max(r.y - py, py - r.bottom()), 0.0)
+    std.f64.hypot(dx, dy)
+}
+
+priv fn seg_rect_dist(a: TestPt, b: TestPt, r: scene.Rect) -> f64 {
+    if graph.hits(graph.Point { x: a.x, y: a.y }, graph.Point { x: b.x, y: b.y }, graph.Rect { x: r.x, y: r.y, w: r.w, h: r.h }) {
+        return 0.0
+    }
+    let mut_best = std.f64.min(pt_rect_dist(a.x, a.y, r), pt_rect_dist(b.x, b.y, r))
+    let corners = [
+        TestPt { x: r.x, y: r.y }, TestPt { x: r.right(), y: r.y },
+        TestPt { x: r.x, y: r.bottom() }, TestPt { x: r.right(), y: r.bottom() },
+    ]
+    for c in corners {
+        let d = pt_seg_dist(c.x, c.y, a, b)
+        if d < mut_best { mut_best = d }
+    }
+    mut_best
+}
+
+priv fn label_near_line(pts: [TestPt], r: scene.Rect) -> bool {
+    let lim = r.h + 0.5
+    for i in 0..pts.len() {
+        if i + 1 >= pts.len() { break }
+        if seg_rect_dist(pts[i], pts[i + 1], r) <= lim { return true }
+    }
+    false
+}
+
+priv fn labels_near_lines(s: scene.Scene) -> bool {
+    let edge_ids: Vec<str> = Vec.new()
+    let edge_paths: Vec<Vec<TestPt>> = Vec.new()
+    let open_edge: Vec<bool> = Vec.new()
+    let path_stack: Vec<Vec<TestPt>> = Vec.new()
+    let id_stack: Vec<str> = Vec.new()
+    let labels: Vec<(str, scene.Rect)> = Vec.new()
+    for item in s.items {
+        match item {
+            .Open(g) => {
+                if g.role == .Edge {
+                    let pts: Vec<TestPt> = Vec.new()
+                    path_stack.push(pts)
+                    id_stack.push(g.id.clone())
+                    open_edge.push(true)
+                } else if g.role == .Label && g.bounds is .Some(r) {
+                    labels.push((g.id.clone(), r))
+                    open_edge.push(false)
+                } else {
+                    open_edge.push(false)
+                }
+            }
+            .Close => {
+                if open_edge.len() > 0 {
+                    let is_edge = open_edge.pop() ?? false
+                    if is_edge {
+                        edge_ids.push(id_stack.pop() ?? "")
+                        edge_paths.push(path_stack.pop() ?? Vec.new())
+                    }
+                }
+            }
+            .Shape(sh) => {
+                if path_stack.len() > 0 && open_edge.len() > 0 && open_edge[open_edge.len() - 1] {
+                    match sh.geom {
+                        .Path { segs } => {
+                            let pi = path_stack.len() - 1
+                            for seg in segs {
+                                match seg {
+                                    .Move { x, y } => path_stack[pi].push(TestPt { x, y }),
+                                    .Line { x, y } => path_stack[pi].push(TestPt { x, y }),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .Text(_) => {}
+        }
+    }
+    for lab in labels {
+        let found = false
+        for i in 0..edge_ids.len() {
+            if edge_ids[i] == lab.0 && label_near_line(edge_paths[i], lab.1) { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+test "headers, titles, accessibility and empty input" {
+    for head in ["C4Context", "C4Container", "C4Component", "C4Dynamic", "C4Deployment"] {
+        let m = model_of("${head}\nPerson(a, \"A\")\n")?
+        assert m.c4_type == head
+        let s = drawn("${head}\nPerson(a, \"A\")\n")?
+        assert scene.check(s).is_empty()
+    }
+    let own = drawn("---\ntitle: From front matter\n---\nC4Context\ntitle Own\nSystem(a, \"A\")\n")?
+    let svg_own = scene.to_svg(own)
+    assert svg_own.contains("Own")
+    assert !svg_own.contains("From front matter")
+    let fm = drawn("---\ntitle: From front matter\n---\nC4Context\nSystem(a, \"A\")\n")?
+    assert scene.to_svg(fm).contains("From front matter")
+    let bare = model_of("C4Context\ntitle\nPerson(a, \"Alice\")\nPerson(b, \"Bob\")\n")?
+    assert bare.title == .None
+    assert bare.shapes.len() == 2
+    assert model_of("C4Context\ntitle\tOwn\nSystem(a, \"A\")\n")?.title == .Some("Own")
+    let acc = drawn("C4Context\naccTitle: Shown on top\naccDescr: For screen readers\nSystem(a, \"A\")\n")?
+    assert scene.check(acc).is_empty()
+    let svg_acc = scene.to_svg(acc)
+    assert svg_acc.contains("Shown on top")
+    assert svg_acc.contains("For screen readers")
+    let multi = model_of("C4Context\naccDescr {\n  two\n  lines\n}\nSystem(a, \"A\")\n")?
+    assert multi.acc_descr == .Some("two\nlines")
+    assert model_of("C4Context\naccDescription one line\nSystem(a, \"A\")\n")?.acc_descr == .Some("one line")
+    assert_syntax_err("C4Context\n", 1)
+}
+
+test "all shape kinds draw their category and stereotypes" {
+    let text = "C4Container\nPerson(p, \"P\", \"desc\")\nPerson_Ext(pe, \"PE\")\nSystem(s, \"S\")\nSystemDb(sd, \"SD\")\nSystemQueue(sq, \"SQ\")\nSystem_Ext(se, \"SE\")\nSystemDb_Ext(sde, \"SDE\")\nSystemQueue_Ext(sqe, \"SQE\")\nContainer(c, \"C\", \"Tech\", \"Desc\")\nContainer_Ext(ce, \"CE\", \"Go\")\nContainerDb(cd, \"CD\", \"SQL\", \"D\")\nContainerDb_Ext(cde, \"CDE\")\nContainerQueue(cq, \"CQ\")\nContainerQueue_Ext(cqe, \"CQE\")\nComponent(co, \"CO\", \"T\", \"D\")\nComponent_Ext(coe, \"COE\")\nComponentDb(cod, \"COD\")\nComponentDb_Ext(code, \"CODE\")\nComponentQueue(coq, \"COQ\")\nComponentQueue_Ext(coqe, \"COQE\")\n"
+    let m = model_of(text)?
+    assert m.shapes.len() == 20
+    assert m.shapes[0].kind == "person"
+    assert m.shapes[1].kind == "person_ext"
+    assert m.shapes[17].kind == "component_db_ext"
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Node) == 20
+    let svg = scene.to_svg(s)
+    assert svg.contains("«person»") && svg.contains("«external person»")
+    assert svg.contains("«external system db»") && svg.contains("«system queue»")
+    assert svg.contains("«container db»") && svg.contains("«component queue»")
+    assert svg.contains("shape-person") && svg.contains("shape-db") && svg.contains("shape-queue")
+    assert svg.contains("stroke-dasharray")
+    assert svg.contains("Tech") && svg.contains("Desc")
+}
+
+test "shape arguments, named arguments, duplicates, extras and shape overrides" {
+    let m = model_of("C4Container\nPerson(a, $$sprite=\"users\")\nContainer(b, \"B\", $$descr=\"described\")\nContainer($$tags=\"t\", \"Anonymous\")\nSystem(a, \"Second\")\nSystem(b, \"B2\", \"desc2\")\nSystem(c, \"C\")\nUpdateElementStyle(c, $$shape=\"Person\")\nNode(n, \"N\", \"t\", \"d\", $$link=\"https://example.com\") {\n  Container(cc, \"CC\", $$unknown=\"kept\", $$__proto__=\"safe\")\n}\nRel(a, b, $$techn=\"HTTP\")\n")?
+    assert m.shapes[0].alias == "a" && m.shapes[0].label == "Second" && m.shapes[0].sprite == "users"
+    assert m.shapes[1].kind == "system" && m.shapes[1].label == "B2" && m.shapes[1].descr == "desc2"
+    assert m.shapes[2].alias == "" && m.shapes[2].label == "Anonymous" && m.shapes[2].tags == "t"
+    let found = false
+    for sh in m.shapes { if sh.alias == "cc" && sh.extras.len() == 2 { found = true } }
+    assert found
+    let _ = m
+}
+
+test "boundaries nest, size around contents and hidden cycles are skipped" {
+    let text = "C4Deployment\nDeployment_Node(outer, \"Outer\", \"Linux\", \"A machine\") {\n  Node(inner, \"Inner\") {\n    Container(app, \"App\")\n  }\n  Node_L(left, \"Left\") {\n    Container(other, \"Other\")\n  }\n}\n"
+    let m = model_of(text)?
+    assert m.boundaries.len() == 3
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    let outer = bounds_of(s, "outer", .Cluster) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let inner = bounds_of(s, "inner", .Cluster) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let app = bounds_of(s, "app", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let left = bounds_of(s, "left", .Cluster) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert inside(inner, outer) && inside(app, inner) && inside(left, outer)
+    let svg = scene.to_svg(s)
+    assert svg.contains("Outer") && svg.contains("Linux") && svg.contains("A machine") && svg.contains("[node]")
+    assert svg.contains("cluster c4-node")
+    let b_svg = scene.to_svg(drawn("C4Context\nBoundary(b, \"B\") {\nSystem(s, \"S\")\n}\n")?)
+    assert b_svg.contains("cluster c4-boundary")
+    assert b_svg.contains("[system]")
+    let kinds = scene.to_svg(drawn("C4Container\nEnterprise_Boundary(e, \"E\") {\nSystem_Boundary(s, \"S\") {\nContainer_Boundary(c, \"C\") {\nBoundary(b, \"B\") {\nBoundary(t, \"T\", \"custom\") {\nSystem(x, \"X\")\n}\n}\n}\n}\n}\n")?)
+    for t in ["[ENTERPRISE]", "[SYSTEM]", "[CONTAINER]", "[system]", "[custom]"] { assert kinds.contains(t) }
+    let cycle = drawn("C4Context\nSystem(ok, \"OK\")\nBoundary(a, \"A\") {\nBoundary(b, \"B\") {\nBoundary(a, \"A again\") {\nSystem(lost, \"Lost\")\n}\n}\n}\n")?
+    let svg_c = scene.to_svg(cycle)
+    assert svg_c.contains("data-id=\"ok\"")
+    assert !svg_c.contains("data-id=\"lost\"") && !svg_c.contains("data-id=\"b\"")
+    let glob = drawn("C4Context\nBoundary(global, \"Everything\") {\nSystem(a, \"A\")\n}\n")?
+    assert scene.to_svg(glob).contains("data-id=\"global\"") && scene.to_svg(glob).contains("data-id=\"a\"")
+}
+
+test "layout rows and UpdateLayoutConfig" {
+    let text = "C4Context\nSystem(s1, \"S1\")\nSystem(s2, \"S2\")\nSystem(s3, \"S3\")\nSystem(s4, \"S4\")\nSystem(s5, \"S5\")\nBoundary(b1, \"B1\") {\nSystem(i1, \"I1\")\n}\nBoundary(b2, \"B2\") {\nSystem(i2, \"I2\")\n}\nBoundary(b3, \"B3\") {\nSystem(i3, \"I3\")\n}\n"
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    let r1 = bounds_of(s, "s1", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let r4 = bounds_of(s, "s4", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let r5 = bounds_of(s, "s5", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs(r1.y - r4.y) < 0.01
+    assert std.f64.abs(r5.x - r1.x) < 0.01 && r5.y > r1.y
+    let b1 = bounds_of(s, "b1", .Cluster) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let b2 = bounds_of(s, "b2", .Cluster) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let b3 = bounds_of(s, "b3", .Cluster) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs(b1.y - b2.y) < 0.01 && std.f64.abs(b3.x - b1.x) < 0.01 && b3.y > b1.y
+    assert b1.y > r5.y + 20.0
+    let stacked = drawn("${text}UpdateLayoutConfig($$c4ShapeInRow=\"1\", $$c4BoundaryInRow=\"1\")")?
+    let sa = bounds_of(stacked, "s1", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let sb = bounds_of(stacked, "s2", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs(sb.x - sa.x) < 0.01 && sb.y > sa.y
+    let positional = model_of("${text}UpdateLayoutConfig(\"2\", \"2\")\n")?
+    assert positional.shape_in_row == 2 && positional.boundary_in_row == 2
+    let slot = model_of("${text}UpdateLayoutConfig($$c4BoundaryInRow=\"3\")\n")?
+    assert slot.shape_in_row == 3 && slot.boundary_in_row == 2
+    let ignored = model_of("${text}UpdateLayoutConfig(\"0\", \"-3\")\n")?
+    assert ignored.shape_in_row == 4 && ignored.boundary_in_row == 2
+}
+
+test "relations, directions, bidirection, index, dynamic numbers and markers" {
+    let text = "C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"one\")\nRel_Back(b, a, \"back\")\nBiRel(a, b, \"bi\")\nRel_Up(a, b, \"up\")\nRel_U(a, b, \"U\")\nRel_Down(a, b, \"down\")\nRel_D(a, b, \"D\")\nRel_Left(a, b, \"left\")\nRel_L(a, b, \"L\")\nRel_Right(a, b, \"right\")\nRel_R(a, b, \"R\")\nRelIndex(4, a, b, \"indexed\")\n"
+    let m = model_of(text)?
+    assert m.rels.len() >= 2
+    let s = drawn("C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"x\", \"SMTP\")\nBiRel(a, b, \"both\")\nRel_Back(b, a, \"back\")\n")?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("[SMTP]")
+    assert count_role(s, .Edge) == 2
+    let bumps = drawn("C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"x\")\nBiRel(a, b, \"both\")\nRel_Back(a, b, \"back\")\nRel_U(a, b, \"u\")\nRel_Down(a, b, \"d\")\nRel_Left(a, b, \"l\")\nRel_Right(a, b, \"r\")\n")?
+    assert scene.check(bumps).is_empty()
+    let dyn = drawn("C4Dynamic\nSystem(a, \"A\")\nSystem(b, \"B\")\nSystem(c, \"C\")\nRel(a, b, \"first\")\nRel(b, c, \"second\")\n")?
+    let svg_d = scene.to_svg(dyn)
+    assert svg_d.contains("1: first") && svg_d.contains("2: second")
+    let ctx = scene.to_svg(drawn("C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"first\")\n")?)
+    assert !ctx.contains("1: first")
+    let m_dup = model_of("C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"one\", \"t\")\nBiRel(a, b, \"two\")\n")?
+    assert m_dup.rels.len() == 1
+    assert m_dup.rels[0].label == "two" && m_dup.rels[0].techn == "t" && m_dup.rels[0].kind == "birel"
+    let ri = model_of("C4Dynamic\nSystem(a, \"A\")\nSystem(b, \"B\")\nRelIndex(7, a, b, \"x\")\nRel(b, \"a\")\n")?
+    assert ri.rels.len() == 1 && ri.rels[0].from == "a" && ri.rels[0].to == "b" && ri.rels[0].label == "x"
+    assert_syntax_err("C4Context\nSystem(a, \"A\")\nRel(a, missing, \"x\")\n", 3)
+    assert_syntax_err("C4Context\nSystem(a, \"A\")\nRel($$x=\"y\", a, \"x\")\n", 3)
+}
+
+test "relations route clear of shapes, separate opposites and keep labels in gaps" {
+    let base = "C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"x\")\n"
+    let s = drawn(base)?
+    assert scene.check(s).is_empty()
+    let a = bounds_of(s, "a", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let b = bounds_of(s, "b", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let lr = bounds_of(s, "a-b", .Label) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert lr.x >= a.right() - 0.5 && lr.right() <= b.x + 0.5
+    let opp = drawn("C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"there\")\nRel(b, a, \"back\")\n")?
+    assert scene.check(opp).is_empty()
+    let mid = drawn("C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nSystem(c, \"C\")\nRel(a, c, \"over\")\nRel(c, a, \"under\")\n")?
+    assert scene.check(mid).is_empty()
+    let lp = drawn("C4Context\nSystem(a, \"A\")\nRel(a, a, \"again\")\n")?
+    assert scene.check(lp).is_empty()
+    let boundary = drawn("C4Context\nSystem(out, \"Out\")\nBoundary(b, \"B\") {\nSystem(in, \"In\")\n}\nRel(out, b, \"to boundary\")\nRel(b, in, \"into\")\n")?
+    assert scene.check(boundary).is_empty()
+    let long = drawn("C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"Sends a fairly long description of the relationship\")\n")?
+    assert scene.check(long).is_empty()
+    let ll = bounds_of(long, "a-b", .Label) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let la = bounds_of(long, "a", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let lb = bounds_of(long, "b", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert ll.x >= la.right() - 0.5 && ll.right() <= lb.x + 0.5
+}
+
+test "straight relations use straight lines and centred labels" {
+    let text = "C4Context\nUpdateLayoutConfig(\"2\", \"1\")\nSystem(a, \"A\")\nSystem(b, \"B\")\nSystem(c, \"C\")\nRel(c, b, \"slants\")\n"
+    let b = built_of(text)?
+    assert b.rels.len() == 1
+    let r = b.rels[0]
+    assert r.points.len() == 2
+    let p0 = r.points[0]
+    let p1 = r.points[1]
+    assert std.f64.abs(p1.x - p0.x) > 10.0 && std.f64.abs(p1.y - p0.y) > 10.0
+    let lr = r.label_rect ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs((lr.x + lr.w / 2.0) - (p0.x + p1.x) / 2.0) < 0.01
+    assert std.f64.abs((lr.y + lr.h / 2.0) - (p0.y + p1.y) / 2.0) < 0.01
+}
+
+test "opposite relations between the same boxes stay apart" {
+    let text = "C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"there\")\nRel(b, a, \"back\")\n"
+    let b = built_of(text)?
+    assert b.rels.len() == 2
+    let r0 = b.rels[0]
+    let r1 = b.rels[1]
+    assert r0.points.len() >= 2 && r1.points.len() >= 2
+    assert std.f64.abs(r0.points[0].y - r1.points[0].y) >= 10.0
+}
+
+test "blocked relations route outside the row" {
+    let text = "C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nSystem(c, \"C\")\nRel(a, c, \"jump\")\n"
+    let b = built_of(text)?
+    let r = b.rels[0]
+    assert r.points.len() > 2
+    let c = b.shape_rects[2]
+    let mut_maxy = -1.0e30
+    for p in r.points { if p.y > mut_maxy { mut_maxy = p.y } }
+    assert mut_maxy > c.bottom() + 1.0
+}
+
+test "small gaps widen for long relation labels" {
+    let text = "C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"SupercalifragilisticexpialidociousLongWord\")\n"
+    let b = built_of(text)?
+    let r = b.rels[0]
+    let lr = r.label_rect ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let ar = b.shape_rects[0]
+    let br = b.shape_rects[1]
+    assert lr.x >= ar.right() - 0.5
+    assert lr.x + lr.w <= br.x + 0.5
+}
+
+test "a relation crossing a boundary title moves the title right" {
+    let text = corpus_c4_inputs()[4].clone()
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    let mut_brect = scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for item in s.items {
+        if item is .Open(g) && g.role == .Cluster && g.id == "b" && g.bounds is .Some(r) { mut_brect = r }
+    }
+    let mut_tx = -1.0e30
+    for item in s.items {
+        if item is .Text(t) && t.text == "API Application" { mut_tx = t.x }
+    }
+    assert mut_tx > mut_brect.x + 30.0
+}
+
+test "containers use the lighter subgraph fill" {
+    let s = drawn("C4Context\nBoundary(b, \"B\") {\nSystem(a, \"A\")\n}")?
+    let in_b = false
+    let fill_ok = false
+    for item in s.items {
+        match item {
+            .Open(gp) => if gp.role == .Cluster && gp.id == "b" { in_b = true },
+            .Close => in_b = false,
+            .Shape(sh) => if in_b {
+                if sh.geom is .Box {
+                    if sh.fill == .Surface { fill_ok = true }
+                }
+            },
+            .Text(_) => {}
+        }
+    }
+    assert fill_ok
+}
+
+test "UpdateElementStyle and UpdateRelStyle colors, shapes, offsets and links" {
+    let text = "C4Context\nPerson(a, \"A\", \"desc\")\nBoundary(b, \"B\") {\nSystem(c, \"C\", \"about c\")\n}\nSystem(d, \"D\", \"about d\")\nSystem(e, \"E\")\nUpdateElementStyle(a, $$fontColor=\"red\", $$bgColor=\"grey\", $$borderColor=\"blue\")\nUpdateElementStyle(b, \"#eee\", \"green\", \"orange\")\nUpdateElementStyle(c, $$bgColor=\"navy\")\nUpdateElementStyle(d, $$bgColor=\"navy\", $$fontColor=\"#ddd\")\nUpdateElementStyle(nobody, \"red\")\n"
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("fill=\"#808080\"") || svg.contains("fill=\"grey\"")
+    assert svg.contains("#eeeeee") && svg.contains("#ffa500")
+    assert svg.contains("fill=\"#ddd") || svg.contains("#dddddd")
+    let shape_override = scene.to_svg(drawn("C4Context\nSystem(c, \"C\")\nUpdateElementStyle(c, $$shape=\"Person\")\nSystem(a, \"A\", $$tags=\"v1, cylinder\")\nSystem(b, \"B\", $$sprite=\"queue\")\nSystem(f, \"F\", $$tags=\"constructor\")\n")?)
+    assert shape_override.contains("«person»") || shape_override.contains("shape-person")
+    assert shape_override.contains("«system»")
+    let rel = "C4Context\nUpdateLayoutConfig(\"1\", \"1\")\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"x\")\n"
+    let plain = scene.to_svg(drawn(rel)?)
+    let styled = drawn("${rel}UpdateRelStyle(a, b, $$textColor=\"red\", $$lineColor=\"blue\", $$offsetX=\"30\", $$offsetY=\"-10\")\n")?
+    assert scene.check(styled).is_empty()
+    let svg_s = scene.to_svg(styled)
+    assert svg_s.contains("#0000ff") && svg_s.contains("#ff0000")
+    let base_l = bounds_of(drawn(rel)?, "a-b", .Label) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let styled_l = bounds_of(styled, "a-b", .Label) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs((styled_l.x - base_l.x) - 30.0) < 0.01
+    assert std.f64.abs((styled_l.y - base_l.y) + 10.0) < 0.01
+    let positional = scene.to_svg(drawn("${rel}UpdateRelStyle(a, b, \"red\", \"blue\", \"30\", \"-10\")\n")?)
+    assert positional == svg_s
+    let swapped = scene.to_svg(drawn("${rel}UpdateRelStyle(a, b, $$offsetX=\"30\", $$offsetY=\"-10\", $$lineColor=\"blue\", $$textColor=\"red\")\n")?)
+    assert swapped == svg_s
+    let hbase = "C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"x\")\n"
+    let hplain = scene.to_svg(drawn(hbase)?)
+    let ignored = scene.to_svg(drawn("${hbase}UpdateRelStyle(a, b, $$offsetX=\"-120\")\n")?)
+    assert ignored == hplain
+    let huge = drawn("${hbase}UpdateRelStyle(a, b, $$offsetX=\"9999999999\")\n")?
+    assert scene.check(huge).is_empty()
+    assert huge.width < 3000.0
+    let bad = scene.to_svg(drawn("${hbase}UpdateRelStyle(a, b, $$offsetX=\"abc\", $$offsetY=\"x1\")\n")?)
+    assert bad == hplain
+    let _ = plain
+    let links = drawn("C4Context\nSystem(a, \"A\", $$link=\"https://example.com/a\")\nBoundary(b, \"B\", $$link=\"https://example.com/b\") {\nSystem(c, \"C\", $$link=\"javascript:alert(1)\")\n}\nRel(a, c, \"x\", $$link=\"https://example.com/rel\")\n")?
+    assert scene.check(links).is_empty()
+    let svg_l = scene.to_svg(links)
+    assert svg_l.contains("https://example.com/a")
+    assert svg_l.contains("https://example.com/b")
+    assert svg_l.contains("https://example.com/rel")
+    assert !svg_l.contains("javascript:")
+    assert svg_l.contains("rel=\"noopener\"")
+}
+
+test "max width keeps a finite drawing inside the canvas" {
+    let text = "C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"a fairly long relation label here\")\n"
+    let natural = drawn(text)?
+    let narrow = drawn(text, scene.Options { max_width: .Some(480.0) })?
+    assert scene.check(narrow).is_empty()
+    assert narrow.width <= 480.0
+    assert narrow.width <= natural.width
+    let tiny = drawn(text, scene.Options { max_width: .Some(200.0) })?
+    assert scene.check(tiny).is_empty()
+}
+
+test "syntax errors name the line" {
+    assert_syntax_err("C4Context\nPerson (a, \"A\")\n", 2)
+    assert_syntax_err("C4Context\nBoundary(b, \"B\")\nSystem(a, \"A\")\n", 3)
+    assert_syntax_err("C4Context\nBoundary(b, \"B\") {\nSystem(a, \"A\")\n", 3)
+    assert_syntax_err("C4Context\nPerson(a, \"A\", $$link=\"\")\n", 2)
+    assert_syntax_err("C4Context\nPerson(a, \"A\"\n", 2)
+    assert_syntax_err("C4Context\nUnknown(a, \"A\")\n", 2)
+    assert_syntax_err("C4Context\nBoundary(b, \"B\") {\n}\n}\n", 4)
+    assert_syntax_err("---\ntitle: x\n---\nC4Context\nSystem(a, \"A\")\nRel(a, nope, \"x\")\n", 6)
+}
+
+test "deep nesting and extreme numbers fail cleanly" {
+    let deep = "C4Context\n"
+    for i in 0..160 { deep.push("Boundary(b$i, \"B$i\") {\n") }
+    deep.push("System(a, \"A\")\n")
+    for _ in 0..160 { deep.push("}\n") }
+    let src_d = scene.read(deep)?
+    let limited = false
+    let md = parse(src_d) catch {
+        scene.Error.Limit { .. } => { limited = true; Model { elem_bg: Map.new(), elem_font: Map.new(), elem_border: Map.new(), elem_shape: Map.new(), rel_text: Map.new(), rel_line: Map.new(), rel_ox: Map.new(), rel_oy: Map.new() } }
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => Model { elem_bg: Map.new(), elem_font: Map.new(), elem_border: Map.new(), elem_shape: Map.new(), rel_text: Map.new(), rel_line: Map.new(), rel_ox: Map.new(), rel_oy: Map.new() },
+    }
+    let _ = md
+    assert limited
+    let huge = drawn("C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"x\")\nUpdateRelStyle(a, b, $$offsetX=\"1e308\", $$offsetY=\"-1e308\")\nUpdateLayoutConfig(\"999999999\", \"999999999\")\n")?
+    assert scene.check(huge).is_empty()
+    assert std.f64.is_finite(huge.width) && huge.width < 5000.0
+}
+
+test "emoji labels fit inside their shapes" {
+    let s = drawn("C4Context\nSystem(a, \"🚀 Launch 🎉\", \"Does things with emoji 🧪\")\n")?
+    assert scene.check(s).is_empty()
+}
+
+test "random valid C4 diagrams draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let headers = ["C4Context", "C4Container", "C4Component", "C4Dynamic", "C4Deployment"]
+    let shape_cmds = ["Person", "Person_Ext", "System", "System_Ext", "SystemDb", "SystemDb_Ext", "SystemQueue", "SystemQueue_Ext", "Container", "Container_Ext", "ContainerDb", "ContainerDb_Ext", "ContainerQueue", "ContainerQueue_Ext", "Component", "Component_Ext", "ComponentDb", "ComponentDb_Ext", "ComponentQueue", "ComponentQueue_Ext"]
+    let bounds = ["Boundary", "Enterprise_Boundary", "System_Boundary", "Container_Boundary", "Deployment_Node", "Node", "Node_L", "Node_R"]
+    let rels = ["Rel", "BiRel", "Rel_Back", "Rel_U", "Rel_D", "Rel_L", "Rel_R", "Rel_Up", "Rel_Down", "Rel_Left", "Rel_Right"]
+    let rounds: u64 = 12
+    let iter: u64 = 0
+    while iter < rounds {
+        let text = "${headers[random.pick(headers.len())]}\n"
+        if random.pick(3) == 0 { text.push("title Random C4\n") }
+        let nshape = 1 + random.pick(5)
+        let nb = 1 + random.pick(3)
+        let sids = ["s0", "s1", "s2", "s3", "s4"]
+        let bids = ["b0", "b1", "b2"]
+        for i in 0..nb {
+            let cmd = bounds[random.pick(bounds.len())]
+            if i == 0 || random.pick(2) == 0 {
+                text.push("${cmd}(${bids[i]}, \"Boundary $i\", \"Info $i\") {\n")
+            } else {
+                text.push("${cmd}(${bids[i]}, \"Nested $i\") {\n")
+            }
+        }
+        for i in 0..nshape {
+            let cmd = shape_cmds[random.pick(shape_cmds.len())]
+            let w = if random.pick(4) == 0 { "Longer description text for shape $i that wraps" } else { "Desc $i" }
+            if random.pick(3) == 0 {
+                text.push("${cmd}(${sids[i]}, \"Shape $i\", \"Tech $i\", \"$w\")\n")
+            } else if random.pick(2) == 0 {
+                text.push("${cmd}(${sids[i]}, \"Shape $i\", \"$w\")\n")
+            } else {
+                text.push("${cmd}(${sids[i]}, \"Shape $i\")\n")
+            }
+        }
+        for _ in 0..nb { text.push("}\n") }
+        let nrel = 1 + random.pick(nshape * 2)
+        for r in 0..nrel {
+            let cmd = rels[random.pick(rels.len())]
+            let a = sids[random.pick(nshape)]
+            let b = if random.pick(4) == 0 { bids[random.pick(nb)] } else { sids[random.pick(nshape)] }
+            let l = if random.pick(3) == 0 { "Long label for relation $r" } else { "uses $r" }
+            if random.pick(3) == 0 {
+                text.push("${cmd}($a, $b, \"$l\", \"HTTP\")\n")
+            } else {
+                text.push("${cmd}($a, $b, \"$l\")\n")
+            }
+        }
+        if random.pick(3) == 0 {
+            text.push("UpdateLayoutConfig(\"${random.pick(4) + 1}\", \"${random.pick(3) + 1}\")\n")
+        }
+        if random.pick(4) == 0 {
+            text.push("UpdateElementStyle(${sids[0]}, $$bgColor=\"navy\")\n")
+        }
+        let opts = if random.pick(3) == 0 { scene.Options { max_width: .Some(240.0 + random.pick(360).to_f64()) } } else { scene.Options {} }
+        let s = drawn(text, opts) catch {
+            scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => {
+                dbg("random c4 failed for: $text")
+                assert false
+                scene.Scene { kind: "c4", width: 1.0, height: 1.0 }
+            }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("random c4 faults: ${faults[0]} for: $text") }
+        assert faults.is_empty()
+        if !labels_near_lines(s) { dbg("random c4 label far from line for: $text") }
+        assert labels_near_lines(s)
+        iter += 1
+    }
+}
+
+test "mutated C4 text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_c4_inputs()
+    let fragments = ["$$link=\"javascript:alert(1)\"", "UpdateRelStyle(a, b, $$offsetX=\"1e308\")", "Boundary(b, \"B\") {\n", "}\n", "Rel(a, b, \"x\")\n", "Person(p, \"P\")\n", "ContainerDb(d, \"D\", \"SQL\", \"desc\")\n", "UpdateLayoutConfig(\"0\", \"-1\")\n", "\"", "(", ")", "{", "}", ",", "$$", "=", "title ", "accDescr {\n x\n}\n", "1e308", "<script>", "%%", ";", "C4Context\n"]
+    let rounds: u64 = 40
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            next.push(text[0..cut].clone())
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(6)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                next.push(text[endpos..len].clone())
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                next.push(text[endpos..len].clone())
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("c4 mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

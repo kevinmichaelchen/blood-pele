@@ -1,0 +1,325 @@
+namespace requirement
+
+priv fn drawn(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn count_sub(hay: str, pat: str) -> u64 {
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos <= hay.len() {
+        let at = hay.find_from(pat, pos) catch { NotFound => break }
+        n += 1
+        pos = at + pat.len()
+    }
+    n
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    let drawn_ok = draw(parsed, src, scene.Options {}, scene.TableMeasure {}) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = drawn_ok
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {}) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    let svg = scene.to_svg(s)
+    !svg.is_empty() && !svg.contains("<script") && !svg.contains("javascript:")
+}
+
+test "reads requirements, elements, fields and both relation directions" {
+    let text = "requirementDiagram\nrequirement r1 {\nid: 1\ntext: \"A requirement\"\nrisk: high\nverifymethod: test\n}\nfunctionalRequirement r2 {\nid: 1.1\ntext: second\nrisk: low\nverifymethod: inspection\n}\nperformanceRequirement p {\n}\ninterfaceRequirement i {\n}\nphysicalRequirement ph {\n}\ndesignConstraint dc {\n}\nelement e1 {\ntype: \"simulation\"\ndocRef: reqs/e1\n}\ne1 - satisfies -> r1\nr1 <- traces - r2\n"
+    let m = model_of(text)?
+    assert m.requirements.len() == 6
+    assert m.requirements[0].name == "r1"
+    assert m.requirements[0].kind == .Requirement
+    assert m.requirements[0].req_id == "1"
+    assert m.requirements[0].text == "A requirement"
+    assert m.requirements[0].risk == "High"
+    assert m.requirements[0].verify == "Test"
+    assert m.requirements[1].kind == .Functional
+    assert m.requirements[2].kind == .Performance
+    assert m.requirements[3].kind == .Interface
+    assert m.requirements[4].kind == .Physical
+    assert m.requirements[5].kind == .DesignConstraint
+    assert m.elements.len() == 1
+    assert m.elements[0].type_name == "simulation"
+    assert m.elements[0].doc_ref == "reqs/e1"
+    assert m.relations.len() == 2
+    assert m.relations[0].kind == .Satisfies && m.relations[0].src == "e1" && m.relations[0].dst == "r1"
+    assert m.relations[1].kind == .Traces && m.relations[1].src == "r2" && m.relations[1].dst == "r1"
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Node) == 7
+    assert count_role(s, .Edge) == 2
+    let svg = scene.to_svg(s)
+    assert svg.contains("«Functional Requirement»")
+    assert svg.contains("«Design Constraint»")
+    assert svg.contains("Doc Ref")
+}
+
+test "keywords ignore case and the first repeated field wins" {
+    let m = model_of("requirementDiagram\nRequirement r {\nID: first\nid: second\nRISK: HIGH\nVerifyMethod: ANALYSIS\n}\n")?
+    assert m.requirements[0].req_id == "first"
+    assert m.requirements[0].risk == "High"
+    assert m.requirements[0].verify == "Analysis"
+}
+
+test "all relation kinds draw markers, dashes and labels" {
+    let contains = scene.to_svg(drawn("requirementDiagram\nrequirement a {\ntext: one\n}\nrequirement b {\ntext: two\n}\na - contains -> b\n")?)
+    assert contains.contains("«contains»")
+    assert !contains.contains("stroke-dasharray")
+    for kind in ["copies", "derives", "satisfies", "verifies", "refines", "traces"] {
+        let svg = scene.to_svg(drawn("requirementDiagram\nrequirement a {\n}\nrequirement b {\n}\na - $kind -> b\n")?)
+        assert svg.contains("«$kind»")
+        assert svg.contains("stroke-dasharray")
+    }
+    let forward = scene.to_svg(drawn("requirementDiagram\nrequirement a {\n}\nelement b {\n}\nb - satisfies -> a\n")?)
+    let backward = scene.to_svg(drawn("requirementDiagram\nrequirement a {\n}\nelement b {\n}\na <- satisfies - b\n")?)
+    assert forward == backward
+}
+
+test "direction, self and parallel relationships draw and pass the checker" {
+    let body = "requirement a {\n}\nrequirement b {\n}\nrequirement c {\n}\na - contains -> b\nb - contains -> c\n"
+    let s = drawn("requirementDiagram\n${body}")?
+    assert s.height > s.width
+    let wide = drawn("requirementDiagram\ndirection LR\n${body}")?
+    assert wide.width > wide.height
+    let self_s = drawn("requirementDiagram\nrequirement a {\n}\nrequirement b {\n}\na - contains -> a\na - traces -> b\na - refines -> b\n")?
+    assert scene.check(self_s).is_empty()
+    assert count_role(self_s, .Edge) == 3
+    assert count_role(self_s, .Label) == 3
+}
+
+test "styles, classDef, class and both ::: forms apply" {
+    let text = "requirementDiagram\nrequirement a:::hot {\nid: 1\n}\nelement b {\ntype: t\n}\nelement c {\n}\nclassDef hot fill:#f96,stroke:#333,stroke-width:4px\nclassDef cold color:blue\nclass b cold\nc:::hot,cold\nstyle c stroke:#0a0\n"
+    let m = model_of(text)?
+    assert m.class_defs.len() == 2
+    assert m.styles.len() == 1
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("#ff9966")
+    assert svg.contains("#333333")
+    assert svg.contains("#00aa00")
+    assert svg.contains("stroke-width=\"4\"")
+}
+
+test "markdown labels and long text wrap inside boxes" {
+    let md = drawn("requirementDiagram\nrequirement \"__name__\" {\ntext: \"*slanted* and **heavy** words\"\n}\n")?
+    assert scene.check(md).is_empty()
+    let svg = scene.to_svg(md)
+    assert svg.contains("data-id=\"__name__\"")
+    assert svg.contains("font-style=\"italic\"")
+    assert svg.contains("font-weight=\"bold\"")
+    assert !svg.contains("**heavy**")
+    let short = drawn("requirementDiagram\nrequirement a {\ntext: short\n}\n")?
+    let long_text = "requirementDiagram\nrequirement a {\ntext: \""
+    for _ in 0..12 { long_text.push("many words in a row ") }
+    long_text.push("\"\n}\n")
+    let long = drawn(long_text)?
+    assert scene.check(long).is_empty()
+    assert long.height > short.height + 60.0
+    assert long.width < 440.0
+}
+
+test "front matter title and accessibility text" {
+    let s = drawn("---\ntitle: Checkout\n---\nrequirementDiagram\naccTitle: Short name\naccDescr: Longer text\nrequirement a {\n}\n")?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("Checkout")
+    assert svg.contains("Short name")
+    assert svg.contains("Longer text")
+    let block = drawn("requirementDiagram\naccDescr {\n  two\n  lines\n}\nrequirement a {\n}\n")?
+    let svg2 = scene.to_svg(block)
+    assert svg2.contains("two\nlines")
+}
+
+test "a relation to a missing node is not drawn, as in Pele" {
+    let s = drawn("requirementDiagram\nrequirement a {\n}\na - contains -> missing\n")?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 0
+    let svg = scene.to_svg(s)
+    assert !svg.contains("missing")
+}
+
+test "syntax errors carry original line numbers" {
+    assert_syntax_err("requirementDiagram\nrequirement a {\nid: 1\n", 3)
+    assert_syntax_err("requirementDiagram\nrequirement a {\nrisk: maybe\n}\n", 3)
+    assert_syntax_err("requirementDiagram\nrequirement a {\nverifymethod: guess\n}\n", 3)
+    assert_syntax_err("requirementDiagram\nrequirement a {\nunknown: x\n}\n", 3)
+    assert_syntax_err("requirementDiagram\na - nope -> b\n", 2)
+    assert_syntax_err("requirementDiagram\ndirection SW\n", 2)
+    assert_syntax_err("---\ntitle: x\n---\nrequirementDiagram\nrequirement a {\n}\n}\n", 7)
+    let bad = drawn("requirementDiagram\n")?
+    assert scene.check(bad).is_empty()
+    assert bad.width > 0.0
+}
+
+test "hostile styles and huge input finish or fail clearly" {
+    let huge = "requirementDiagram\nrequirement a {\n}\nclassDef c "
+    for _ in 0..5000 { huge.push("fill:red,") }
+    let src_h = scene.read(huge)?
+    let limited = true
+    let mh = parse(src_h) catch {
+        scene.Error.Limit { .. } => Model { class_defs: Map.new(), styles: Map.new() },
+        scene.Error.Empty | scene.Error.Syntax { .. } | scene.Error.Unsupported { .. } => {
+            limited = false
+            Model { class_defs: Map.new(), styles: Map.new() }
+        }
+    }
+    let _ = mh
+    assert limited
+    let long = "requirementDiagram\nrequirement a {\ntext: \""
+    for _ in 0..2000 { long.push("abcdefghij") }
+    long.push("\"\n}\n")
+    let s = drawn(long)?
+    assert scene.check(s).is_empty()
+}
+
+test "a narrow max width still produces a finite drawing" {
+    let text = "requirementDiagram\ndirection TB\nrequirement alpha {\nid: 1\ntext: a long requirement text that goes on for a while\nrisk: high\nverifymethod: test\n}\nelement beta {\ntype: service\ndocRef: some/path/to/doc\n}\nalpha - satisfies -> beta\n"
+    let natural = drawn(text)?
+    let narrow = drawn(text, scene.Options { max_width: .Some(260.0) })?
+    assert scene.check(narrow).is_empty()
+    assert narrow.width <= natural.width
+    assert std.f64.is_finite(narrow.width) && std.f64.is_finite(narrow.height)
+}
+
+test "styles reject unsafe values and keep safe rgb" {
+    let unsafe = drawn("requirementDiagram\nrequirement a {\n}\nstyle a fill:var(--color-red)\n")?
+    let svg_u = scene.to_svg(unsafe)
+    assert !svg_u.contains("color-red")
+    let rgb = drawn("requirementDiagram\nrequirement a {\n}\nstyle a fill:rgb(1,2,3)\n")?
+    let svg_r = scene.to_svg(rgb)
+    assert svg_r.contains("#010203")
+}
+
+test "emoji labels are measured wide enough not to overflow" {
+    let s = drawn("requirementDiagram\nrequirement \"🚀 launch\" {\ntext: \"emoji 🎉 label\"\n}\n")?
+    assert scene.check(s).is_empty()
+}
+
+test "random valid requirement diagrams draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let risks = ["low", "medium", "high"]
+    let verifies = ["analysis", "demonstration", "inspection", "test"]
+    let kinds = ["requirement", "functionalRequirement", "interfaceRequirement", "performanceRequirement", "physicalRequirement", "designConstraint"]
+    let relkinds = ["contains", "copies", "derives", "satisfies", "verifies", "refines", "traces"]
+    let dirs = ["TB", "BT", "LR", "RL"]
+    let rounds: u64 = 16
+    let iter: u64 = 0
+    while iter < rounds {
+        let n = random.pick(6) + 2
+        let text = "requirementDiagram\ndirection ${dirs[random.pick(dirs.len())]}\n"
+        for i in 0..n {
+            if random.pick(3) == 0 {
+                text.push("element e$i {\ntype: \"type $i\"\n")
+                if random.pick(2) == 0 { text.push("docRef: docs/e$i\n") }
+                text.push("}\n")
+            } else {
+                text.push("${kinds[random.pick(kinds.len())]} r$i {\nid: ${i + 1}\n")
+                if random.pick(3) != 0 { text.push("text: \"text for requirement $i\"\n") }
+                if random.pick(2) == 0 { text.push("risk: ${risks[random.pick(risks.len())]}\n") }
+                if random.pick(2) == 0 { text.push("verifymethod: ${verifies[random.pick(verifies.len())]}\n") }
+                text.push("}\n")
+            }
+        }
+        if random.pick(3) == 0 { text.push("classDef hot fill:rgb(${random.pick(200)}, 100, 50)\nclass r0 hot\n") }
+        let edges = random.pick(n * 2) + 1
+        for _ in 0..edges {
+            let a = random.pick(n)
+            let b = random.pick(n)
+            let an = if random.pick(3) == 0 { "e$a" } else { "r$a" }
+            let bn = if random.pick(3) == 0 { "e$b" } else { "r$b" }
+            let k = relkinds[random.pick(relkinds.len())]
+            if random.pick(2) == 0 { text.push("$an - $k -> $bn\n") }
+            else { text.push("$bn <- $k - $an\n") }
+        }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(180.0 + random.pick(260).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn(text, opts) catch {
+            scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => {
+                dbg("random requirement failed for: $text")
+                assert false
+                scene.Scene { kind: "requirement", width: 1.0, height: 1.0 }
+            }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("random requirement faults: ${faults[0]} for: $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+test "mutated requirement text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_requirement_inputs()
+    let fragments = ["- contains ->", "<- traces -", "requirement x {\n", "}\n", "id: 1\n", "text: \"x\"\n", "risk: high\n", "verifymethod: test\n", "classDef c fill:#f00\n", "class a c\n", ":::c", "style a fill:url(x)\n", "\"", "{", "}", "direction LR\n", ";", "#", "--", "1e308", "<script>"]
+    let rounds: u64 = 40
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(6)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                next.push(text[endpos..len].clone())
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                next.push(text[endpos..len].clone())
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

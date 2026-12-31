@@ -1,0 +1,773 @@
+/// Block diagrams: model and parser.
+namespace block
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Rect, Rounded, Stadium, Subproc, Cyl, Circle, DoubleCircle, Odd, Diamond, Hexagon, LeanR, LeanL, TrapB, TrapT, Arrow }
+
+@derive(Copy, Eq, Show)
+pub enum Marker { None, Arrow, Circle, Cross }
+
+pub struct Block {
+    pub id: str,
+    pub label: str = "",
+    pub has_label: bool = false,
+    pub shape: Shape = .Rect,
+    pub arrow_dirs: str = "",
+    pub span: u64 = 1,
+    pub space: bool = false,
+    pub composite: bool = false,
+    pub parent: Option<u64> = .None,
+    pub children: Vec<u64> = [],
+    pub columns: u64 = 0,
+    pub classes: Vec<str> = [],
+    pub line: u64 = 1,
+}
+
+pub struct Edge {
+    pub from_id: str,
+    pub to_id: str,
+    pub label: str = "",
+    pub start: Marker = .None,
+    pub end: Marker = .None,
+    pub thick: bool = false,
+    pub dotted: bool = false,
+    pub invisible: bool = false,
+    pub line: u64 = 1,
+}
+
+pub struct Model {
+    pub title: Option<str> = .None,
+    pub columns: u64 = 0,
+    pub blocks: Vec<Block> = [],
+    pub root_children: Vec<u64> = [],
+    pub edges: Vec<Edge> = [],
+    pub class_defs: Map<str, flowchart.Style>,
+    pub styles: Map<str, flowchart.Style>,
+    pub link_styles: Map<u64, flowchart.Style>,
+    pub edge_default: flowchart.Style = flowchart.Style {},
+    pub class_assign: Vec<(str, str)> = [],
+}
+
+pub struct Builder {
+    pub model: Model,
+    pub block_at: Map<str, u64>,
+    pub stack: Vec<u64>,
+    pub gen: u64,
+    pub style_decls: u64,
+    pub style_copies: u64,
+}
+
+priv fn make_builder(title: Option<str>) -> Builder {
+    Builder {
+        model: Model { title: title.clone(), class_defs: Map.new(), styles: Map.new(), link_styles: Map.new() },
+        block_at: Map.new(),
+        stack: [],
+        gen: 0,
+        style_decls: 0,
+        style_copies: 0,
+    }
+}
+
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s.trim()) }
+
+priv fn is_ws(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+priv fn skip_ws(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && is_ws(s.byte(i)) { i += 1 }
+    i
+}
+
+/// Cuts an inline `%%` comment outside quotes.
+priv fn strip_comment(raw: str) -> str {
+    let n = raw.len()
+    let i: u64 = 0
+    let q: u8 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if q != 0 {
+            if b == 92 && i + 1 < n { i += 2; continue }
+            if b == q { q = 0 }
+            i += 1
+            continue
+        }
+        if b == 34 || b == 39 { q = b; i += 1; continue }
+        if b == 37 && i + 1 < n && raw.byte(i + 1) == 37 { return raw[0..i].trim().clone() }
+        i += 1
+    }
+    raw.trim().clone()
+}
+
+priv fn first_token(s: str) -> str {
+    let t = s.trim().clone()
+    let i: u64 = 0
+    while i < t.len() && !is_ws(t.byte(i)) { i += 1 }
+    t[0..i].clone()
+}
+
+priv fn rest_after_token(s: str) -> str {
+    let t = s.trim().clone()
+    let i: u64 = 0
+    while i < t.len() && !is_ws(t.byte(i)) { i += 1 }
+    t[i..t.len()].trim().clone()
+}
+
+priv fn split_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let t = part.trim().clone()
+        if !t.is_empty() { out.push(move t) }
+    }
+    out
+}
+
+priv fn split_classes(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    let q: u8 = 0
+    while i <= n {
+        if i < n {
+            let b = raw.byte(i)
+            if q != 0 {
+                if b == 92 && i + 1 < n { i += 2; continue }
+                if b == q { q = 0 }
+                i += 1
+                continue
+            }
+            if b == 34 || b == 39 { q = b; i += 1; continue }
+        }
+        let at_end = i == n
+        let sep = at_end || raw.byte(i) == 44 || raw.byte(i) == 32 || raw.byte(i) == 9
+        if sep {
+            let part = raw[start..i].trim().clone()
+            if !part.is_empty() { out.push(move part) }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn count_decls(raw: str) -> u64 {
+    let n: u64 = 1
+    for c in raw.chars() { let u: u32 = c; if u == 44 || u == 59 { n += 1 } }
+    n
+}
+
+priv fn add_decls(mut b: Builder, raw: str) fails { scene.Error } {
+    b.style_decls += count_decls(raw)
+    if b.style_decls > 4096 { fail .Limit { what: "style declarations", max: 4096 } }
+}
+
+priv fn parse_style_stmt(mut b: Builder, rest: str) fails { scene.Error } {
+    let target = first_token(rest)
+    let decls = rest_after_token(rest)
+    if target.is_empty() || decls.is_empty() { return }
+    add_decls(mut b, decls)?
+    let st = flowchart.parse_decls(decls)
+    for id in split_list(target) {
+        let base = b.model.styles.lookup(id.clone()) ?? flowchart.Style {}
+        let merged = flowchart.merge_style(base, st)
+        b.model.styles.insert(id.clone(), merged)
+    }
+}
+
+priv fn parse_classdef_stmt(mut b: Builder, rest: str) fails { scene.Error } {
+    let names_raw = first_token(rest)
+    let decls = rest_after_token(rest)
+    if names_raw.is_empty() || decls.is_empty() { return }
+    add_decls(mut b, decls)?
+    let st = flowchart.parse_decls(decls)
+    for name in split_list(names_raw) {
+        let base = b.model.class_defs.lookup(name.clone()) ?? flowchart.Style {}
+        let merged = flowchart.merge_style(base, st)
+        b.model.class_defs.insert(name.clone(), merged)
+    }
+}
+
+priv fn parse_class_stmt(mut b: Builder, rest: str) fails { scene.Error } {
+    let text = rest.trim().clone()
+    let n = text.len()
+    let mut_i: u64 = 0
+    let ids: Vec<str> = Vec.new()
+    let classes_raw = ""
+    while mut_i < n {
+        while mut_i < n && is_ws(text.byte(mut_i)) { mut_i += 1 }
+        if mut_i >= n { break }
+        let tok = ""
+        if text.byte(mut_i) == 34 || text.byte(mut_i) == 39 {
+            let q = text.byte(mut_i)
+            mut_i += 1
+            let st = mut_i
+            while mut_i < n && text.byte(mut_i) != q { mut_i += 1 }
+            tok = text[st..mut_i].clone()
+            if mut_i < n { mut_i += 1 }
+        } else {
+            let st = mut_i
+            while mut_i < n {
+                let c = text.byte(mut_i)
+                if is_ws(c) || c == 44 { break }
+                mut_i += 1
+            }
+            tok = text[st..mut_i].clone()
+        }
+        while mut_i < n && is_ws(text.byte(mut_i)) { mut_i += 1 }
+        if mut_i < n && text.byte(mut_i) == 44 {
+            if !tok.is_empty() { ids.push(tok) }
+            mut_i += 1
+            continue
+        }
+        if !tok.is_empty() { ids.push(tok) }
+        classes_raw = text[mut_i..n].trim().clone()
+        break
+    }
+    if ids.len() == 0 || classes_raw.is_empty() { return }
+    let classes = split_classes(classes_raw)
+    for id in ids {
+        for cl in classes {
+            b.style_copies += 1
+            if b.style_copies > 8192 { fail .Limit { what: "style copies", max: 8192 } }
+            b.model.class_assign.push((id.clone(), cl.clone()))
+        }
+    }
+}
+
+priv fn parse_linkstyle_stmt(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let selector = first_token(rest)
+    let decls = rest_after_token(rest)
+    if selector.is_empty() || decls.is_empty() { fail .Syntax { line, message: "linkStyle needs an index and declarations." } }
+    add_decls(mut b, decls)?
+    let st = flowchart.parse_decls(decls)
+    if lower(selector) == "default" {
+        b.model.edge_default = flowchart.merge_style(b.model.edge_default, st)
+        return
+    }
+    for part in selector.replace(",", " ").split(" ") {
+        let t = part.trim().clone()
+        if t.is_empty() { continue }
+        let idx = std.num.parse_u64(t) ?? std.u64.MAX
+        if idx == std.u64.MAX { continue }
+        let base = b.model.link_styles.lookup(idx) ?? flowchart.Style {}
+        b.model.link_styles.insert(idx, flowchart.merge_style(base, st))
+    }
+}
+
+priv fn generated_id(mut b: Builder) -> str {
+    let id = "id-${b.gen}"
+    b.gen += 1
+    id
+}
+
+priv fn attach(mut b: Builder, idx: u64) {
+    if b.stack.is_empty() {
+        b.model.root_children.push(idx)
+    } else {
+        let p = b.stack[b.stack.len() - 1]
+        b.model.blocks[p].children.push(idx)
+    }
+}
+
+priv fn ensure_block(mut b: Builder, id: str, line: u64, max_nodes: u64) -> u64 fails { scene.Error } {
+    if b.block_at.lookup(id.clone()) is .Some(i) { return i }
+    if b.model.blocks.len() >= max_nodes { fail .Limit { what: "blocks", max: max_nodes } }
+    let parent: Option<u64> = if b.stack.is_empty() { .None } else { .Some(b.stack[b.stack.len() - 1]) }
+    let idx = b.model.blocks.len()
+    b.model.blocks.push(Block { id: id.clone(), parent, line })
+    b.block_at.insert(id.clone(), idx)
+    attach(mut b, idx)
+    idx
+}
+
+priv fn make_space(mut b: Builder, span: u64, line: u64, max_nodes: u64) fails { scene.Error } {
+    if b.model.blocks.len() >= max_nodes { fail .Limit { what: "blocks", max: max_nodes } }
+    let id = generated_id(mut b)
+    let parent: Option<u64> = if b.stack.is_empty() { .None } else { .Some(b.stack[b.stack.len() - 1]) }
+    let idx = b.model.blocks.len()
+    b.model.blocks.push(Block { id: id.clone(), span: if span == 0 { 1 } else { span }, space: true, parent, line })
+    b.block_at.insert(id.clone(), idx)
+    attach(mut b, idx)
+}
+
+priv fn read_quoted(s: str, at: u64, line: u64) -> (str, u64) fails { scene.Error } {
+    if at >= s.len() || s.byte(at) != 34 { fail .Syntax { line, message: "Expected a quoted label." } }
+    let n = s.len()
+    let out = ""
+    let i = at + 1
+    while i < n {
+        let b = s.byte(i)
+        if b == 92 && i + 1 < n {
+            let d = s.byte(i + 1)
+            if d == 34 || d == 92 {
+                out.push(s[i + 1..i + 2].clone())
+                i += 2
+                continue
+            }
+            if d == 110 { out.push("\n"); i += 2; continue }
+        }
+        if b == 34 { return (out, i + 1) }
+        let cluster = std.text.cluster_at(s, i)
+        let end = std.num.max(cluster.end, i + 1)
+        out.push(s[i..end].clone())
+        i = end
+    }
+    fail .Syntax { line, message: "This label quote is never closed." }
+}
+
+priv fn expect_at(s: str, at: u64, pat: str, line: u64) -> u64 fails { scene.Error } {
+    if at + pat.len() > s.len() {
+        fail .Syntax { line, message: "Expected $pat in this block shape." }
+    }
+    for k in 0..pat.len() {
+        if s.byte(at + k) != pat.byte(k) {
+            fail .Syntax { line, message: "Expected $pat in this block shape." }
+        }
+    }
+    at + pat.len()
+}
+
+/// Parses one block shape suffix at `at` (which points at an opener).
+priv fn parse_shape(mut b: Builder, line: str, at: u64, line_no: u64) -> (Shape, str, str, u64) fails { scene.Error } {
+    let _ = b
+    let n = line.len()
+    let label = ""
+    let dirs = ""
+    if at >= n { fail .Syntax { line: line_no, message: "Expected a block shape." } }
+    if line.byte(at) == 60 && at + 1 < n && line.byte(at + 1) == 91 {
+        // Block arrow: <["label"]>(dirs)
+        let p = expect_at(line, at, "<[", line_no)?
+        let q = read_quoted(line, skip_ws(line, p), line_no)?
+        label = q.0
+        let p2 = expect_at(line, skip_ws(line, q.1), "]>", line_no)?
+        let p3 = expect_at(line, skip_ws(line, p2), "(", line_no)?
+        let close = line.find_from(")", p3) catch { NotFound => fail .Syntax { line: line_no, message: "The arrow direction list is never closed." } }
+        let inner = line[p3..close].trim().clone()
+        if inner.is_empty() { fail .Syntax { line: line_no, message: "A block arrow needs a direction." } }
+        // Normalize the direction list and reject unknown words.
+        let parts: Vec<str> = []
+        for part in inner.replace(",", " ").split(" ") {
+            let t = lower(part)
+            if t.is_empty() { continue }
+            if t != "right" && t != "left" && t != "up" && t != "down" && t != "x" && t != "y" {
+                fail .Syntax { line: line_no, message: "Unknown arrow direction: $t" }
+            }
+            parts.push(t)
+        }
+        dirs = std.text.join(parts, ",")
+        return (Shape.Arrow, label, dirs, close + 1)
+    }
+    if line.byte(at) == 62 {
+        // Odd shape: >"label"]
+        let oa = at + 1
+        let q = read_quoted(line, skip_ws(line, oa), line_no)?
+        label = q.0
+        let end = expect_at(line, skip_ws(line, q.1), "]", line_no)?
+        return (Shape.Odd, label, dirs, end)
+    }
+    if line.byte(at) == 40 {
+        if at + 2 < n && line.byte(at + 1) == 40 && line.byte(at + 2) == 40 {
+            // ((("..."))): double circle
+            let p = expect_at(line, at, "(((", line_no)?
+            let q = read_quoted(line, skip_ws(line, p), line_no)?
+            let p2 = expect_at(line, skip_ws(line, q.1), ")))", line_no)?
+            return (Shape.DoubleCircle, q.0, dirs, p2)
+        }
+        if at + 1 < n && line.byte(at + 1) == 40 {
+            let p = expect_at(line, at, "((", line_no)?
+            let q = read_quoted(line, skip_ws(line, p), line_no)?
+            let p2 = expect_at(line, skip_ws(line, q.1), "))", line_no)?
+            return (Shape.Circle, q.0, dirs, p2)
+        }
+        if at + 1 < n && line.byte(at + 1) == 91 {
+            // (["..."]): stadium
+            let p = expect_at(line, at, "([", line_no)?
+            let q = read_quoted(line, skip_ws(line, p), line_no)?
+            let p2 = expect_at(line, skip_ws(line, q.1), "])", line_no)?
+            return (Shape.Stadium, q.0, dirs, p2)
+        }
+        let p = expect_at(line, at, "(", line_no)?
+        let q = read_quoted(line, skip_ws(line, p), line_no)?
+        let p2 = expect_at(line, skip_ws(line, q.1), ")", line_no)?
+        return (Shape.Rounded, q.0, dirs, p2)
+    }
+    if line.byte(at) == 123 {
+        if at + 1 < n && line.byte(at + 1) == 123 {
+            let p = expect_at(line, at, "{{", line_no)?
+            let q = read_quoted(line, skip_ws(line, p), line_no)?
+            let p2 = expect_at(line, skip_ws(line, q.1), "}}", line_no)?
+            return (Shape.Hexagon, q.0, dirs, p2)
+        }
+        let p = expect_at(line, at, "{", line_no)?
+        let q = read_quoted(line, skip_ws(line, p), line_no)?
+        let p2 = expect_at(line, skip_ws(line, q.1), "}", line_no)?
+        return (Shape.Diamond, q.0, dirs, p2)
+    }
+    if line.byte(at) == 91 {
+        if at + 2 < n && line.byte(at + 1) == 91 {
+            let p = expect_at(line, at, "[[", line_no)?
+            let q = read_quoted(line, skip_ws(line, p), line_no)?
+            let p2 = expect_at(line, skip_ws(line, q.1), "]]", line_no)?
+            return (Shape.Subproc, q.0, dirs, p2)
+        }
+        if at + 1 < n && line.byte(at + 1) == 40 {
+            let p = expect_at(line, at, "[(", line_no)?
+            let q = read_quoted(line, skip_ws(line, p), line_no)?
+            let p2 = expect_at(line, skip_ws(line, q.1), ")]", line_no)?
+            return (Shape.Cyl, q.0, dirs, p2)
+        }
+        if at + 1 < n && (line.byte(at + 1) == 47 || line.byte(at + 1) == 92) {
+            let open = line.byte(at + 1)
+            let q = read_quoted(line, skip_ws(line, at + 2), line_no)?
+            let p2 = skip_ws(line, q.1)
+            if p2 + 1 >= n { fail .Syntax { line: line_no, message: "The block shape is never closed." } }
+            let close = line.byte(p2)
+            if close != 47 && close != 92 { fail .Syntax { line: line_no, message: "The block shape is never closed." } }
+            let after = expect_at(line, p2 + 1, "]", line_no)?
+            let shape = if open == 47 && close == 47 { Shape.LeanR }
+                else if open == 92 && close == 92 { Shape.LeanL }
+                else if open == 47 && close == 92 { Shape.TrapB }
+                else { Shape.TrapT }
+            return (shape, q.0, dirs, after)
+        }
+        let p = expect_at(line, at, "[", line_no)?
+        let q = read_quoted(line, skip_ws(line, p), line_no)?
+        let p2 = expect_at(line, skip_ws(line, q.1), "]", line_no)?
+        return (Shape.Rect, q.0, dirs, p2)
+    }
+    fail .Syntax { line: line_no, message: "Unrecognized block shape." }
+}
+
+priv fn parse_ident(line: str, at: u64) -> (str, u64) {
+    let i = skip_ws(line, at)
+    let start = i
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        let stop = is_ws(b) || b == 40 || b == 91 || b == 123 || b == 60 || b == 62
+            || b == 58 || b == 59 || b == 44 || b == 34 || b == 39
+            || b == 45 || b == 61 || b == 46 || b == 126
+        if stop { break }
+        let cluster = std.text.cluster_at(line, i)
+        i = std.num.max(cluster.end, i + 1)
+    }
+    (line[start..i].clone(), i)
+}
+
+priv fn parse_span_suffix(line: str, at: u64, line_no: u64, max_span: u64) -> (u64, u64) fails { scene.Error } {
+    if at >= line.len() || line.byte(at) != 58 { return (1, at) }
+    let i = at + 1
+    let start = i
+    while i < line.len() {
+        let b = line.byte(i)
+        if b < 48 || b > 57 { break }
+        i += 1
+    }
+    if i == start { fail .Syntax { line: line_no, message: "Expected a span number after :." } }
+    let n = std.num.parse_u64(line[start..i].clone()) catch { std.Overflow { .. } => fail .Limit { what: "block span", max: max_span }, std.Malformed { .. } => fail .Syntax { line: line_no, message: "A span must be a number." } }
+    if n > max_span { fail .Limit { what: "block span", max: max_span } }
+    return (if n == 0 { 1 } else { n }, i)
+}
+
+priv fn parse_inline_classes(line: str, at: u64) -> (Vec<str>, u64) {
+    if at + 2 < line.len() && line.byte(at) == 58 && line.byte(at + 1) == 58 && line.byte(at + 2) == 58 {
+        let i = at + 3
+        let start = i
+        while i < line.len() {
+            let b = line.byte(i)
+            if is_ws(b) || b == 59 || b == 44 { break }
+            i += 1
+        }
+        return (split_list(line[start..i].clone().replace(",", ",")), i)
+    }
+    ([], at)
+}
+
+priv fn parse_item(mut b: Builder, line: str, at: u64, line_no: u64, max_nodes: u64, max_span: u64) -> (u64, u64) fails { scene.Error } {
+    let p = parse_ident(line, at)
+    let id = p.0
+    if id.is_empty() { fail .Syntax { line: line_no, message: "Expected a block id." } }
+    if lower(id) == "default" { fail .Syntax { line: line_no, message: "default is not a valid block id." } }
+    let idx = ensure_block(mut b, id, line_no, max_nodes)?
+    let mut_at = p.1
+    let mut_loop = true
+    while mut_loop {
+        mut_loop = false
+        if mut_at < line.len() && line.byte(mut_at) == 58 && !(mut_at + 2 < line.len() && line.byte(mut_at + 1) == 58) {
+            let sp = parse_span_suffix(line, mut_at, line_no, max_span)?
+            b.model.blocks[idx].span = sp.0
+            mut_at = sp.1
+            mut_loop = true
+            continue
+        }
+        if mut_at < line.len() && line.byte(mut_at) == 58 && mut_at + 2 < line.len() && line.byte(mut_at + 1) == 58 {
+            let cl = parse_inline_classes(line, mut_at)
+            for c in cl.0 { b.model.blocks[idx].classes.push(c.clone()) }
+            mut_at = cl.1
+            continue
+        }
+        if mut_at < line.len() {
+            let b0 = line.byte(mut_at)
+            if b0 == 40 || b0 == 91 || b0 == 123 || b0 == 62 || (b0 == 60 && mut_at + 1 < line.len() && line.byte(mut_at + 1) == 91) {
+                let sh = parse_shape(mut b, line, mut_at, line_no)?
+                b.model.blocks[idx].shape = sh.0
+                b.model.blocks[idx].label = sh.1
+                b.model.blocks[idx].has_label = true
+                b.model.blocks[idx].arrow_dirs = sh.2
+                mut_at = sh.3
+                mut_loop = true
+                continue
+            }
+        }
+    }
+    (idx, mut_at)
+}
+
+priv fn arrow_start_ahead(line: str, at: u64) -> bool {
+    if at >= line.len() { return false }
+    let b = line.byte(at)
+    if b == 45 || b == 61 || b == 46 || b == 126 || b == 60 { return true }
+    if b == 111 || b == 120 {
+        if at + 1 < line.len() {
+            let c = line.byte(at + 1)
+            if c == 45 || c == 61 || c == 46 || c == 126 { return true }
+        }
+    }
+    false
+}
+
+priv fn parse_arrow(line: str, at: u64, line_no: u64) -> (str, Marker, Marker, bool, bool, bool, u64) fails { scene.Error } {
+    // Returns label, start marker, end marker, thick, dotted, invisible, next position.
+    let n = line.len()
+    let mut_i = skip_ws(line, at)
+    let start = Marker.None
+    if mut_i < n && line.byte(mut_i) == 60 {
+        start = .Arrow
+        mut_i += 1
+    } else if mut_i < n && line.byte(mut_i) == 111 && mut_i + 1 < n && is_line_char(line.byte(mut_i + 1)) {
+        start = .Circle
+        mut_i += 1
+    } else if mut_i < n && line.byte(mut_i) == 120 && mut_i + 1 < n && is_line_char(line.byte(mut_i + 1)) {
+        start = .Cross
+        mut_i += 1
+    }
+    let mut_line = 0u64
+    let mut_thick = false
+    let mut_dotted = false
+    let mut_invisible = false
+    while mut_i < n && is_line_char(line.byte(mut_i)) {
+        let c = line.byte(mut_i)
+        if c == 61 { mut_thick = true }
+        if c == 46 { mut_dotted = true }
+        if c == 126 { mut_invisible = true }
+        mut_line += 1
+        mut_i += 1
+    }
+    mut_i = skip_ws(line, mut_i)
+    let label = ""
+    if mut_i < n && line.byte(mut_i) == 34 {
+        let q = read_quoted(line, mut_i, line_no)?
+        label = q.0
+        mut_i = skip_ws(line, q.1)
+        while mut_i < n && is_line_char(line.byte(mut_i)) {
+            let c = line.byte(mut_i)
+            if c == 61 { mut_thick = true }
+            if c == 46 { mut_dotted = true }
+            if c == 126 { mut_invisible = true }
+            mut_line += 1
+            mut_i += 1
+        }
+        mut_i = skip_ws(line, mut_i)
+    }
+    if mut_line < 2 { fail .Syntax { line: line_no, message: "An edge needs at least two line characters." } }
+    let end = Marker.None
+    if mut_i < n {
+        let c = line.byte(mut_i)
+        if c == 62 { end = .Arrow; mut_i += 1 }
+        else if c == 111 { end = .Circle; mut_i += 1 }
+        else if c == 120 { end = .Cross; mut_i += 1 }
+    }
+    (label, start, end, mut_thick, mut_dotted, mut_invisible, mut_i)
+}
+
+priv fn is_line_char(b: u8) -> bool {
+    b == 45 || b == 61 || b == 46 || b == 126
+}
+
+priv fn parse_composite_header(mut b: Builder, line: str, at: u64, line_no: u64, max_nodes: u64, max_span: u64) fails { scene.Error } {
+    let mut_i = skip_ws(line, at) + 5 // past "block"
+    let mut_id = ""
+    let mut_span: u64 = 1
+    let mut_label = ""
+    let mut_has_label = false
+    let mut_classes: Vec<str> = []
+    let mut_loop = true
+    while mut_loop {
+        mut_loop = false
+        mut_i = skip_ws(line, mut_i)
+        if mut_i >= line.len() { break }
+        let c = line.byte(mut_i)
+        if c == 58 {
+            if mut_i + 2 < line.len() && line.byte(mut_i + 1) == 58 && line.byte(mut_i + 2) == 58 {
+                let cl = parse_inline_classes(line, mut_i)
+                for k in cl.0 { mut_classes.push(k.clone()) }
+                mut_i = cl.1
+                mut_loop = true
+                continue
+            }
+            let start = mut_i + 1
+            let mut_end = start
+            while mut_end < line.len() {
+                let d = line.byte(mut_end)
+                if d == 58 || d == 91 || is_ws(d) { break }
+                mut_end += 1
+            }
+            if mut_end == start { fail .Syntax { line: line_no, message: "Expected a composite id or span after :." } }
+            let piece = line[start..mut_end].trim().clone()
+            let digits = !piece.is_empty()
+            for k in 0..piece.len() { let d = piece.byte(k); if d < 48 || d > 57 { digits = false } }
+            if digits && !piece.is_empty() {
+                let n = std.num.parse_u64(piece) catch { std.Overflow { .. } => fail .Limit { what: "block span", max: max_span }, std.Malformed { .. } => fail .Syntax { line: line_no, message: "A span must be a number." } }
+                if n > max_span { fail .Limit { what: "block span", max: max_span } }
+                mut_span = if n == 0 { 1 } else { n }
+            } else if mut_id.is_empty() {
+                mut_id = piece
+            } else {
+                fail .Syntax { line: line_no, message: "Unexpected text after the composite header." }
+            }
+            mut_i = mut_end
+            mut_loop = true
+            continue
+        }
+        if c == 91 {
+            let sh = parse_shape(mut b, line, mut_i, line_no)?
+            mut_label = sh.1
+            mut_has_label = true
+            mut_i = sh.3
+            mut_loop = true
+            continue
+        }
+        fail .Syntax { line: line_no, message: "Unexpected text after the composite header." }
+    }
+    if mut_id.is_empty() { mut_id = generated_id(mut b) }
+    let idx = ensure_block(mut b, mut_id, line_no, max_nodes)?
+    if b.model.blocks[idx].composite { fail .Syntax { line: line_no, message: "A composite block cannot be opened twice." } }
+    b.model.blocks[idx].composite = true
+    b.model.blocks[idx].span = mut_span
+    if mut_has_label {
+        b.model.blocks[idx].label = mut_label
+        b.model.blocks[idx].has_label = true
+    }
+    for c in mut_classes { b.model.blocks[idx].classes.push(c.clone()) }
+    if b.stack.len() >= 128 { fail .Limit { what: "nested blocks", max: 128 } }
+    b.stack.push(idx)
+}
+
+priv fn set_columns(mut b: Builder, rest: str, line: u64, max_cols: u64) fails { scene.Error } {
+    let v = rest.trim().clone()
+    let n: u64 = 0
+    if lower(v) == "auto" {
+        n = 0
+    } else {
+        n = std.num.parse_u64(v) catch { std.Malformed { .. } => fail .Syntax { line, message: "columns needs a number or auto." }, std.Overflow { .. } => fail .Limit { what: "columns", max: max_cols } }
+        if n == 0 { fail .Syntax { line, message: "Columns must be an integer !== 0." } }
+        if n > max_cols { fail .Limit { what: "columns", max: max_cols } }
+    }
+    if b.stack.is_empty() { b.model.columns = n } else {
+        let p = b.stack[b.stack.len() - 1]
+        b.model.blocks[p].columns = n
+    }
+}
+
+priv fn word_end(line: str, at: u64) -> u64 {
+    let i = at
+    while i < line.len() && !is_ws(line.byte(i)) && line.byte(i) != 58 && line.byte(i) != 44 && line.byte(i) != 59 { i += 1 }
+    i
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let low = lower(src.header)
+    if low != "block" && low != "block-beta" { fail .Unsupported { header: src.header.clone() } }
+    let b = make_builder(src.title)
+    let head_rest = src.lines[0].text.clone()["block".len()..src.lines[0].text.len()].trim().clone()
+    let head_rest = if low == "block-beta" { src.lines[0].text.clone()["block-beta".len()..src.lines[0].text.len()].trim().clone() } else { head_rest }
+    if !head_rest.is_empty() { fail .Syntax { line: src.lines[0].at, message: "Unexpected text after the block header: $head_rest" } }
+    let max_nodes = std.num.min(options.max_nodes, 5000)
+    let max_edges = std.num.min(options.max_edges, 10000)
+    let mut_li = 1
+    while mut_li < src.lines.len() {
+        let ln = src.lines[mut_li]
+        mut_li += 1
+        let text = strip_comment(ln.text)
+        if text.is_empty() { continue }
+        let mut_i: u64 = 0
+        let n = text.len()
+        while mut_i < n {
+            mut_i = skip_ws(text, mut_i)
+            if mut_i >= n { break }
+            let w_end = word_end(text, mut_i)
+            let word = text[mut_i..w_end].clone()
+            let wlow = lower(word)
+            if wlow == "end" {
+                if b.stack.is_empty() { fail .Syntax { line: ln.at, message: "end has no composite block to close." } }
+                let _ = b.stack.pop() ?? 0
+                mut_i = w_end
+                continue
+            }
+            if wlow == "columns" {
+                set_columns(mut b, text[w_end..n].trim().clone(), ln.at, 4096)?
+                mut_i = n
+                break
+            }
+            if wlow == "style" || wlow == "classdef" || wlow == "class" || wlow == "linkstyle" {
+                let rest = text[w_end..n].trim().clone()
+                if wlow == "style" { parse_style_stmt(mut b, rest)? }
+                else if wlow == "classdef" { parse_classdef_stmt(mut b, rest)? }
+                else if wlow == "class" { parse_class_stmt(mut b, rest)? }
+                else { parse_linkstyle_stmt(mut b, rest, ln.at)? }
+                mut_i = n
+                break
+            }
+            if wlow == "space" {
+                let mut_at = w_end
+                let sp: u64 = 1
+                if mut_at < n && text.byte(mut_at) == 58 {
+                    let s = parse_span_suffix(text, mut_at, ln.at, 4096)?
+                    sp = s.0
+                    mut_at = s.1
+                }
+                make_space(mut b, sp, ln.at, max_nodes)?
+                mut_i = mut_at
+                continue
+            }
+            if wlow == "block" && (w_end >= n || text.byte(w_end) == 58 || text.byte(w_end) == 91 || is_ws(text.byte(w_end))) {
+                // Only treat as composite when at a token boundary (the word reader already stops at : [ whitespace).
+                parse_composite_header(mut b, text, mut_i, ln.at, max_nodes, 4096)?
+                mut_i = n
+                break
+            }
+            // Parse content: blocks and edge chains.
+            let item = parse_item(mut b, text, mut_i, ln.at, max_nodes, 4096)?
+            mut_i = item.1
+            let mut_cur = item.0
+            while true {
+                let a = skip_ws(text, mut_i)
+                if !arrow_start_ahead(text, a) { break }
+                let ar = parse_arrow(text, a, ln.at)?
+                mut_i = ar.6
+                let next = parse_item(mut b, text, mut_i, ln.at, max_nodes, 4096)?
+                mut_i = next.1
+                if b.model.edges.len() >= max_edges { fail .Limit { what: "edges", max: max_edges } }
+                b.model.edges.push(Edge {
+                    from_id: b.model.blocks[mut_cur].id.clone(),
+                    to_id: b.model.blocks[next.0].id.clone(),
+                    label: ar.0, start: ar.1, end: ar.2, thick: ar.3, dotted: ar.4, invisible: ar.5, line: ln.at,
+                })
+                mut_cur = next.0
+            }
+        }
+    }
+    if !b.stack.is_empty() { fail .Syntax { line: src.lines[src.lines.len() - 1].at, message: "A composite block is missing its end." } }
+    if b.model.blocks.len() == 0 { fail .Syntax { line: src.lines[0].at, message: "A block diagram needs at least one block." } }
+    b.model
+}

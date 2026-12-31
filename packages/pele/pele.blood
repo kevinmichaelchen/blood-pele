@@ -31,6 +31,10 @@ pub fn layout<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scen
         "swimlane-beta" => swimlane.draw(swimlane.parse(src, options)?, src, options, m)?,
         "usecase-beta" => usecase.draw(usecase.parse(src, options)?, src, options, m)?,
         "agentflow-beta" => agentflow.draw(agentflow.parse(src, options)?, src, options, m)?,
+        "requirement" | "requirementDiagram" => requirement.draw(requirement.parse(src, options)?, src, options, m)?,
+        "architecture-beta" => architecture.draw(architecture.parse(src, options)?, src, options, m),
+        "block" | "block-beta" => block.draw(block.parse(src, options)?, src, options, m),
+        "C4Context" | "C4Container" | "C4Component" | "C4Dynamic" | "C4Deployment" => c4.draw(c4.parse(src, options)?, src, options, m)?,
         // Mermaid reads the names below in any mix of upper and lower case.
         other => match std.text.ascii_lower_str(other) {
             "ishikawa" | "ishikawa-beta" => ishikawa.draw(ishikawa.parse(src, options)?, src, options, m),

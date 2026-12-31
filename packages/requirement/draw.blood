@@ -1,0 +1,528 @@
+/// Requirement diagram measuring, layout and drawing.
+namespace requirement
+
+priv const PAD_X: f64 = 14.0
+priv const PAD_Y: f64 = 10.0
+priv const ROW_GAP: f64 = 4.0
+priv const LABEL_GAP: f64 = 12.0
+priv const FIELD_WRAP: f64 = 280.0
+priv const EDGE_WRAP: f64 = 180.0
+priv const MIN_WIDTH: f64 = 96.0
+priv const NODE_SEP: f64 = 56.0
+priv const RANK_SEP: f64 = 64.0
+priv const HEAD_TRIM: f64 = 16.0
+priv const ARROW_TRIM: f64 = 9.0
+
+@derive(Copy)
+pub struct Conf {
+    pub base: f64,
+    pub small: f64,
+    pub tiny: f64,
+    pub pad: f64,
+    pub field_wrap: f64,
+    pub edge_wrap: f64,
+    pub node_gap: f64,
+    pub rank_gap: f64,
+}
+
+priv fn make_conf(options: scene.Options, tight: bool) -> Conf {
+    let base = if std.f64.is_finite(options.font_size) && options.font_size >= 4.0 { options.font_size } else { 16.0 }
+    let pad = if std.f64.is_finite(options.padding) && options.padding >= 0.0 { options.padding } else { 8.0 }
+    let wrap = if tight { 140.0 } else { FIELD_WRAP }
+    let ewrap = if tight { 90.0 } else { EDGE_WRAP }
+    let sep = if tight { 0.65 } else { 1.0 }
+    Conf {
+        base,
+        small: std.f64.round(base * 0.875),
+        tiny: std.f64.round(base * 0.8),
+        pad,
+        field_wrap: wrap,
+        edge_wrap: ewrap,
+        node_gap: NODE_SEP * sep,
+        rank_gap: RANK_SEP * sep,
+    }
+}
+
+priv fn graph_dir(d: Dir) -> graph.Direction {
+    match d {
+        .Tb => .Down,
+        .Bt => .Up,
+        .Lr => .Right,
+        .Rl => .Left,
+    }
+}
+
+pub struct FieldView {
+    pub label: scene.Label,
+    pub value: scene.Label,
+}
+
+pub struct NodeView {
+    pub style: flowchart.Style,
+    pub stereotype: scene.Label,
+    pub name: scene.Label,
+    pub fields: Vec<FieldView>,
+    pub w: f64,
+    pub h: f64,
+    pub head_h: f64,
+    pub key_w: f64,
+    pub row_heights: Vec<f64>,
+    pub small: f64,
+}
+
+pub struct EdgeView {
+    pub from_node: u64,
+    pub to_node: u64,
+    pub from_id: str,
+    pub to_id: str,
+    pub edge_id: str,
+    pub kind: RelKind,
+    pub label: scene.Label,
+    pub dash: scene.Dash,
+}
+
+@derive(Copy)
+pub struct Bounds { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64 }
+
+pub struct EdgeGeom {
+    pub valid: bool,
+    pub segs: Vec<scene.Seg>,
+    pub kind: RelKind,
+    pub start_tip: flowchart.P,
+    pub end_tip: flowchart.P,
+    pub start_out: flowchart.P,
+    pub end_out: flowchart.P,
+}
+
+pub struct Built {
+    pub width: f64,
+    pub height: f64,
+    pub title_name: Option<str>,
+    pub descr: Option<str>,
+    pub views: Vec<NodeView>,
+    pub layout: graph.Layout,
+    pub ox: f64,
+    pub oy: f64,
+    pub edges: Vec<EdgeView>,
+    pub edge_geoms: Vec<EdgeGeom>,
+    pub title_label: scene.Label,
+    pub pad: f64,
+}
+
+priv fn join_classes(v: Vec<str>) -> str {
+    let out = ""
+    for i in 0..v.len() {
+        if i > 0 { out.push(" ") }
+        out.push(v[i].clone())
+    }
+    out
+}
+
+priv fn kind_name(k: Kind) -> str {
+    match k {
+        .Requirement => "Requirement",
+        .Functional => "Functional Requirement",
+        .Interface => "Interface Requirement",
+        .Performance => "Performance Requirement",
+        .Physical => "Physical Requirement",
+        .DesignConstraint => "Design Constraint",
+    }
+}
+
+priv fn rel_name(k: RelKind) -> str {
+    match k {
+        .Contains => "contains",
+        .Copies => "copies",
+        .Derives => "derives",
+        .Satisfies => "satisfies",
+        .Verifies => "verifies",
+        .Refines => "refines",
+        .Traces => "traces",
+    }
+}
+
+priv fn resolve_style(model: Model, id: str, classes: Vec<str>) -> flowchart.Style {
+    let st = flowchart.Style {}
+    if model.class_defs.lookup("default") is .Some(def) { st = flowchart.merge_style(st, def) }
+    for name in classes {
+        if model.class_defs.lookup(name) is .Some(def) { st = flowchart.merge_style(st, def) }
+    }
+    for pair in model.class_assign {
+        if pair.0 == id {
+            if model.class_defs.lookup(pair.1) is .Some(def) { st = flowchart.merge_style(st, def) }
+        }
+    }
+    if model.styles.lookup(id) is .Some(direct) { st = flowchart.merge_style(st, direct) }
+    st
+}
+
+priv fn measure_node<M: scene.Measure>(
+    id: str,
+    classes: Vec<str>,
+    req_kind: Option<Kind>,
+    rows: Vec<(str, str)>,
+    model: Model,
+    conf: Conf,
+    m: M,
+) -> NodeView {
+    let st = resolve_style(model, id, classes)
+    let size = if st.font_size is .Some(v) && std.f64.is_finite(v) && v >= 4.0 && v <= 200.0 { v } else { conf.base }
+    let small = std.f64.max(4.0, std.f64.round(size * 0.875))
+    let stereo_font = scene.Font { size: std.f64.round(size * 0.8), bold: false, italic: false }
+    let name_font = scene.Font { size, bold: st.bold ?? true, italic: st.italic ?? false }
+    let field_font = scene.Font { size: small, bold: false, italic: st.italic ?? false }
+    let label_font = scene.Font { size: small, bold: false, italic: false }
+    let stereo_raw = if req_kind is .Some(k) { "«${kind_name(k)}»" } else { "«Element»" }
+    let stereotype = scene.layout(stereo_raw, stereo_font, .None, false, m)
+    let name = scene.layout(id.clone(), name_font, .Some(conf.field_wrap * 1.2), true, m)
+    let fields: Vec<FieldView> = []
+    let row_heights: Vec<f64> = []
+    let mut_key_w = 0.0
+    let mut_value_w = 0.0
+    let mut_fields_h = 0.0
+    for row in rows {
+        if row.1.is_empty() { continue }
+        let lab = scene.layout(row.0.clone(), label_font, .None, false, m)
+        let val = scene.layout(row.1.clone(), field_font, .Some(conf.field_wrap), true, m)
+        mut_key_w = std.f64.max(mut_key_w, lab.width)
+        mut_value_w = std.f64.max(mut_value_w, val.width)
+        let rh = std.f64.max(std.f64.max(lab.height, val.height), small * 1.4)
+        row_heights.push(rh)
+        mut_fields_h += rh
+        fields.push(FieldView { label: lab, value: val })
+    }
+    if fields.len() > 1 { mut_fields_h += ROW_GAP * (fields.len() - 1).to_f64() }
+    let small_line = small * 1.4
+    let stereo_h = std.f64.max(stereotype.height, stereo_font.size * 1.4)
+    let name_h = std.f64.max(name.height, size * 1.5)
+    let head_h = PAD_Y + stereo_h + 2.0 + name_h + PAD_Y
+    let header_w = std.f64.max(stereotype.width, name.width)
+    let fields_w = if fields.is_empty() { 0.0 } else { mut_key_w + LABEL_GAP + mut_value_w }
+    let inner_w = std.f64.max(header_w, fields_w)
+    let w = std.f64.max(MIN_WIDTH, std.f64.ceil(inner_w + 2.0 * PAD_X))
+    let h = std.f64.ceil(head_h + if fields.is_empty() { 0.0 } else { 2.0 * PAD_Y + mut_fields_h })
+    let _ = small_line
+    NodeView { style: st, stereotype, name, fields, w, h, head_h, key_w: mut_key_w, row_heights, small }
+}
+
+priv fn shift_segs(segs: Vec<scene.Seg>, ox: f64, oy: f64) -> Vec<scene.Seg> {
+    let out: Vec<scene.Seg> = []
+    for s in segs {
+        out.push(match s {
+            .Move { x, y } => .Move { x: x + ox, y: y + oy },
+            .Line { x, y } => .Line { x: x + ox, y: y + oy },
+            .Quad { cx, cy, x, y } => .Quad { cx: cx + ox, cy: cy + oy, x: x + ox, y: y + oy },
+            .Cubic { ax, ay, bx, by, x, y } => .Cubic {
+                ax: ax + ox, ay: ay + oy, bx: bx + ox, by: by + oy, x: x + ox, y: y + oy,
+            },
+            .Arc { rx, ry, large, sweep, x, y } => .Arc { rx, ry, large, sweep, x: x + ox, y: y + oy },
+            .Close => .Close,
+        })
+    }
+    out
+}
+
+priv fn rect_poly(r: scene.Rect) -> Vec<flowchart.P> {
+    let out: Vec<flowchart.P> = []
+    out.push(flowchart.P { x: r.x, y: r.y })
+    out.push(flowchart.P { x: r.x + r.w, y: r.y })
+    out.push(flowchart.P { x: r.x + r.w, y: r.y + r.h })
+    out.push(flowchart.P { x: r.x, y: r.y + r.h })
+    out
+}
+
+priv fn copy_pts(pts: Vec<flowchart.P>) -> Vec<flowchart.P> {
+    let out: Vec<flowchart.P> = []
+    for p in pts { out.push(p) }
+    out
+}
+
+priv fn short_start(pts: Vec<flowchart.P>, amount: f64) -> Vec<flowchart.P> {
+    if amount <= 0.0 || pts.len() < 2 { return copy_pts(pts) }
+    let out = copy_pts(pts)
+    let a = out[0]
+    let b = out[1]
+    let len = std.f64.hypot(b.x - a.x, b.y - a.y)
+    if len < 1e-9 { return out }
+    let t = std.f64.min(amount, len * 0.45)
+    out[0] = flowchart.P { x: a.x + (b.x - a.x) * t / len, y: a.y + (b.y - a.y) * t / len }
+    out
+}
+
+priv fn short_end(pts: Vec<flowchart.P>, amount: f64) -> Vec<flowchart.P> {
+    if amount <= 0.0 || pts.len() < 2 { return copy_pts(pts) }
+    let out = copy_pts(pts)
+    let n = out.len()
+    let a = out[n - 1]
+    let b = out[n - 2]
+    let len = std.f64.hypot(b.x - a.x, b.y - a.y)
+    if len < 1e-9 { return out }
+    let t = std.f64.min(amount, len * 0.45)
+    out[n - 1] = flowchart.P { x: a.x + (b.x - a.x) * t / len, y: a.y + (b.y - a.y) * t / len }
+    out
+}
+
+priv fn build<M: scene.Measure>(
+    model: Model,
+    src: scene.Source,
+    options: scene.Options,
+    dir: Dir,
+    tight: bool,
+    m: M,
+) -> Built fails { scene.Error } {
+    let conf = make_conf(options, tight)
+    let views: Vec<NodeView> = []
+    for req in model.requirements {
+        let rows: Vec<(str, str)> = [
+            ("ID", req.req_id.clone()),
+            ("Text", req.text.clone()),
+            ("Risk", req.risk.clone()),
+            ("Verification", req.verify.clone()),
+        ]
+        views.push(measure_node(req.name.clone(), req.classes, .Some(req.kind), rows, model, conf, m))
+    }
+    for el in model.elements {
+        let rows: Vec<(str, str)> = [
+            ("Type", el.type_name.clone()),
+            ("Doc Ref", el.doc_ref.clone()),
+        ]
+        views.push(measure_node(el.name.clone(), el.classes, .None, rows, model, conf, m))
+    }
+
+    let node_at: Map<str, u64> = Map.new()
+    for i in 0..model.requirements.len() { node_at.insert(model.requirements[i].name.clone(), i) }
+    for i in 0..model.elements.len() { node_at.insert(model.elements[i].name.clone(), model.requirements.len() + i) }
+
+    let edge_views: Vec<EdgeView> = []
+    let pair_count: Map<str, u64> = Map.new()
+    for rel in model.relations {
+        let fi = node_at.lookup(rel.src.clone()) ?? std.u64.MAX
+        let ti = node_at.lookup(rel.dst.clone()) ?? std.u64.MAX
+        if fi == std.u64.MAX || ti == std.u64.MAX || fi >= views.len() || ti >= views.len() { continue }
+        let key = "${rel.src}\u{1}${rel.dst}"
+        let n = pair_count.lookup(key) ?? 0
+        pair_count.insert(key, n + 1)
+        let raw = "«${rel_name(rel.kind)}»"
+        let label = scene.layout(raw, scene.Font { size: conf.tiny }, .Some(conf.edge_wrap), false, m)
+        edge_views.push(EdgeView {
+            from_node: fi, to_node: ti,
+            from_id: rel.src.clone(), to_id: rel.dst.clone(),
+            edge_id: "${rel.src}-${rel.dst}-$n",
+            kind: rel.kind,
+            label,
+            dash: if rel.kind == .Contains { .Solid } else { .Dashed },
+        })
+    }
+
+    let gn: Vec<graph.Node> = []
+    for v in views { gn.push(graph.Node { width: std.f64.max(v.w, 1.0), height: std.f64.max(v.h, 1.0), parent: .None }) }
+    let ge: Vec<graph.Edge> = []
+    for ev in edge_views {
+        let lw = if ev.label.width > 0.0 || ev.label.height > 0.0 { ev.label.width + 12.0 } else { 0.0 }
+        let lh = if lw > 0.0 { ev.label.height + 4.0 } else { 0.0 }
+        ge.push(graph.Edge {
+            from: .Node(ev.from_node.to_u32()),
+            to: .Node(ev.to_node.to_u32()),
+            min_rank_span: 1,
+            label_width: lw,
+            label_height: lh,
+        })
+    }
+    let work_limit: u64 = if gn.len() + ge.len() > 1200 { 350_000u64 } else { 2_000_000u64 }
+    let opt = graph.Options {
+        direction: graph_dir(dir),
+        rank_gap: conf.rank_gap,
+        neighbor_gap: conf.node_gap,
+        work: work_limit,
+        max_nodes: options.max_nodes,
+        max_clusters: 32,
+        max_cluster_depth: 8,
+        max_edges: options.max_edges,
+    }
+    let lay = flowchart.try_layout(gn, [], ge, opt)?
+    let nrects: Vec<scene.Rect> = []
+    let npolys: Vec<Vec<flowchart.P>> = []
+    for i in 0..lay.nodes.len() {
+        let g = lay.nodes[i]
+        let r = scene.Rect { x: g.x, y: g.y, w: g.w, h: g.h }
+        nrects.push(r)
+        npolys.push(rect_poly(r))
+    }
+    let edge_geoms: Vec<EdgeGeom> = []
+    let bounds = Bounds { x0: 0.0, y0: 0.0, x1: lay.width, y1: lay.height }
+    for i in 0..edge_views.len() {
+        let ev = edge_views[i]
+        let raw_pts = lay.edges[i].points
+        if raw_pts.len() < 2 {
+            edge_geoms.push(EdgeGeom {
+                valid: false, segs: [], kind: ev.kind,
+                start_tip: flowchart.P { x: 0.0, y: 0.0 }, end_tip: flowchart.P { x: 0.0, y: 0.0 },
+                start_out: flowchart.P { x: 1.0, y: 0.0 }, end_out: flowchart.P { x: 1.0, y: 0.0 },
+            })
+            continue
+        }
+        let pts: Vec<flowchart.P> = []
+        for p in raw_pts { pts.push(flowchart.P { x: p.x, y: p.y }) }
+        let route = copy_pts(pts)
+        if ev.from_node < nrects.len() { route[0] = flowchart.clip_edge_end(npolys[ev.from_node], nrects[ev.from_node], route[1], route[0]) }
+        let last = route.len() - 1
+        if ev.to_node < nrects.len() { route[last] = flowchart.clip_edge_end(npolys[ev.to_node], nrects[ev.to_node], route[last - 1], route[last]) }
+        let orig_start = route[0]
+        let orig_end = route[last]
+        let trimmed_s = short_start(route, if ev.kind == .Contains { HEAD_TRIM } else { 0.0 })
+        let trimmed = short_end(trimmed_s, if ev.kind == .Contains { 0.0 } else { ARROW_TRIM })
+        let kind: flowchart.RouteKind = if ev.from_node == ev.to_node { .Loop }
+            else if lay.edges[i].curved { .Flowing } else { .Tight }
+        let rr = flowchart.make_route(trimmed, .Smooth, .None, .None, nrects, kind)
+        edge_geoms.push(EdgeGeom {
+            valid: rr.has_line, segs: rr.segs, kind: ev.kind,
+            start_tip: orig_start, end_tip: orig_end,
+            start_out: flowchart.P { x: rr.start_out.x, y: rr.start_out.y },
+            end_out: flowchart.P { x: rr.end_out.x, y: rr.end_out.y },
+        })
+    }
+
+    let title_font = scene.Font { size: conf.base, bold: true }
+    let title_wrap = if options.max_width is .Some(w) && std.f64.is_finite(w) { std.f64.max(40.0, w - 2.0 * conf.pad) } else { 4000.0 }
+    let title_label = if model.title is .Some(t) && !t.is_empty() {
+        scene.layout(t.clone(), title_font, .Some(title_wrap), false, m)
+    } else { scene.Label {} }
+    let title_h = if title_label.height > 0.0 { title_label.height + 12.0 } else { 0.0 }
+    let margin = 8.0
+    let content_w = std.f64.max(bounds.x1 - bounds.x0 + 2.0 * margin, 1.0)
+    let content_h = std.f64.max(bounds.y1 - bounds.y0 + 2.0 * margin, 1.0)
+    let inner_w = std.f64.max(content_w, title_label.width)
+    let mut_width = std.f64.ceil(std.f64.max(inner_w + 2.0 * conf.pad, 2.0 * conf.pad + 1.0))
+    let height = std.f64.ceil(std.f64.max(content_h + title_h + 2.0 * conf.pad, 2.0 * conf.pad + 1.0))
+    let ox = (mut_width - content_w) / 2.0 - bounds.x0 + margin
+    let oy = conf.pad + title_h - bounds.y0 + margin
+    let name: Option<str> = if model.acc_title is .Some(t) { .Some(scene.decode_entities(t)) }
+        else if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let _ = src
+    Built {
+        width: mut_width, height, title_name: name, descr,
+        views, layout: lay, ox, oy, edges: edge_views, edge_geoms,
+        title_label, pad: conf.pad,
+    }
+}
+
+pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let natural = build(model, src, options, model.direction, false, m)?
+    if options.max_width is .None { return draw_built(model, natural, options, src) }
+    let avail = options.max_width ?? 0.0
+    if !std.f64.is_finite(avail) || avail <= 0.0 || natural.width <= avail { return draw_built(model, natural, options, src) }
+    let tight = build(model, src, options, model.direction, true, m)?
+    if tight.width <= avail { return draw_built(model, tight, options, src) }
+    let best = if tight.width < natural.width { tight } else { natural }
+    let turned_dir: Dir = match model.direction { .Lr | .Rl => .Tb, .Tb | .Bt => .Lr }
+    let turned = build(model, src, options, turned_dir, false, m)?
+    if turned.width <= avail { return draw_built(model, turned, options, src) }
+    let turned_tight = build(model, src, options, turned_dir, true, m)?
+    let chosen = if turned.width < best.width { turned } else { best }
+    if turned_tight.width < chosen.width { draw_built(model, turned_tight, options, src) } else { draw_built(model, chosen, options, src) }
+}
+
+priv fn add_arrow(mut s: scene.Scene, tip: flowchart.P, out_dir: flowchart.P, paint: scene.Paint) {
+    let perp = flowchart.P { x: 0.0 - out_dir.y, y: out_dir.x }
+    let base = flowchart.P { x: tip.x - out_dir.x * 10.0, y: tip.y - out_dir.y * 10.0 }
+    let a = flowchart.P { x: base.x + perp.x * 4.2, y: base.y + perp.y * 4.2 }
+    let b = flowchart.P { x: base.x - perp.x * 4.2, y: base.y - perp.y * 4.2 }
+    let segs: Vec<scene.Seg> = [.Move { x: a.x, y: a.y }, .Line { x: tip.x, y: tip.y }, .Line { x: b.x, y: b.y }]
+    s.shape(scene.Shape { geom: .Path { segs }, fill: .None, stroke: paint, width: 1.5 })
+}
+
+priv fn add_contains(mut s: scene.Scene, tip: flowchart.P, out_dir: flowchart.P) {
+    let c = flowchart.P { x: tip.x - out_dir.x * 9.0, y: tip.y - out_dir.y * 9.0 }
+    let r = 6.5
+    s.shape(scene.Shape { geom: .Ellipse { cx: c.x, cy: c.y, rx: r, ry: r }, fill: .Background, stroke: .Line, width: 1.2 })
+    let segs: Vec<scene.Seg> = [
+        .Move { x: c.x - r * 0.55, y: c.y }, .Line { x: c.x + r * 0.55, y: c.y },
+        .Move { x: c.x, y: c.y - r * 0.55 }, .Line { x: c.x, y: c.y + r * 0.55 },
+    ]
+    s.shape(scene.Shape { geom: .Path { segs }, fill: .None, stroke: .Line, width: 1.2 })
+}
+
+priv fn draw_built(model: Model, b: Built, options: scene.Options, src: scene.Source) -> scene.Scene {
+    let s = scene.Scene {
+        kind: "requirement", width: b.width, height: b.height,
+        title: b.title_name.clone(), descr: b.descr.clone(),
+    }
+    let ox = b.ox
+    let oy = b.oy
+    if b.title_label.height > 0.0 {
+        scene.put(mut s, scene.copy_label(b.title_label), b.width / 2.0, b.pad + b.title_label.height / 2.0, .Middle, .Ink)
+    }
+    for i in 0..b.edges.len() {
+        let ev = b.edges[i]
+        let g = b.edge_geoms[i]
+        if !g.valid || g.segs.len() == 0 { continue }
+        s.open(scene.Group { role: .Edge, class: "edge relationship-${rel_name(ev.kind)}", id: ev.edge_id.clone(), from: ev.from_id.clone(), to: ev.to_id.clone() })
+        s.shape(scene.Shape {
+            geom: .Path { segs: shift_segs(g.segs, ox, oy) },
+            fill: .None, stroke: .Line, width: 1.0, dash: ev.dash,
+        })
+        if ev.kind == .Contains {
+            add_contains(mut s, flowchart.P { x: g.start_tip.x + ox, y: g.start_tip.y + oy }, g.start_out)
+        } else {
+            add_arrow(mut s, flowchart.P { x: g.end_tip.x + ox, y: g.end_tip.y + oy }, g.end_out, .Line)
+        }
+        s.close()
+    }
+    for i in 0..b.edges.len() {
+        let ev = b.edges[i]
+        if ev.label.lines.len() == 0 { continue }
+        let lr = b.layout.edges[i].label
+        if lr.w <= 0.0 || lr.h <= 0.0 { continue }
+        let r = scene.Rect { x: lr.x + ox, y: lr.y + oy, w: lr.w, h: lr.h }
+        s.open(scene.Group { role: .Label, class: "edge-label", id: ev.edge_id.clone(), bounds: .Some(r) })
+        s.shape(scene.Shape { geom: .Box { rect: r, radius: 3.0 }, fill: .Background, stroke: .None })
+        scene.put(mut s, scene.copy_label(ev.label), r.x + r.w / 2.0, r.y + r.h / 2.0, .Middle, .Muted)
+        s.close()
+    }
+    let n_req = model.requirements.len()
+    for i in 0..b.views.len() {
+        let v = b.views[i]
+        let gr = b.layout.nodes[i]
+        let rect = scene.Rect { x: gr.x + ox, y: gr.y + oy, w: gr.w, h: gr.h }
+        let (id, comp, cls): (str, str, str) = if i < n_req {
+            let r = model.requirements[i]
+            (r.name.clone(), "requirement", join_classes(r.classes))
+        } else {
+            let e = model.elements[i - n_req]
+            (e.name.clone(), "element", join_classes(e.classes))
+        }
+        let class_name = if cls.is_empty() { "node $comp" } else { "node $comp $cls" }
+        s.open(scene.Group { role: .Node, class: class_name, id: id.clone(), bounds: .Some(rect) })
+        let st = v.style
+        let fill: scene.Paint = if st.fill is .Some(c) { flowchart.style_paint_color(c) } else { .Surface }
+        let stroke: scene.Paint = if st.stroke is .Some(c) { flowchart.style_paint_color(c) } else { .Border }
+        let width = st.stroke_width ?? 1.0
+        let dash: scene.Dash = st.dash ?? .Solid
+        s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill, stroke, width, dash })
+        let ink = flowchart.style_ink(st, st.fill is .Some)
+        let muted: scene.Paint = if st.fill is .Some(_) || st.color is .Some(_) { ink } else { .Muted }
+        let mut_y = rect.y + PAD_Y + std.f64.max(v.stereotype.height, v.stereotype.font.size * 1.4) / 2.0
+        scene.put(mut s, scene.copy_label(v.stereotype), rect.x + rect.w / 2.0, mut_y, .Middle, muted)
+        mut_y = rect.y + PAD_Y + std.f64.max(v.stereotype.height, v.stereotype.font.size * 1.4) + 2.0 + std.f64.max(v.name.height, v.name.font.size * 1.5) / 2.0
+        scene.put(mut s, scene.copy_label(v.name), rect.x + rect.w / 2.0, mut_y, .Middle, ink)
+        if !v.fields.is_empty() {
+            let div = rect.y + v.head_h
+            let segs: Vec<scene.Seg> = [.Move { x: rect.x, y: div }, .Line { x: rect.x + rect.w, y: div }]
+            s.shape(scene.Shape { geom: .Path { segs }, fill: .None, stroke, width })
+            let mut_fy = div + PAD_Y
+            for k in 0..v.fields.len() {
+                let f = v.fields[k]
+                let rh = v.row_heights[k]
+                let cy = mut_fy + rh / 2.0
+                scene.put(mut s, scene.copy_label(f.label), rect.x + PAD_X, cy, .Start, muted)
+                scene.put(mut s, scene.copy_label(f.value), rect.x + PAD_X + v.key_w + LABEL_GAP, cy, .Start, ink)
+                mut_fy += rh + ROW_GAP
+            }
+        }
+        s.close()
+    }
+    let _ = options
+    let _ = src
+    s
+}
