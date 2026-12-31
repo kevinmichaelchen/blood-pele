@@ -18,7 +18,16 @@ pub fn layout<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scen
         "gantt" => gantt.draw(gantt.parse(src, options)?, src, options, m),
         "timeline" => timeline.draw(timeline.parse(src, options)?, src, options, m),
         "journey" => journey.draw(journey.parse(src, options)?, src, options, m),
-        other => fail .Unsupported { header: other.clone() },
+        "mindmap" => mindmap.draw(mindmap.parse(src, options)?, src, options, m),
+        "kanban" => kanban.draw(kanban.parse(src, options)?, src, options, m),
+        "treeView-beta" => treeview.draw(treeview.parse(src, options)?, src, options, m),
+        "info" => info.draw(info.parse(src, options)?, src, options, m),
+        "ishikawa" | "ishikawa-beta" => ishikawa.draw(ishikawa.parse(src, options)?, src, options, m),
+        other => if std.text.eq_ignore_ascii_case(other, "ishikawa") || std.text.eq_ignore_ascii_case(other, "ishikawa-beta") {
+            ishikawa.draw(ishikawa.parse(src, options)?, src, options, m)
+        } else {
+            fail .Unsupported { header: other.clone() }
+        },
     }
 }
 

@@ -1,0 +1,271 @@
+namespace treeview
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, scene.TableMeasure {})
+}
+
+priv fn model_of(text: str) -> TreeView fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn count_class(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.class == class { n += 1 } }
+    n
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn corpus_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("treeView-beta\n├── src/\n│   ├── index.ts\n│   └── utils.ts\n├── package.json\n└── README.md\n")
+    out.push("treeView-beta\n├── src/\n│   ├── App.tsx :::highlight icon(logos:react) ## main component\n│   └── index.ts ## entry point\n├── .env ## environment variables\n├── Dockerfile\n└── package.json\n")
+    out.push("treeView-beta\n├── packages/\n│   ├── mermaid/\n│   │   ├── src/\n│   │   │   ├── parser.ts\n│   │   │   └── renderer.ts\n│   │   └── package.json\n│   └── parser/\n│       └── src/\n└── README.md\n")
+    out.push("treeView-beta\n    src/\n        App.tsx :::highlight\n        index.js\n    package.json\n")
+    out.push("treeView-beta\n    src/\n        index.js ## app entry point\n        config.ts ## runtime configuration\n    package.json ## project manifest\n")
+    out.push("---\nconfig:\n  treeView:\n    showIcons: true\n---\ntreeView-beta\n    src/\n        index.js\n    package.json\n")
+    out.push("---\nconfig:\n  treeView:\n    showIcons: true\n    defaultIconPack: material-icon-theme\n    filenameIcons:\n      Dockerfile: docker\n    extensionIcons:\n      .ts: typescript\n      .tsx: react-ts\n      .txt: none\n---\ntreeView-beta\n    src/\n        App.tsx\n        utils.ts\n    Dockerfile\n    notes.txt\n    README.md\n")
+    out.push("treeView-beta\n    src/\n        App.tsx icon(logos:react)\n        index.js\n    package.json\n")
+    out.push("---\nconfig:\n  treeView:\n    showIcons: true\n---\ntreeView-beta\n    src/\n        index.js icon(none)\n    package.json\n")
+    out.push("treeView-beta\n    my-project/\n        src/\n            App.tsx :::highlight icon(logos:react) ## main component\n            index.js ## entry point\n        .env ## environment variables\n        Dockerfile\n        package.json\n")
+    out.push("treeView-beta\n    \"packages\"\n        \"mermaid\"\n            \"src\"\n        \"parser\"\n")
+    out.push("treeView-beta\n    🚀 rocket-app/\n        📦 packages/\n            🎨 ui/\n            🛠️ utils/\n        🧪 tests/\n        📝 README.md\n        ⚙️ config.yaml\n")
+    out.push("---\nconfig:\n    treeView:\n        rowIndent: 80\n        lineThickness: 3\n    themeVariables:\n        treeView:\n            labelFontSize: '20px'\n            labelColor: '#FF0000'\n            lineColor: '#00FF00'\n---\ntreeView-beta\n    \"packages\"\n        \"mermaid\"\n            \"src\"\n        \"parser\"\n")
+    out
+}
+
+test "every corpus example renders and passes the checker" {
+    let inputs = corpus_inputs()
+    assert inputs.len() == 13
+    let n: u64 = 0
+    for text in inputs {
+        let s = drawn_table(text) catch {
+            e => { dbg("corpus $n failed: ${e.message()}"); assert false; scene.Scene { kind: "treeView", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        for f in faults { dbg("corpus $n fault: $f") }
+        assert faults.is_empty()
+        n += 1
+    }
+    assert n == 13
+}
+
+test "box drawing prefixes make nested directories and files" {
+    let m = model_of("treeView-beta\n├── src/\n│   ├── index.ts\n│   └── utils.ts\n└── README.md\n")?
+    assert m.nodes.len() == 5
+    assert m.nodes[0].name == "/"
+    assert m.nodes[1].name == "src" && m.nodes[1].is_dir
+    assert m.nodes[1].children.len() == 2
+    assert m.nodes[2].name == "index.ts" && !m.nodes[2].is_dir
+    assert m.nodes[4].name == "README.md"
+    assert m.count == 5
+}
+
+test "indented input handles quotes, classes, icons and descriptions" {
+    let m = model_of("treeView-beta\n    \"my folder\"/ :::highlight icon(logos:react) ## main thing\n        a.txt ## entry\n")?
+    assert m.nodes[1].name == "my folder" && m.nodes[1].is_dir
+    assert m.nodes[1].css_class == "highlight"
+    assert m.nodes[1].icon == .Some("logos:react")
+    assert m.nodes[1].description == .Some("main thing")
+    assert m.nodes[2].description == .Some("entry")
+    let s = drawn_table("treeView-beta\n    \"my folder\"/ :::highlight icon(logos:react) ## main thing\n        a.txt ## entry\n")?
+    assert s.kind == "treeView"
+    assert count_role(s, .Node) == 2
+    assert scene.check(s).is_empty()
+}
+
+test "tree icons are drawn for built-in, explicit and configured icons" {
+    let s = drawn_table("---\nconfig:\n  treeView:\n    showIcons: true\n    defaultIconPack: material-icon-theme\n    filenameIcons:\n      Dockerfile: docker\n    extensionIcons:\n      .ts: typescript\n      .tsx: react-ts\n      .txt: none\n---\ntreeView-beta\n    src/\n        App.tsx\n        utils.ts\n    Dockerfile\n    notes.txt\n    README.md\n")?
+    assert count_class(s, "icon") == 5
+    let svg = scene.to_svg(s)
+    assert svg.contains("material-icon-theme:react-ts")
+    assert svg.contains("material-icon-theme:typescript")
+    assert svg.contains("material-icon-theme:docker")
+    assert svg.contains("mermaid-treeview:file")
+    assert scene.check(s).is_empty()
+    let hidden = drawn_table("---\nconfig:\n  treeView:\n    showIcons: true\n---\ntreeView-beta\n    src/\n        index.js icon(none)\n    package.json\n")?
+    assert count_class(hidden, "icon") == 2
+}
+
+test "title and accessibility lines parse and become the root labels" {
+    let src = "treeView-beta\ntitle Projects\naccTitle: Accessible tree\naccDescr: What the tree holds\n    src/\n"
+    let m = model_of(src)?
+    assert m.title == .Some("Projects")
+    assert m.acc_title == .Some("Accessible tree")
+    assert m.acc_descr == .Some("What the tree holds")
+    let s = drawn_table(src)?
+    assert s.title == .Some("Accessible tree")
+    assert s.descr == .Some("What the tree holds")
+    let svg = scene.to_svg(s)
+    assert svg.contains("Projects")
+    assert scene.check(s).is_empty()
+    let block = model_of("treeView-beta\naccDescr { first line\n second  line }\n    a\n")?
+    assert block.acc_descr == .Some("first line\nsecond line")
+}
+
+test "a source title in front matter is used when no title line appears" {
+    let s = drawn_table("---\ntitle: From matter\n---\ntreeView-beta\n    a.txt\n")?
+    assert s.title == .Some("From matter")
+    let svg = scene.to_svg(s)
+    assert svg.contains("From matter")
+    assert scene.check(s).is_empty()
+}
+
+test "narrow widths wrap labels tightly and stay in the width" {
+    let text = "treeView-beta\n    a very long folder name that needs wrapping/\n        a-file-with-a-very-long-name-that-cannot-fit.txt ## a long description that also needs room\n"
+    let loose = drawn_table(text)?
+    let tight = drawn_table(text, scene.Options { max_width: .Some(190.0) })?
+    assert tight.width <= 190.0
+    assert tight.width < loose.width
+    assert scene.check(tight).is_empty()
+}
+
+test "literal filenames do not become markup" {
+    let s = drawn_table("treeView-beta\n    <b>bold.txt</b>\n")?
+    let svg = scene.to_svg(s)
+    assert svg.contains("&lt;b&gt;bold.txt&lt;/b&gt;")
+    assert !svg.contains("<b>")
+    assert scene.check(s).is_empty()
+}
+
+test "broken box-drawing and indentation report their original line" {
+    assert_syntax_err("treeView-beta\n├── src/\n    bad\n", 3)
+    assert_syntax_err("treeView-beta\n├── src/\n├── \n", 3)
+    assert_syntax_err("treeView-beta\n    a icon(foo bar)\n", 2)
+    assert_syntax_err("treeView-beta\n    a\ntitle Late\n", 3)
+    assert_syntax_err("treeView-beta\naccDescr { open\n", 2)
+    assert_syntax_err("treeView-beta extra\n", 1)
+}
+
+test "Pele issue 145 CJK and 124 emoji widths stay inside" {
+    let s = drawn_table("treeView-beta\n    主人读草稿后采纳（成为新版本）.txt\n    ✅✅✅✅ folder/\n", scene.Options { max_width: .Some(180.0) })?
+    assert s.width <= 180.0
+    assert scene.check(s).is_empty()
+}
+
+test "deep trees finish or fail clearly" {
+    let text = "treeView-beta\n"
+    let pad = ""
+    for i in 0..500 {
+        pad.push(" ")
+        text.push(pad)
+        text.push("d$i/\n")
+    }
+    let s = drawn_table(text)?
+    assert count_role(s, .Node) == 500
+    assert scene.check(s).is_empty()
+    let huge = "treeView-beta\n"
+    let pad2 = ""
+    for i in 0..6000 {
+        pad2.push(" ")
+        huge.push(pad2)
+        huge.push("d$i/\n")
+    }
+    let handled = drawn_table(huge) catch {
+        scene.Error.Limit { .. } => scene.Scene { kind: "treeView", width: 1.0, height: 1.0 }
+        e => { dbg("huge tree failed unexpectedly: ${e.message()}"); assert false; scene.Scene { kind: "treeView", width: 1.0, height: 1.0 } }
+    }
+    assert handled.width > 0.0
+}
+
+priv fn random_tree_text(mut random: std.Tape) -> str {
+    let names = ["src/", "docs/", "readme.md", "index.ts", "a b.txt", "🚀 app/", "file-name.js"]
+    let text = "treeView-beta\n"
+    let depth: u64 = 0
+    let lines = random.pick(12) + 1
+    for _ in 0..lines {
+        depth = if random.pick(3) == 0 { random.pick(4) } else { random.pick(std.num.min(depth + 1, 3) + 1) }
+        let pad = ""
+        for _ in 0..(depth * 4) { pad.push(" ") }
+        let name = names[random.pick(names.len())]
+        let extra = ""
+        if random.pick(4) == 0 { extra.push(" :::highlight") }
+        if random.pick(5) == 0 { extra.push(" ## note $lines") }
+        if random.pick(6) == 0 { extra.push(" icon(logos:react)") }
+        text.push("$pad$name$extra\n")
+    }
+    text
+}
+
+test "random valid tree views pass the checker" (seed: u64, mut random: std.Tape) {
+    let iter: u64 = 0
+    while iter < 20 {
+        let text = random_tree_text(mut random)
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(160.0 + random.pick(400).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            e => { dbg("random tree failed: ${e.message()} for $text"); assert false; scene.Scene { kind: "treeView", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        for f in faults { dbg("random tree fault: $f for $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "mutated tree view text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = [
+        "treeView-beta\n├── src/\n│   ├── index.ts\n│   └── utils.ts\n└── README.md\n",
+        "treeView-beta\n    src/\n        App.tsx :::highlight icon(logos:react) ## main\n",
+        "treeView-beta\ntitle T\n    \"a b\"/\n",
+    ]
+    let fragments = ["", "\n", "  ", "    ", "├── ", "└── ", "│   ", "icon(", ")", ":::", "##", "\"", "'", "%%", "---", "title ", "🚀", "icon(foo bar)", " ", ":"]
+    let iter: u64 = 0
+    while iter < 40 {
+        let text = bases[random.pick(bases.len())].clone()
+        let edits = random.pick(4) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            if kind == 0 {
+                next.push(text[0..cut].clone())
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            } else if kind == 1 {
+                next.push(text[0..cut].clone())
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

@@ -1,0 +1,165 @@
+/// Info diagrams: a title and a version line.
+namespace info
+
+pub struct Info {
+    pub title: Option<str> = .None
+    pub acc_title: Option<str> = .None
+    pub acc_descr: Option<str> = .None
+}
+
+const VERSION: str = "Pele v1.13.0"
+
+/// Pele collapses runs of spaces and tabs in title and accTitle lines.
+priv fn single(raw: str) -> str {
+    let out = ""
+    let space = false
+    let n = raw.len()
+    let at: u64 = 0
+    while at < n {
+        let d = std.text.decode_char(raw, at)
+        let c = d.c
+        let is_space = c == 32 || c == 9
+        if is_space {
+            if out.len() > 0 { space = true }
+        } else {
+            if space { out.push(" ") }
+            space = false
+            std.text.push_char(mut out, c)
+        }
+        at += d.len
+    }
+    out
+}
+
+priv fn title_after(text: str) -> Option<str> {
+    if text == "title" { return .Some("") }
+    if text.starts_with("title ") || text.starts_with("title\t") {
+        return .Some(single(text[5..text.len()].trim().clone()))
+    }
+    .None
+}
+
+/// Finds `key : value` at the start of a line, case-sensitively as Pele does.
+priv fn colon_after(text: str, key: str) -> Option<str> {
+    if !text.starts_with(key) { return .None }
+    let at = key.len()
+    let n = text.len()
+    let i = at
+    while i < n && (text.byte(i) == 32 || text.byte(i) == 9) { i += 1 }
+    if i < n && text.byte(i) == 58 {
+        .Some(text[i + 1..n].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Info fails { scene.Error } {
+    let m = Info { title: src.title.clone() }
+    let head = src.lines[0]
+    let rest = head.text[src.header.len()..head.text.len()].trim().clone()
+    if !rest.is_empty() && rest != "showInfo" {
+        fail .Syntax { line: head.at, message: "Unexpected text after info: $rest" }
+    }
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        i += 1
+        let text = line.text.clone()
+        if text == "showInfo" { continue }
+        if title_after(text) is .Some(t) {
+            m.title = .Some(t)
+            continue
+        }
+        if colon_after(text, "accTitle") is .Some(t) {
+            m.acc_title = .Some(single(t.trim().clone()))
+            continue
+        }
+        if colon_after(text, "accDescr") is .Some(t) {
+            m.acc_descr = .Some(single(t.trim().clone()))
+            continue
+        }
+        let low = std.text.ascii_lower_str(text)
+        if low.starts_with("accdescr") {
+            let after = text[8..text.len()].trim().clone()
+            if after.starts_with("{") {
+                let body = ""
+                let closed = false
+                let first = after[1..after.len()].clone()
+                let end = first.find("}") catch { NotFound => first.len() }
+                if end < first.len() {
+                    body.push(first[0..end].clone())
+                    if !first[end + 1..first.len()].trim().is_empty() {
+                        fail .Syntax { line: line.at, message: "Unexpected text after accDescr." }
+                    }
+                    closed = true
+                } else {
+                    body.push(first)
+                }
+                let start_line = line.at
+                while !closed {
+                    if i >= src.lines.len() {
+                        fail .Syntax { line: start_line, message: "accDescr has no closing brace." }
+                    }
+                    let next = src.lines[i]
+                    i += 1
+                    let at = next.text.find("}") catch { NotFound => next.text.len() }
+                    if at < next.text.len() {
+                        body.push("\n")
+                        body.push(next.text[0..at].clone())
+                        if !next.text[at + 1..next.text.len()].trim().is_empty() {
+                            fail .Syntax { line: next.at, message: "Unexpected text after accDescr." }
+                        }
+                        closed = true
+                    } else {
+                        body.push("\n")
+                        body.push(next.text)
+                    }
+                }
+                let lines = body.split("\n")
+                let kept: Vec<str> = []
+                for raw in lines {
+                    let piece = single(raw.trim().clone())
+                    if !piece.is_empty() { kept.push(piece) }
+                }
+                m.acc_descr = .Some(std.text.join(kept, "\n"))
+                continue
+            }
+            fail .Syntax { line: line.at, message: "Expected a colon or { after accDescr." }
+        }
+        if text.starts_with("accTitle") {
+            fail .Syntax { line: line.at, message: "Expected a colon after accTitle." }
+        }
+        fail .Syntax { line: line.at, message: "Expected a title, accTitle, accDescr or the end of the input." }
+    }
+    m
+}
+
+pub fn draw<M: scene.Measure>(model: Info, _src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let base = options.font_size
+    let pad = options.padding
+    let bold = scene.Font { size: base, bold: true }
+    let regular = scene.Font { size: base }
+    let title = if model.title is .Some(t) && !t.is_empty() {
+        scene.layout(t, bold, .Some(4000.0), false, m)
+    } else { scene.Label {} }
+    let title_h = if title.height > 0.0 { title.height + 8.0 } else { 0.0 }
+    let version = scene.layout(VERSION, regular, .Some(4000.0), false, m)
+    let width = std.f64.ceil(std.f64.max(title.width, version.width) + 2.0 * pad)
+    let height = std.f64.ceil(title_h + version.height + 2.0 * pad)
+    let name: Option<str> = if model.acc_title is .Some(t) {
+        .Some(scene.decode_entities(t))
+    } else if model.title is .Some(t) {
+        .Some(scene.decode_entities(t))
+    } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let s = scene.Scene { kind: "info", width, height, title: name, descr }
+    if title.width > 0.0 {
+        s.open(scene.Group { role: .Plain, class: "title" })
+        scene.put(mut s, title, width / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+        s.close()
+    }
+    s.open(scene.Group { role: .Plain, class: "version" })
+    scene.put(mut s, version, width / 2.0, pad + title_h + version.height / 2.0, .Middle, .Muted)
+    s.close()
+    s
+}

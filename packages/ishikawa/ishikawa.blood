@@ -1,0 +1,529 @@
+/// Ishikawa diagrams: an effect with causes branching above and below a spine.
+namespace ishikawa
+
+pub struct Node {
+    pub text: str,
+    pub children: Vec<u64> = [],
+}
+
+pub struct Ishikawa {
+    pub title: Option<str> = .None,
+    pub root: Option<u64> = .None,
+    pub nodes: Vec<Node> = [],
+}
+
+priv fn parse_level(raw: u64, base: u64) -> u64 {
+    if raw >= base {
+        let d = raw - base + 1
+        if d < 1 { 1 } else { d }
+    } else {
+        1
+    }
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Ishikawa fails { scene.Error } {
+    let m = Ishikawa { title: src.title.clone() }
+    let head = src.lines[0]
+    let rest = head.text[src.header.len()..head.text.len()].trim().clone()
+    let stack: Vec<(u64, u64)> = []
+    let base: Option<u64> = .None
+    if !rest.is_empty() && rest != ":" {
+        m.nodes.push(Node { text: rest })
+        m.root = .Some(0)
+        stack.push((0, 0))
+    }
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        i += 1
+        let text = line.text.clone()
+        if text.is_empty() { continue }
+        if m.nodes.len() == 0 {
+            m.nodes.push(Node { text })
+            m.root = .Some(0)
+            stack.push((0, 0))
+        } else {
+            if base is .None { base = .Some(line.indent) }
+            let raw_base = base ?? line.indent
+            let level = parse_level(line.indent, raw_base)
+            while stack.len() > 1 && stack[stack.len() - 1].0 >= level {
+                let _ = stack.pop() catch { NotFound => break }
+            }
+            let parent = stack[stack.len() - 1].1
+            let idx = m.nodes.len()
+            m.nodes.push(Node { text })
+            m.nodes[parent].children.push(idx)
+            stack.push((level, idx))
+        }
+        if m.nodes.len() > options.max_nodes {
+            fail .Limit { what: "ishikawa causes", max: options.max_nodes }
+        }
+    }
+    m
+}
+
+priv const SLANT: f64 = 0.5
+priv const FIRST_ROW: f64 = 14.0
+priv const ROW_GAP: f64 = 6.0
+priv const BONE_END: f64 = 8.0
+priv const TWIG_STEP: f64 = 22.0
+priv const STUB: f64 = 18.0
+priv const TEXT_GAP: f64 = 5.0
+priv const PAIR_GAP: f64 = 26.0
+priv const HEAD_GAP: f64 = 34.0
+priv const TAIL: f64 = 28.0
+priv const BOX_PAD_X: f64 = 10.0
+priv const BOX_PAD_Y: f64 = 5.0
+priv const ARROW: f64 = 8.0
+
+struct Bone {
+    label: scene.Label,
+    depth: u64,
+    parent: i64,
+    slot: u64,
+    kids: u64,
+    rise: f64,
+    at: f64,
+    text_end: f64,
+    node: u64,
+}
+
+struct Category {
+    node: u64,
+    label: scene.Label,
+    box_w: f64,
+    box_h: f64,
+    bones: Vec<Bone>,
+    rise: f64,
+    reach: f64,
+}
+
+@derive(Copy)
+struct Frame {
+    node: u64,
+    depth: u64,
+    parent: i64,
+    slot: u64,
+    bone: i64,
+}
+
+priv fn push_children(mut stack: Vec<Frame>, kids: Vec<u64>, depth: u64, parent: i64, up: bool) {
+    let n = kids.len()
+    if up {
+        for idx in 0..n {
+            stack.push(Frame { node: kids[idx], depth, parent, slot: n - 1 - idx, bone: -1 })
+        }
+    } else {
+        for k in 0..n {
+            let idx = n - 1 - k
+            stack.push(Frame { node: kids[idx], depth, parent, slot: idx, bone: -1 })
+        }
+    }
+}
+
+priv fn arrange<M: scene.Measure>(model: Ishikawa, cat_node: u64, up: bool, size: f64, small: f64, m: M) -> Category {
+    let node_text = model.nodes[cat_node].text.clone()
+    let label = scene.layout(node_text, scene.Font { size }, .Some(180.0), false, m)
+    let line_height = std.f64.round(small * 1.5)
+    let bones: Vec<Bone> = []
+    let rows: Vec<u64> = []
+    let stack: Vec<Frame> = []
+    push_children(mut stack, model.nodes[cat_node].children, 2, -1, up)
+    while stack.len() > 0 {
+        let frame = stack.pop() catch { NotFound => break }
+        if frame.bone >= 0 {
+            rows.push(frame.bone.to_u64())
+            continue
+        }
+        let index = bones.len()
+        let text = model.nodes[frame.node].text.clone()
+        let blabel = scene.layout(text, scene.Font { size: small }, .Some(200.0), false, m)
+        let kids = model.nodes[frame.node].children
+        bones.push(Bone {
+            label: blabel, depth: frame.depth, parent: frame.parent, slot: frame.slot,
+            kids: kids.len(), rise: 0.0, at: 0.0, text_end: 0.0, node: frame.node,
+        })
+        if frame.depth % 2 == 0 {
+            rows.push(index)
+        } else {
+            stack.push(Frame { node: frame.node, depth: frame.depth, parent: frame.parent, slot: frame.slot, bone: index.to_i64() })
+        }
+        push_children(mut stack, kids, frame.depth + 1, index.to_i64(), up)
+    }
+    let rise = FIRST_ROW
+    for ri in 0..rows.len() {
+        let bi = rows[ri]
+        let height = std.f64.max(bones[bi].label.height, line_height) + ROW_GAP
+        bones[bi].rise = rise + height / 2.0
+        rise = rise + height
+    }
+    let box_w = label.width + 2.0 * BOX_PAD_X
+    let box_h = label.height + 2.0 * BOX_PAD_Y
+    let reach = box_w / 2.0
+    for bi in 0..bones.len() {
+        let depth = bones[bi].depth
+        let parent = bones[bi].parent
+        let kids = bones[bi].kids
+        let slot = bones[bi].slot
+        let lw = bones[bi].label.width
+        if depth % 2 == 0 {
+            let at: f64 = if parent >= 0 { bones[parent.to_u64()].at } else { 0.0 }
+            let gap = if kids > 0 { (kids + 1).to_f64() * TWIG_STEP } else { STUB }
+            bones[bi].at = at
+            bones[bi].text_end = at - gap - TEXT_GAP
+        } else {
+            let pi = parent.to_u64()
+            let pat = bones[pi].at
+            let pkids = bones[pi].kids
+            bones[bi].at = pat - (pkids - slot).to_f64() * TWIG_STEP
+            bones[bi].text_end = bones[bi].at - TEXT_GAP
+        }
+        reach = std.f64.max(reach, lw - bones[bi].text_end)
+    }
+    Category {
+        node: cat_node, label, box_w, box_h, bones,
+        rise: rise + BONE_END, reach,
+    }
+}
+
+priv fn title_room(options: scene.Options) -> f64 {
+    if options.max_width is .Some(w) && std.f64.is_finite(w) && w > 0.0 {
+        std.f64.max(80.0, w - 2.0 * options.padding)
+    } else {
+        4000.0
+    }
+}
+
+pub fn draw<M: scene.Measure>(model: Ishikawa, _src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let across = across_draw(model, options, m)
+    if options.max_width is .Some(w) && std.f64.is_finite(w) && w > 0.0 && across.width > w && w < 640.0 {
+        let down = down_draw(model, options, m)
+        if down.width < across.width { return down }
+    }
+    across
+}
+
+priv fn empty_scene(model: Ishikawa, title: scene.Label, pad: f64, title_h: f64) -> scene.Scene {
+    let width = std.f64.ceil(std.f64.max(title.width, 0.0) + 2.0 * pad)
+    let height = std.f64.ceil(title_h + 2.0 * pad)
+    let name: Option<str> = if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let s = scene.Scene { kind: "ishikawa", width, height, title: name }
+    if title.width > 0.0 {
+        s.open(scene.Group { role: .Plain, class: "title" })
+        scene.put(mut s, title, width / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+        s.close()
+    }
+    s
+}
+
+priv fn across_draw<M: scene.Measure>(model: Ishikawa, options: scene.Options, m: M) -> scene.Scene {
+    let size = options.font_size
+    let small = std.f64.round(size * 0.875)
+    let pad = options.padding
+    let title = if model.title is .Some(t) && !t.is_empty() {
+        scene.layout(t, scene.Font { size, bold: true }, .Some(title_room(options)), false, m)
+    } else { scene.Label {} }
+    let title_h = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let root_opt = model.root
+    if root_opt is .None {
+        return empty_scene(model, title, pad, title_h)
+    }
+    let root = root_opt.unwrap_or(0)
+    let root_text = model.nodes[root].text.clone()
+    let head = scene.layout(root_text, scene.Font { size, bold: true }, .Some(200.0), false, m)
+    let head_h = std.f64.max(head.height + 24.0, 48.0)
+    let head_w = head.width + 24.0 + head_h / 2.0
+
+    let cats: Vec<Category> = []
+    let kids = model.nodes[root].children
+    for ci in 0..kids.len() {
+        let up = ci % 2 == 0
+        let c = arrange(model, kids[ci], up, size, small, m)
+        c.rise = std.f64.max(c.rise, head_h / 2.0 + 14.0)
+        cats.push(c)
+    }
+
+    let xs: Vec<f64> = []
+    let x = -HEAD_GAP
+    let ci: u64 = 0
+    while ci < cats.len() {
+        if ci > 0 {
+            let room = 0.0
+            for side in 0..2 {
+                let before_idx = ci - 2 + side
+                let next_idx = ci + side
+                let before = cats[before_idx]
+                let b_reach = before.reach
+                let n_box = if next_idx < cats.len() { cats[next_idx].box_w / 2.0 } else { 0.0 }
+                room = std.f64.max(room, b_reach + n_box)
+            }
+            x = x - room - PAIR_GAP
+        }
+        xs.push(x)
+        if ci + 1 < cats.len() { xs.push(x) }
+        ci += 2
+    }
+    let tail = if cats.len() > 0 { x - TAIL } else { -HEAD_GAP }
+
+    let min_x = tail
+    let max_x = head_w
+    let min_y = -head_h / 2.0
+    let max_y = head_h / 2.0
+    for ci2 in 0..cats.len() {
+        let cat = cats[ci2]
+        let ax = xs[ci2]
+        let sign = if ci2 % 2 == 0 { -1.0 } else { 1.0 }
+        let end_x = ax - cat.rise * SLANT
+        let end_y = sign * cat.rise
+        let box_y = end_y + sign * cat.box_h / 2.0
+        min_x = std.f64.min(min_x, end_x - cat.box_w / 2.0)
+        max_x = std.f64.max(max_x, end_x + cat.box_w / 2.0)
+        min_y = std.f64.min(min_y, box_y - cat.box_h / 2.0)
+        max_y = std.f64.max(max_y, box_y + cat.box_h / 2.0)
+        max_y = std.f64.max(max_y, end_y)
+        min_y = std.f64.min(min_y, end_y)
+        for bi in 0..cat.bones.len() {
+            let bone = cat.bones[bi]
+            if bone.label.width > 0.0 {
+                let by = sign * bone.rise
+                let right_x = ax + bone.text_end - bone.rise * SLANT
+                min_x = std.f64.min(min_x, right_x - bone.label.width)
+                max_x = std.f64.max(max_x, right_x)
+                min_y = std.f64.min(min_y, by - bone.label.height / 2.0)
+                max_y = std.f64.max(max_y, by + bone.label.height / 2.0)
+            }
+        }
+    }
+    let inner = std.f64.max(max_x - min_x, title.width)
+    let width = std.f64.ceil(inner + 2.0 * pad)
+    let height = std.f64.ceil(max_y - min_y + title_h + 2.0 * pad)
+    let ox = pad + (inner - (max_x - min_x)) / 2.0 - min_x
+    let oy = pad + title_h - min_y
+    let name: Option<str> = if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let s = scene.Scene { kind: "ishikawa", width, height, title: name }
+    if title.width > 0.0 {
+        s.open(scene.Group { role: .Plain, class: "title" })
+        scene.put(mut s, title, width / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+        s.close()
+    }
+
+    // Spine and arrowhead point toward the head on the right.
+    s.open(scene.Group { role: .Edge, class: "edge spine", id: "spine" })
+    s.shape(scene.Shape {
+        geom: .Path { segs: [.Move { x: tail + ox, y: oy }, .Line { x: ox - (ARROW - 1.0), y: oy }] },
+        stroke: .Line, width: 1.0,
+    })
+    s.close()
+    s.open(scene.Group { role: .Plain, class: "marker" })
+    s.shape(scene.Shape {
+        geom: .Path { segs: [
+            .Move { x: ox, y: oy }, .Line { x: ox - ARROW, y: oy - 3.36 },
+            .Line { x: ox - ARROW, y: oy + 3.36 }, .Close,
+        ] },
+        fill: .Line,
+    })
+    s.close()
+
+    let slanted = std.f64.sqrt(SLANT * SLANT + 1.0)
+    for ci3 in 0..cats.len() {
+        let cat = cats[ci3]
+        let ax = xs[ci3] + ox
+        let sign = if ci3 % 2 == 0 { -1.0 } else { 1.0 }
+        let end_x = ax - cat.rise * SLANT
+        let end_y = oy + sign * cat.rise
+        let box_y = end_y + sign * cat.box_h / 2.0
+        let cat_text = model.nodes[cat.node].text.clone()
+        s.open(scene.Group { role: .Plain, class: "category", id: cat_text.clone() })
+        for bi in 0..cat.bones.len() {
+            let bone = cat.bones[bi]
+            let y = oy + sign * bone.rise
+            let segs: Vec<scene.Seg> = []
+            if bone.depth % 2 == 0 {
+                let x1 = ax + bone.at - bone.rise * SLANT
+                let x2 = ax + (bone.text_end + TEXT_GAP) - bone.rise * SLANT
+                segs.push(.Move { x: x1, y })
+                segs.push(.Line { x: x2, y })
+            } else {
+                let parent = cat.bones[bone.parent.to_u64()]
+                let from = parent.rise
+                let x1 = ax + bone.at - from * SLANT
+                let y1 = oy + sign * from
+                let x2 = ax + bone.at - bone.rise * SLANT
+                segs.push(.Move { x: x1, y: y1 })
+                segs.push(.Line { x: x2, y })
+            }
+            let bid = "bone-${ci3}-${bi}"
+            s.open(scene.Group { role: .Edge, class: "edge bone", id: bid })
+            s.shape(scene.Shape { geom: .Path { segs }, stroke: .Line, width: 1.0 })
+            s.close()
+            if bone.label.width > 0.0 {
+                let right_x = ax + bone.text_end - bone.rise * SLANT
+                let left = right_x - bone.label.width
+                let top = y - bone.label.height / 2.0
+                let rect = scene.Rect { x: left, y: top, w: bone.label.width, h: bone.label.height }
+                s.open(scene.Group { role: .Label, class: "cause", bounds: .Some(rect) })
+                let paint: scene.Paint = if bone.depth > 2 { .Muted } else { .Ink }
+                scene.put(mut s, bone.label, right_x - bone.label.width / 2.0, y, .Middle, paint)
+                s.close()
+            }
+        }
+        // Arrowhead where the bone meets the spine.
+        let dx = SLANT / slanted
+        let dy = sign / slanted
+        let bx = ax - dx * ARROW
+        let by = oy - dy * ARROW
+        let px = -dy * 3.36
+        let py = dx * 3.36
+        s.open(scene.Group { role: .Plain, class: "marker" })
+        s.shape(scene.Shape {
+            geom: .Path { segs: [
+                .Move { x: ax, y: oy },
+                .Line { x: bx + px, y: by + py },
+                .Line { x: bx - px, y: by - py },
+                .Close,
+            ] },
+            fill: .Line,
+        })
+        s.close()
+        let brect = scene.Rect { x: end_x - cat.box_w / 2.0, y: box_y - cat.box_h / 2.0, w: cat.box_w, h: cat.box_h }
+        s.open(scene.Group { role: .Node, class: "node category-box", id: cat_text, bounds: .Some(brect) })
+        s.shape(scene.Shape { geom: .Box { rect: brect, radius: 4.0 }, fill: .Surface, stroke: .Border })
+        scene.put(mut s, cat.label, end_x, box_y, .Middle, .Ink)
+        s.close()
+        s.close()
+    }
+
+    let hrect = scene.Rect { x: ox, y: oy - head_h / 2.0, w: head_w, h: head_h }
+    let r = head_h / 2.0
+    let head_id = model.nodes[root].text.clone()
+    s.open(scene.Group { role: .Node, class: "node head", id: head_id, bounds: .Some(hrect) })
+    s.shape(scene.Shape {
+        geom: .Path { segs: [
+            .Move { x: ox, y: oy - r },
+            .Line { x: ox + head_w - r, y: oy - r },
+            .Arc { rx: r, ry: r, large: false, sweep: true, x: ox + head_w - r, y: oy + r },
+            .Line { x: ox, y: oy + r },
+            .Close,
+        ] },
+        fill: .Surface, stroke: .Border,
+    })
+    scene.put(mut s, head, ox + 12.0 + head.width / 2.0, oy, .Middle, .Ink)
+    s.close()
+    s
+}
+
+@derive(Copy)
+struct Order {
+    node: u64,
+    depth: u64,
+    parent: i64,
+}
+
+@derive(Copy)
+struct Placed {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+priv fn down_draw<M: scene.Measure>(model: Ishikawa, options: scene.Options, m: M) -> scene.Scene {
+    let size = options.font_size
+    let small = std.f64.round(size * 0.875)
+    let pad = options.padding
+    let title = if model.title is .Some(t) && !t.is_empty() {
+        scene.layout(t, scene.Font { size, bold: true }, .Some(title_room(options)), false, m)
+    } else { scene.Label {} }
+    let title_h = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let root_opt = model.root
+    if root_opt is .None {
+        return empty_scene(model, title, pad, title_h)
+    }
+    let root = root_opt.unwrap_or(0)
+    let room = std.f64.max(140.0, (options.max_width ?? 320.0) - 2.0 * pad)
+    let title_w = title.width
+    let order: Vec<Order> = []
+    let stack: Vec<Order> = []
+    stack.push(Order { node: root, depth: 0, parent: -1 })
+    let max_depth: u64 = 0
+    while stack.len() > 0 {
+        let entry = stack.pop() catch { NotFound => break }
+        let idx = order.len()
+        max_depth = std.num.max(max_depth, entry.depth)
+        let kids = model.nodes[entry.node].children
+        let n = kids.len()
+        let k: u64 = 0
+        while k < n {
+            let ci = n - 1 - k
+            stack.push(Order { node: kids[ci], depth: entry.depth + 1, parent: idx.to_i64() })
+            k += 1
+        }
+        order.push(entry)
+    }
+    let indent = std.f64.min(20.0, std.f64.max(2.0, (room - 120.0) / std.num.max(max_depth, 1).to_f64()))
+    let labels: Vec<scene.Label> = []
+    let placed: Vec<Placed> = []
+    let y = pad + title_h
+    let width = title_w
+    for oi in 0..order.len() {
+        let entry = order[oi]
+        let x = pad + entry.depth.to_f64() * indent
+        let label_room = std.f64.max(60.0, room - entry.depth.to_f64() * indent - 20.0)
+        let font = if entry.depth < 2 {
+            scene.Font { size, bold: true }
+        } else {
+            scene.Font { size: small }
+        }
+        let raw = model.nodes[entry.node].text.clone()
+        let label = scene.layout(raw, font, .Some(label_room), false, m)
+        if label.width > label_room { label = scene.shorten(label, label_room, m) }
+        let w = label.width + 20.0
+        let h = label.height + 12.0
+        labels.push(label)
+        placed.push(Placed { x, y, w, h })
+        width = std.f64.max(width, x - pad + w)
+        y = y + h + 12.0
+    }
+    let total_width = std.f64.ceil(width + 2.0 * pad)
+    let height = std.f64.ceil(std.f64.max(pad + title.height, y - 12.0) + pad)
+    let name: Option<str> = if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let s = scene.Scene { kind: "ishikawa", width: total_width, height, title: name }
+    if title.width > 0.0 {
+        s.open(scene.Group { role: .Plain, class: "title" })
+        scene.put(mut s, title, total_width / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+        s.close()
+    }
+    for oi in 0..order.len() {
+        let entry = order[oi]
+        let p = placed[oi]
+        if entry.parent >= 0 {
+            let pi = entry.parent.to_u64()
+            let pp = placed[pi]
+            let gx = pp.x + indent / 2.0
+            let cy = p.y + p.h / 2.0
+            let eid = "edge-$oi"
+            s.open(scene.Group { role: .Edge, class: "edge", id: eid })
+            s.shape(scene.Shape {
+                geom: .Path { segs: [
+                    .Move { x: gx, y: pp.y + pp.h },
+                    .Line { x: gx, y: cy },
+                    .Line { x: p.x, y: cy },
+                ] },
+                stroke: .Border, width: 1.0,
+            })
+            s.close()
+        }
+        let framed = entry.depth < 2
+        let rect = scene.Rect { x: p.x, y: p.y, w: p.w, h: p.h }
+        let id_text = model.nodes[entry.node].text.clone()
+        let role_class = if entry.depth == 0 { "node head" } else if entry.depth == 1 { "node category-box" } else { "node cause" }
+        s.open(scene.Group { role: .Node, class: role_class, id: id_text, bounds: .Some(rect) })
+        if framed {
+            let radius = if entry.depth == 0 { 12.0 } else { 4.0 }
+            s.shape(scene.Shape { geom: .Box { rect, radius }, fill: .Surface, stroke: .Border })
+        }
+        scene.put(mut s, labels[oi], p.x + p.w / 2.0, p.y + p.h / 2.0, .Middle, .Ink)
+        s.close()
+    }
+    s
+}

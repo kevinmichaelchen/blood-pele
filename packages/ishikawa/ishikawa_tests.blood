@@ -1,0 +1,196 @@
+namespace ishikawa
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, scene.TableMeasure {})
+}
+
+priv fn model_of(text: str) -> Ishikawa fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn corpus_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("ishikawa-beta\n    Blurry Photo\n    Process\n        Out of focus\n        Shutter speed too slow\n        Protective film not removed\n        Beautification filter applied\n    User\n        Shaky hands\n    Equipment\n        LENS\n            Inappropriate lens\n            Damaged lens\n            Dirty lens\n        SENSOR\n            Damaged sensor\n            Dirty sensor\n    Environment\n        Subject moved too quickly\n        Too dark\n")
+    out
+}
+
+test "every corpus example renders and passes the checker" {
+    for text in corpus_inputs() {
+        let s = drawn_table(text) catch {
+            e => { dbg("corpus failed: ${e.message()}"); assert false; scene.Scene { kind: "ishikawa", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        for f in faults { dbg("corpus fault: $f") }
+        assert faults.is_empty()
+    }
+}
+
+test "causes nest by indentation below the first cause" {
+    let m = model_of("ishikawa\nEffect\n  One\n    One A\n    One B\n  Two\n")?
+    assert m.title == .None
+    assert m.nodes.len() == 5
+    assert m.nodes[0].text == "Effect"
+    assert m.nodes[0].children.len() == 2
+    assert m.nodes[1].text == "One" && m.nodes[1].children.len() == 2
+    assert m.nodes[2].text == "One A" && m.nodes[3].text == "One B"
+    assert m.nodes[4].text == "Two"
+}
+
+test "header variants and trailing text parse" {
+    assert model_of("ISHIKAWA-BETA\nEffect\n  Cause")?.nodes.len() == 2
+    assert model_of("ishikawa\nEffect\n  Cause")?.nodes.len() == 2
+    let m = model_of("ishikawa foo\n Effect\n  Cause")?
+    assert m.nodes[0].text == "foo"
+    assert m.nodes[1].text == "Effect"
+}
+
+test "draws spine, head, category boxes, cause labels and edges" {
+    let s = drawn_table("---\ntitle: Blurry\n---\nishikawa\nEffect\n  Cat\n    Cause\n")?
+    assert s.kind == "ishikawa"
+    assert count_role(s, .Node) == 2
+    assert count_role(s, .Label) == 1
+    assert count_role(s, .Edge) == 2
+    let svg = scene.to_svg(s)
+    assert svg.contains("Blurry")
+    assert svg.contains("Effect")
+    assert svg.contains("Cause")
+    assert scene.check(s).is_empty()
+}
+
+test "max width turns to a narrow vertical layout" {
+    let text = "ishikawa\nA long effect heading\n  A category with a long name\n    A very long cause label that needs to wrap when space is short\n"
+    let wide = drawn_table(text)?
+    let narrow = drawn_table(text, scene.Options { max_width: .Some(220.0) })?
+    assert narrow.width <= 220.0
+    assert narrow.width < wide.width
+    assert scene.check(narrow).is_empty()
+}
+
+test "empty ishikawa draws a small blank canvas" {
+    let s = drawn_table("ishikawa\n")?
+    assert s.width > 0.0 && s.height > 0.0
+    assert scene.check(s).is_empty()
+}
+
+test "deep nesting finishes or fails clearly" {
+    let deep = "ishikawa\nEffect\n"
+    let pad = ""
+    for i in 0..300 {
+        pad.push(" ")
+        deep.push(pad)
+        deep.push("C$i\n")
+    }
+    let s = drawn_table(deep)?
+    assert scene.check(s).is_empty()
+    let huge = "ishikawa\nEffect\n"
+    let pad2 = ""
+    for i in 0..5000 {
+        pad2.push(" ")
+        huge.push(pad2)
+        huge.push("C$i\n")
+    }
+    let handled = drawn_table(huge) catch {
+        scene.Error.Limit { .. } => {
+            let ok = scene.Scene { kind: "ishikawa", width: 1.0, height: 1.0 }
+            ok
+        }
+        e => { dbg("huge ishikawa failed unexpectedly: ${e.message()}"); assert false; scene.Scene { kind: "ishikawa", width: 1.0, height: 1.0 } }
+    }
+    assert handled.width > 0.0
+}
+
+test "random valid ishikawa diagrams pass the checker" (seed: u64, mut random: std.Tape) {
+    let words = ["Cause", "Long cause label text", "Short", "Check valve", "Too hot to touch", "A"]
+    let iter: u64 = 0
+    while iter < 20 {
+        let text = "ishikawa\n"
+        let cats = random.pick(6) + 1
+        let effect = words[random.pick(words.len())]
+        text.push(" $effect\n")
+        for ci in 0..cats {
+            let pad = ""
+            for _ in 0..(1 + (ci % 3) * 2) { pad.push(" ") }
+            let cat = words[random.pick(words.len())]
+            text.push("$pad$cat\n")
+            let causes = random.pick(5)
+            for _ in 0..causes {
+                let sub = ""
+                let depth = random.pick(3) + 1
+                for _ in 0..(1 + depth * 2) { sub.push(" ") }
+                let cause = words[random.pick(words.len())]
+                text.push("$sub$cause\n")
+            }
+        }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(180.0 + random.pick(500).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            e => { dbg("random ishikawa failed: ${e.message()} for $text"); assert false; scene.Scene { kind: "ishikawa", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        for f in faults { dbg("random ishikawa fault: $f for: $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "mutated ishikawa text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = [
+        "ishikawa-beta\n    Blurry Photo\n    Process\n        Out of focus\n    User\n        Shaky hands\n",
+        "ishikawa\nEffect\n  Cause\n    Sub\n",
+    ]
+    let fragments = ["", "\n", "  ", "    ", "<b>x</b>", "%%", "---", "Effect", ":", "\"", "🚀", "title "]
+    let iter: u64 = 0
+    while iter < 40 {
+        let text = bases[random.pick(bases.len())].clone()
+        let edits = random.pick(4) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            if kind == 0 {
+                next.push(text[0..cut].clone())
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            } else if kind == 1 {
+                next.push(text[0..cut].clone())
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

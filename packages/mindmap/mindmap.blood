@@ -1,0 +1,264 @@
+/// Mindmap diagrams: syntax, model and parser.
+namespace mindmap
+
+pub struct Node {
+    pub node_id: str,
+    pub label: str,
+    pub shape: u32 = 0,
+    pub icon: Option<str> = .None,
+    pub css_class: str = "",
+    pub level: i64 = 0,
+    pub depth: u64 = 0,
+    pub parent: i64 = -1,
+    pub children: Vec<u64> = [],
+    pub section: u32 = 0,
+    pub is_root: bool = false,
+}
+
+pub struct Mindmap {
+    pub title: Option<str> = .None,
+    pub nodes: Vec<Node> = [],
+}
+
+/// Length and text of a shape opening delimiter at `at`.
+priv fn opener_at(text: str, at: u64) -> Option<(str, u64)> {
+    let n = text.len()
+    if at >= n { return .None }
+    let b = text.byte(at)
+    let nb = if at + 1 < n { text.byte(at + 1) } else { 0 }
+    if b == 91 { return .Some(("[", 1)) }
+    if b == 40 {
+        if nb == 40 { return .Some(("((", 2)) }
+        if nb == 45 { return .Some(("(-", 2)) }
+        return .Some(("(", 1))
+    }
+    if b == 41 {
+        if nb == 41 { return .Some(("))", 2)) }
+        return .Some((")", 1))
+    }
+    if b == 123 && nb == 123 { return .Some(("{{", 2)) }
+    if b == 45 && nb == 41 { return .Some(("-)", 2)) }
+    .None
+}
+
+/// A closing delimiter at `at`, if one starts there.
+priv fn closer_at(text: str, at: u64) -> Option<(str, u64)> {
+    let n = text.len()
+    if at >= n { return .None }
+    let b = text.byte(at)
+    let nb = if at + 1 < n { text.byte(at + 1) } else { 0 }
+    if b == 41 {
+        if nb == 41 { return .Some(("))", 2)) }
+        return .Some((")", 1))
+    }
+    if b == 40 {
+        if nb == 40 { return .Some(("((", 2)) }
+        if nb == 45 { return .Some(("(-", 2)) }
+        return .Some(("(", 1))
+    }
+    if b == 93 { return .Some(("]", 1)) }
+    if b == 45 && nb == 41 { return .Some(("-)", 2)) }
+    if b == 125 && nb == 125 { return .Some(("}}", 2)) }
+    .None
+}
+
+priv fn shape_type(start: str, end: str) -> u32 {
+    if start == "[" { return 2 }
+    if start == "(" {
+        if end == ")" { return 1 }
+        return 4
+    }
+    if start == "((" { return 3 }
+    if start == ")" { return 4 }
+    if start == "))" { return 5 }
+    if start == "{{" { return 6 }
+    0
+}
+
+priv fn find_md_close(text: str, from: u64) -> Option<u64> {
+    let n = text.len()
+    let at = from
+    while at + 1 < n {
+        if text.byte(at) == 96 && text.byte(at + 1) == 34 { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn opener_pos(text: str) -> Option<u64> {
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        if opener_at(text, at) is .Some(_) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// Whether a quoted label opened on this line is still waiting for its closing quote.
+priv fn needs_more(text: str) -> bool {
+    let found = opener_pos(text)
+    if found is .None { return false }
+    let at = found.unwrap_or(0)
+    let (_, oplen) = opener_at(text, at) ?? ("", 0)
+    let pos = at + oplen
+    if pos >= text.len() || text.byte(pos) != 34 { return false }
+    let n = text.len()
+    if pos + 1 < n && text.byte(pos + 1) == 96 {
+        if find_md_close(text, pos + 2) is .Some(_) { return false }
+        return true
+    }
+    let close = text.find_from("\"", pos + 1) catch { NotFound => return true }
+    let _ = close
+    false
+}
+
+struct ParsedNode {
+    node_id: str,
+    label: str,
+    shape: u32,
+}
+
+priv fn parse_node_text(text: str, line_at: u64) -> ParsedNode fails { scene.Error } {
+    let n = text.len()
+    if n == 0 { fail .Syntax { line: line_at, message: "Expected a node." } }
+    let opener = opener_pos(text)
+    if opener is .None {
+        return ParsedNode { node_id: text.clone(), label: text.clone(), shape: 0 }
+    }
+    let at = opener.unwrap_or(0)
+    let (start, oplen) = opener_at(text, at) ?? ("", 0)
+    let id = text[0..at].trim().clone()
+    let pos = at + oplen
+    let label = ""
+    let end_pos: u64 = 0
+    if pos < n && text.byte(pos) == 34 {
+        if pos + 1 < n && text.byte(pos + 1) == 96 {
+            let close_opt = find_md_close(text, pos + 2)
+            if close_opt is .None {
+                fail .Syntax { line: line_at, message: "A quoted label has no closing quote." }
+            }
+            let close = close_opt.unwrap_or(0)
+            label = text[pos + 2..close].clone()
+            end_pos = close + 2
+        } else {
+            let close = text.find_from("\"", pos + 1) catch {
+                NotFound => fail .Syntax { line: line_at, message: "A quoted label has no closing quote." }
+            }
+            label = text[pos + 1..close].clone()
+            end_pos = close + 1
+        }
+    } else {
+        let start_label = pos
+        let scanning = true
+        while scanning && pos < n {
+            if closer_at(text, pos) is .Some(_) { break }
+            pos += 1
+        }
+        if pos == start_label {
+            fail .Syntax { line: line_at, message: "Expected a label inside the shape." }
+        }
+        label = text[start_label..pos].clone()
+        end_pos = pos
+    }
+    let close_opt = closer_at(text, end_pos)
+    if close_opt is .None {
+        fail .Syntax { line: line_at, message: "Expected the closing delimiter for the shape." }
+    }
+    let (end, end_len) = close_opt.unwrap_or(("", 0))
+    if !text[end_pos + end_len..n].trim().is_empty() {
+        fail .Syntax { line: line_at, message: "Unexpected text after the node." }
+    }
+    let shape = shape_type(start, end)
+    let node_id = if id.is_empty() { label.clone() } else { id }
+    ParsedNode { node_id, label, shape }
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Mindmap fails { scene.Error } {
+    let m = Mindmap { title: src.title.clone() }
+    let open: Vec<u64> = Vec.new()
+    let base: Option<u64> = .None
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        i += 1
+        let text = line.text.clone()
+        let low = std.text.ascii_lower_str(text)
+        if low.starts_with("::icon(") {
+            let close = text.find_from(")", 7) catch {
+                NotFound => fail .Syntax { line: line.at, message: "icon( has no closing parenthesis." }
+            }
+            if !text[close + 1..text.len()].trim().is_empty() {
+                fail .Syntax { line: line.at, message: "Unexpected text after ::icon(...)." }
+            }
+            let inner = text[7..close].clone()
+            if m.nodes.len() > 0 {
+                let last = m.nodes.len() - 1
+                m.nodes[last].icon = .Some(inner)
+            }
+            continue
+        }
+        if text.starts_with(":::") {
+            let klass = text[3..text.len()].trim().clone()
+            if m.nodes.len() > 0 {
+                let last = m.nodes.len() - 1
+                m.nodes[last].css_class = klass
+            }
+            continue
+        }
+        let label_text = text.clone()
+        while needs_more(label_text) {
+            if i >= src.lines.len() {
+                fail .Syntax { line: line.at, message: "A quoted label has no closing quote." }
+            }
+            let next = src.lines[i]
+            i += 1
+            label_text.push("\n")
+            let k: u64 = 0
+            while k < next.indent { label_text.push(" "); k += 1 }
+            label_text.push(next.text)
+        }
+        let parsed = parse_node_text(label_text, line.at)?
+        let is_root = m.nodes.len() == 0
+        let rel: i64 = if is_root {
+            base = .Some(line.indent)
+            0
+        } else {
+            line.indent.to_i64() - (base ?? line.indent).to_i64()
+        }
+        if is_root {
+            let idx = m.nodes.len()
+            m.nodes.push(Node {
+                node_id: parsed.node_id, label: parsed.label, shape: parsed.shape,
+                level: 0, depth: 0, parent: -1, section: 0, is_root: true,
+            })
+            open.push(idx)
+        } else {
+            while open.len() > 0 && m.nodes[open[open.len() - 1]].level >= rel {
+                let _ = open.pop() catch { NotFound => break }
+            }
+            if open.len() == 0 {
+                fail .Syntax { line: line.at, message: "There can be only one root. No parent could be found for (\"${parsed.label}\")" }
+            }
+            let parent = open[open.len() - 1]
+            let p_is_root = m.nodes[parent].is_root
+            let section: u32 = if p_is_root {
+                (m.nodes[parent].children.len() % 11).to_u32()
+            } else {
+                m.nodes[parent].section
+            }
+            let depth = m.nodes[parent].depth + 1
+            let idx = m.nodes.len()
+            m.nodes.push(Node {
+                node_id: parsed.node_id, label: parsed.label, shape: parsed.shape,
+                level: rel, depth, parent: parent.to_i64(), section,
+            })
+            m.nodes[parent].children.push(idx)
+            open.push(idx)
+        }
+        if m.nodes.len() > options.max_nodes {
+            fail .Limit { what: "mindmap nodes", max: options.max_nodes }
+        }
+    }
+    m
+}
