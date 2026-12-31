@@ -223,7 +223,8 @@ priv fn parse_axis(t_is_x: bool, rest: str, line: u64, mut m: Model, options: sc
     }
     let arrow = find_outside(text, "-->")
     if arrow == std.u64.MAX {
-        fail .Syntax { line, message: "The y-axis needs a range such as 0 --> 10." }
+        m.y_title = unquote(text)
+        return
     }
     let (title, lo) = split_title_min(text[0..arrow].trim().clone(), line)?
     let hi = parse_num(text[arrow + 3..text.len()].trim().clone(), line, "axis range")?
@@ -436,6 +437,13 @@ priv fn put_label_group(mut s: scene.Scene, l: scene.Label, cx: f64, cy: f64, an
     let r = scene.Rect { x: x0 - 1.0, y: cy - l.height / 2.0 - 1.0, w: l.width + 2.0, h: l.height + 2.0 }
     s.open(scene.Group { role: .Label, class: class.clone(), id: id.clone(), bounds: .Some(r) })
     scene.put(mut s, l, cx, cy, anchor, .Ink)
+    s.close()
+}
+
+priv fn put_turned_group(mut s: scene.Scene, l: scene.Label, cx: f64, cy: f64, class: str, id: str) {
+    let r = scene.Rect { x: cx - l.height / 2.0 - 1.0, y: cy - l.width / 2.0 - 1.0, w: l.height + 2.0, h: l.width + 2.0 }
+    s.open(scene.Group { role: .Label, class: class.clone(), id: id.clone(), bounds: .Some(r) })
+    scene.put_turned(mut s, l, cx, cy, .Ink)
     s.close()
 }
 
@@ -682,9 +690,9 @@ pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Op
 
     let left_title_raw = if show_left_title { if horizontal { model.x_title.clone() } else { model.y_title.clone() } } else { "" }
     let bottom_title_raw = if show_bottom_title { if horizontal { model.y_title.clone() } else { model.x_title.clone() } } else { "" }
-    let left_title = wrapped(left_title_raw, small_font, std.f64.max(1.0, width - 2.0 * pad), 2, m)
+    let left_title = wrapped(left_title_raw, small_font, std.f64.max(1.0, (height - 2.0 * pad) * 0.7), 2, m)
     let bottom_title = wrapped(bottom_title_raw, small_font, std.f64.max(1.0, width - 2.0 * pad), 2, m)
-    let left_title_h = if left_title.height > 0.0 { left_title.height + 4.0 } else { 0.0 }
+    let left_title_w = if left_title.height > 0.0 { left_title.height + 4.0 } else { 0.0 }
 
     // Value range.
     let lo = model.y_min
@@ -738,7 +746,10 @@ pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Op
             std.f64.max(12.0, (width - 2.0 * pad - 80.0 - legend_space_w) * slot - 8.0)
         }
         for cat in model.x_categories {
-            category_labels.push(wrapped(cat, small_font, wrap_at, 2, m))
+            // Leaving out every other name reads better than cutting words in two.
+            let longest = 0.0
+            for word in cat.split(" ") { longest = std.f64.max(longest, m.width(word.clone(), small_font)) }
+            category_labels.push(wrapped(cat, small_font, std.f64.max(wrap_at, std.f64.min(longest + 1.0, 160.0)), 2, m))
         }
     }
     let category_width = 0.0
@@ -764,7 +775,7 @@ pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Op
     if horizontal && show_left_label && model.x_is_band {
         headroom = std.f64.max(headroom, category_height / 2.0 + 4.0)
     }
-    let top = pad + title_space + legend_top_h + left_title_h + headroom
+    let top = pad + title_space + legend_top_h + headroom
     let plot_height = std.f64.max(1.0, height - pad - bottom_space - top)
     let bottom = top + plot_height
 
@@ -809,7 +820,7 @@ pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Op
         if show_left_label {
             for mk in value_left_marks { mut_left_label_w = std.f64.max(mut_left_label_w, mk.label.width) }
         }
-        mut_left = pad + mut_left_label_w + (if show_left_label && mut_left_label_w > 0.0 { 4.0 } else { 0.0 }) + left_tick
+        mut_left = pad + mut_left_label_w + (if show_left_label && mut_left_label_w > 0.0 { 4.0 } else { 0.0 }) + left_tick + left_title_w
         mut_plot_w = std.f64.max(1.0, width - pad - mut_left - legend_space_w - reach)
         // Bottom category or numeric x labels.
         if model.x_is_band {
@@ -890,7 +901,7 @@ pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Op
         if show_left_label {
             for mk in left_cat_marks { mut_left_label_w = std.f64.max(mut_left_label_w, mk.label.width) }
         }
-        mut_left = pad + mut_left_label_w + (if show_left_label && mut_left_label_w > 0.0 { 4.0 } else { 0.0 }) + left_tick
+        mut_left = pad + mut_left_label_w + (if show_left_label && mut_left_label_w > 0.0 { 4.0 } else { 0.0 }) + left_tick + left_title_w
         mut_plot_w = std.f64.max(1.0, width - pad - mut_left - legend_space_w - reach)
         let res = value_marks(mut_val_lo, mut_val_hi, mut_exact, mut_plot_w, 80.0, small_font, max_tick_w, m)
         mut_val_lo = res.1
@@ -956,7 +967,12 @@ pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Op
     let placed: Vec<PlacedLabel> = []
     let bar_index: u64 = 0
     s.open(scene.Group { class: "plot" })
-    for pi in 0..model.plots.len() {
+    // Bars first, so that they never hide a line.
+    let order: Vec<u64> = []
+    for bars in [true, false] {
+        for pi in 0..model.plots.len() { if model.plots[pi].bar == bars { order.push(pi) } }
+    }
+    for pi in order {
         let p = model.plots[pi]
         let idx = pi
         let color = series_paint(palette, idx)
@@ -1221,7 +1237,8 @@ pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Op
     // Axis titles.
     if left_title.height > 0.0 {
         s.open(scene.Group { class: "axis-titles" })
-        put_label_group(mut s, left_title, pad, pad + title_space + legend_top_h + left_title.height / 2.0, .Start, "axis-title", "left-title")
+        let fitted = if left_title.width > plot_height { scene.shorten(left_title, plot_height, m) } else { scene.copy_label(left_title) }
+        put_turned_group(mut s, fitted, pad + fitted.height / 2.0, top + plot_height / 2.0, "axis-title", "left-title")
         s.close()
     }
     if mut_bottom_title.height > 0.0 {

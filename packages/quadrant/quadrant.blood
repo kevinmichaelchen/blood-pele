@@ -398,6 +398,13 @@ priv fn put_label_group(mut s: scene.Scene, l: scene.Label, cx: f64, cy: f64, cl
     s.close()
 }
 
+priv fn put_turned_group(mut s: scene.Scene, l: scene.Label, cx: f64, cy: f64, class: str, id: str) {
+    let r = scene.Rect { x: cx - l.height / 2.0 - 1.0, y: cy - l.width / 2.0 - 1.0, w: l.height + 2.0, h: l.width + 2.0 }
+    s.open(scene.Group { role: .Label, class: class.clone(), id: id.clone(), bounds: .Some(r) })
+    scene.put_turned(mut s, l, cx, cy, .Ink)
+    s.close()
+}
+
 pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
     let base = options.font_size
     let title_size = text_size(src, "quadrantChart.titleFontSize", base)
@@ -432,7 +439,12 @@ pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Op
     let has_x = (model.x_left is .Some(_)) || (model.x_right is .Some(_))
     let has_y = (model.y_bottom is .Some(_)) || (model.y_top is .Some(_))
     let side = std.f64.max(1.0, width - 2.0 * outer)
-    let y_col = if has_y { std.f64.min(std.f64.max(24.0, side * 0.20), 120.0) } else { 0.0 }
+    let outer_h = std.f64.max(1.0, height - 2.0 * outer)
+    let has_x_room = if has_x { 2.0 * line_h(x_axis_size) + x_pad } else { 0.0 }
+    let y_wrap = std.f64.max(1.0, (outer_h - title_space - has_x_room) / 2.0 - 16.0)
+    let y_bottom_label = if model.y_bottom is .Some(t) { wrapped(t.text.clone(), plain_font(y_axis_size), y_wrap, 2, t.markdown, m) } else { scene.Label {} }
+    let y_top_label = if model.y_top is .Some(t) { wrapped(t.text.clone(), plain_font(y_axis_size), y_wrap, 2, t.markdown, m) } else { scene.Label {} }
+    let y_col = std.f64.max(y_bottom_label.height, y_top_label.height)
     let y_space = if has_y { y_col + y_pad } else { 0.0 }
     let w = std.f64.max(1.0, side - y_space)
 
@@ -445,11 +457,7 @@ pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Op
     let x_height = std.f64.max(x_left_label.height, x_right_label.height)
     let x_space = if has_x { x_height + x_pad } else { 0.0 }
 
-    let outer_h = std.f64.max(1.0, height - 2.0 * outer)
     let tall = std.f64.max(1.0, outer_h - title_space - x_space)
-    let y_max_lines = std.f64.max(1.0, std.f64.floor((tall / 2.0) / plain_font(y_axis_size).line_height())).to_u64()
-    let y_bottom_label = if model.y_bottom is .Some(t) && y_col > 0.0 { wrapped(t.text.clone(), plain_font(y_axis_size), y_col, y_max_lines, t.markdown, m) } else { scene.Label {} }
-    let y_top_label = if model.y_top is .Some(t) && y_col > 0.0 { wrapped(t.text.clone(), plain_font(y_axis_size), y_col, y_max_lines, t.markdown, m) } else { scene.Label {} }
 
     let left = outer + (if y_right { 0.0 } else { y_space })
     let top = outer + title_space + (if x_below { 0.0 } else { x_space })
@@ -480,9 +488,8 @@ pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Op
         let qtext: Option<QText> = match k { 0 => model.q1, 1 => model.q2, 2 => model.q3, _ => model.q4 }
         let x = if k == 0 || k == 3 { left + w - tile_w } else { left }
         let y = if k < 2 { top } else { top + tall - tile_h }
-        let fill = if k == 0 || k == 3 { scene.Paint.Surface } else { scene.Paint.SurfaceAlt }
         s.open(scene.Group { role: .Cluster, class: "quadrant", id: "${k + 1}", bounds: .Some(scene.Rect { x, y, w: tile_w, h: tile_h }) })
-        s.shape(scene.Shape { geom: .Box { rect: scene.Rect { x, y, w: tile_w, h: tile_h }, radius: 6.0 }, fill, stroke: .Border })
+        s.shape(scene.Shape { geom: .Box { rect: scene.Rect { x, y, w: tile_w, h: tile_h }, radius: 6.0 }, fill: .Surface, stroke: .Border })
         let avail_h = std.f64.max(tile_h - 2.0 * text_top, line_h(quadrant_size))
         let max_lines = std.f64.max(1.0, std.f64.floor(avail_h / line_h(quadrant_size))).to_u64()
         let lab = if qtext is .Some(t) && tile_w > 20.0 && tile_h > 10.0 {
@@ -519,12 +526,12 @@ pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Op
     if has_y {
         let x = if y_right { left + w + y_pad + y_col / 2.0 } else { left - y_pad - y_col / 2.0 }
         if y_bottom_label.height > 0.0 {
-            let y = if y_top_label.height > 0.0 { top + 3.0 * tall / 4.0 } else { top + tall - y_bottom_label.height / 2.0 }
-            put_label_group(mut s, y_bottom_label, x, y, "axis-label", "y-bottom")
+            let y = if y_top_label.height > 0.0 { top + 3.0 * tall / 4.0 } else { top + tall - y_bottom_label.width / 2.0 }
+            put_turned_group(mut s, y_bottom_label, x, y, "axis-label", "y-bottom")
         }
         if y_top_label.height > 0.0 {
             let y = top + tall / 4.0
-            put_label_group(mut s, y_top_label, x, y, "axis-label", "y-top")
+            put_turned_group(mut s, y_top_label, x, y, "axis-label", "y-top")
         }
     }
     s.close()

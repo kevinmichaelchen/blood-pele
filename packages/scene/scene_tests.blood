@@ -98,3 +98,13 @@ test "emoji are measured at least as wide as they draw" {
 test "the wrap shorthand is a setting" {
     assert read("%%{wrap}%%\npie")?.flag("wrap") == .Some(true)
 }
+
+test "turned text is written and checked standing up" {
+    let s = Scene { kind: "x", width: 30.0, height: 100.0 }
+    s.text(Text { text: "side", x: 20.0, y: 50.0, width: 80.0, font: Font {}, turned: true })
+    assert check(s).is_empty()
+    assert to_svg(s).contains("transform=\"rotate(-90 20 50)\"")
+    let short = Scene { kind: "x", width: 100.0, height: 30.0 }
+    short.text(Text { text: "side", x: 50.0, y: 15.0, width: 80.0, font: Font {}, turned: true })
+    assert check(short).len() == 1
+}

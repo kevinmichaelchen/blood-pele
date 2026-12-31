@@ -1113,45 +1113,31 @@ pub fn shorten<M: Measure>(l: Label, room: f64, m: M) -> Label {
 
 /// Adds a laid-out label to a scene, centred vertically on `cy`.
 pub fn put(mut sc: Scene, l: Label, x: f64, cy: f64, anchor: Anchor, paint: Paint) {
-    let n = l.lines.len()
     let top = cy - l.height / 2.0
-    for i in 0..n {
-        let line = l.lines[i]
-        if line.runs.len() == 0 || line.width <= 0.0 { continue }
-        let slot = top + (i.to_f64() + 0.5) * l.line_height
-        let y = l.font.baseline(slot)
-        if line.runs.len() == 1 && !line.runs[0].underline && !line.runs[0].strike && line.runs[0].shift == .Normal {
-            let r = line.runs[0]
-            sc.text(Text {
-                text: r.text.clone(),
-                x,
-                y,
-                width: line.width,
-                font: r.font,
-                anchor,
-                paint,
-            })
-        } else {
-            let truns: Vec<TextRun> = []
-            for r in line.runs {
-                truns.push(TextRun {
-                    text: r.text.clone(),
-                    font: r.font,
-                    underline: r.underline,
-                    strike: r.strike,
-                    shift: r.shift,
-                })
-            }
-            sc.text(Text {
-                text: line.text.clone(),
-                x,
-                y,
-                width: line.width,
-                font: l.font,
-                anchor,
-                paint,
-                runs: truns,
-            })
-        }
+    for i in 0..l.lines.len() {
+        put_line(mut sc, l, i, x, l.font.baseline(top + (i.to_f64() + 0.5) * l.line_height), anchor, paint, false)
     }
+}
+
+/// Adds a label that reads upwards, centred on a point.
+pub fn put_turned(mut sc: Scene, l: Label, cx: f64, cy: f64, paint: Paint) {
+    let left = cx - l.height / 2.0
+    for i in 0..l.lines.len() {
+        put_line(mut sc, l, i, l.font.baseline(left + (i.to_f64() + 0.5) * l.line_height), cy, .Middle, paint, true)
+    }
+}
+
+priv fn put_line(mut sc: Scene, l: Label, i: u64, x: f64, y: f64, anchor: Anchor, paint: Paint, turned: bool) {
+    let line = l.lines[i]
+    if line.runs.len() == 0 || line.width <= 0.0 { return }
+    let r = line.runs[0]
+    if line.runs.len() == 1 && !r.underline && !r.strike && r.shift == .Normal {
+        sc.text(Text { text: r.text.clone(), x, y, width: line.width, font: r.font, anchor, paint, turned })
+        return
+    }
+    let runs: Vec<TextRun> = []
+    for run in line.runs {
+        runs.push(TextRun { text: run.text.clone(), font: run.font, underline: run.underline, strike: run.strike, shift: run.shift })
+    }
+    sc.text(Text { text: line.text.clone(), x, y, width: line.width, font: l.font, anchor, paint, runs, turned })
 }

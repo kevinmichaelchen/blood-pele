@@ -547,7 +547,7 @@ priv fn build<M: scene.Measure>(model: Model, src: scene.Source, options: scene.
             segs.push(.Line { x: origin_x + u.0 * spoke, y: origin_y + u.1 * spoke })
         }
         s.open(scene.Group { class: "axes" })
-        s.shape(scene.Shape { geom: .Path { segs }, stroke: .SurfaceAlt, width: 1.0 })
+        s.shape(scene.Shape { geom: .Path { segs }, stroke: .Border, width: 1.0 })
         s.close()
     }
 

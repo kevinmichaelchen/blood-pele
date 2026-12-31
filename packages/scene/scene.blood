@@ -91,6 +91,8 @@ pub struct Text {
     pub paint: Paint = .Ink
     /// Styled runs from left to right. Empty means the whole line is `text` in `font`.
     pub runs: Vec<TextRun> = []
+    /// Turned a quarter about its own point, so that it reads upwards.
+    pub turned: bool = false
 }
 
 /// What a group means. The checker's rules depend on it.

@@ -200,6 +200,13 @@ priv fn write_text(mut out: std.bytes.Bytes, t: Text, base: f64, colors: Colors)
         .Middle => out.push_str(" text-anchor=\"middle\""),
         .End => out.push_str(" text-anchor=\"end\""),
     }
+    if t.turned {
+        out.push_str(" transform=\"rotate(-90 ")
+        num(mut out, t.x)
+        out.push_byte(' ')
+        num(mut out, t.y)
+        out.push_str(")\"")
+    }
     if !t.runs.is_empty() { out.push_str(" xml:space=\"preserve\"") }
     if t.font.size != base { attr(mut out, "font-size", t.font.size) }
     if t.font.bold { out.push_str(" font-weight=\"bold\"") }

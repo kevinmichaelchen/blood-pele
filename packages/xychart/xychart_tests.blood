@@ -389,3 +389,10 @@ test "mutated xychart text never traps or hangs" (seed: u64, mut random: std.Tap
         iter += 1
     }
 }
+
+test "a value axis may have only a title" {
+    let src = scene.read("xychart-beta\nx-axis [a, b]\ny-axis \"Score\"\nbar [3, 8]")?
+    let model = parse(src)?
+    assert model.y_title == "Score"
+    assert !model.has_set_y
+}

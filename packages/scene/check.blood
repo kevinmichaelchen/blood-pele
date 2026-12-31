@@ -75,7 +75,10 @@ priv fn border_gap(p: Pt, r: Rect) -> f64 {
 
 priv fn Text.bounds(t: Text) -> Rect {
     let x = match t.anchor { .Start => t.x, .Middle => t.x - t.width / 2.0, .End => t.x - t.width }
-    Rect { x, y: t.y - t.font.size * 0.75, w: t.width, h: t.font.size * 0.95 }
+    let rise = t.font.size * 0.75
+    let h = t.font.size * 0.95
+    if t.turned { return Rect { x: t.x - rise, y: t.y - (x - t.x + t.width), w: h, h: t.width } }
+    Rect { x, y: t.y - rise, w: t.width, h }
 }
 
 priv fn inside(inner: Rect, outer: Rect) -> bool {
