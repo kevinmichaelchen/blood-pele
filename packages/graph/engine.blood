@@ -472,7 +472,15 @@ priv fn orient_edges(in_edges: [LEdgeIn], item_kinds: [u8]) -> Oriented {
         orig_edges[cpos] = e.to_u32()
         oc[u] = cpos + 1
     }
+    let has_blocks = for k in item_kinds { if k == 1 { break true } } else { false }
     let starts: Vec<u32> = []
+    // An item that nothing leads to is where the diagram begins, so it comes before any group.
+    if has_blocks {
+        let entered: Vec<bool> = Vec.filled(n_u, false)
+        for v in rto { entered[v.to_u64()] = true }
+        for i in 0..n_u { if !entered[i] && orig_off[i + 1] > orig_off[i] { starts.push(i.to_u32()) } }
+    }
+    let has_entry = !starts.is_empty()
     for phase in 0..2 {
         for i in 0..n_u {
             let is_block = if i < item_kinds.len() { item_kinds[i] != 0 } else { false }
@@ -480,8 +488,7 @@ priv fn orient_edges(in_edges: [LEdgeIn], item_kinds: [u8]) -> Oriented {
         }
     }
     let (rev, turned) = back_edges(starts, orig_off, orig_edges, rto)
-    let has_blocks = for k in item_kinds { if k == 1 { break true } } else { false }
-    if turned > 1 && has_blocks {
+    if turned > 1 && has_blocks && !has_entry {
         // The order things were written in is what people expect. Between groups, though, each
         // arrow turned round is a long detour, so fewer of those is better.
         let (rev2, turned2) = back_edges(flow_order(n_u, rfrom, rto), orig_off, orig_edges, rto)

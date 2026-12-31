@@ -81,10 +81,13 @@ priv fn drop_dupes(points: Vec<P>) -> Vec<P> {
 
 priv fn corner_radius(cur: P, obstacles: [scene.Rect]) -> f64 {
     if obstacles.len() > 300 { return 2.5 }
+    // Rounding cuts a corner by about a third of the radius, towards the inside.
+    let best = 8.0
     for r in obstacles {
-        if r.grow(14.0).contains(cur.x, cur.y) { return 2.0 }
+        if r.grow(5.0).contains(cur.x, cur.y) { return 2.0 }
+        if r.grow(14.0).contains(cur.x, cur.y) { best = 6.0 }
     }
-    8.0
+    best
 }
 
 pub fn make_route(raw: Vec<P>, curve: Curve, sm: Marker, em: Marker, obstacles: [scene.Rect], kind: RouteKind) -> RouteResult {

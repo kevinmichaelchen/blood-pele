@@ -318,7 +318,7 @@ priv fn draw_composites(mut s: scene.Scene, model: Model, cviews: Vec<CView>, la
         } else { "" }
         let classes = if cont.state is .Some(si) { model.states[si].classes.clone() } else { [] }
         let href = link_for(model, owner_id, classes, label_raw)
-        let fill: scene.Paint = if st.fill is .Some(c) { flowchart.style_paint_color(c) } else { .SurfaceAlt }
+        let fill: scene.Paint = if st.fill is .Some(c) { flowchart.style_paint_color(c) } else { .Surface }
         let stroke = if st.stroke is .Some(c) { flowchart.style_paint_color(c) } else { scene.Paint.Border }
         let width = st.stroke_width ?? 1.0
         let dash: scene.Dash = st.dash ?? .Solid
@@ -427,7 +427,39 @@ priv fn node_poly(gv: GView, r: scene.Rect) -> Vec<flowchart.P> {
     out
 }
 
-priv fn draw_edges(mut s: scene.Scene, eviews: Vec<EView>, lay: graph.Layout, ox: f64, oy: f64, nrects: Vec<scene.Rect>, npolys: Vec<Vec<flowchart.P>>, curve: flowchart.Curve) {
+/// Brings lines together on the middle of a start, end or choice mark, which is too small for
+/// lines side by side, and makes lines at a fork or join bar straight where the bar is long enough.
+/// `near` is the point on the mark, `next` and `far` the two that follow along the route.
+priv fn settle(mut pts: Vec<flowchart.P>, near: u64, next: u64, far: u64, kind: GKind, r: scene.Rect) {
+    let upright = std.f64.abs(pts[near].x - pts[next].x) < 0.5
+    let at = if upright { r.x + r.w / 2.0 } else { r.y + r.h / 2.0 }
+    match kind {
+        .Start | .End | .Choice => {}
+        .Fork | .Join => {
+            at = if upright { pts[far].x } else { pts[far].y }
+            let lo = if upright { r.x } else { r.y }
+            let hi = lo + if upright { r.w } else { r.h }
+            if at < lo + 5.0 || at > hi - 5.0 { return }
+        }
+        _ => return,
+    }
+    if upright { pts[near].x = at; pts[next].x = at } else { pts[near].y = at; pts[next].y = at }
+}
+
+/// Slides a straight line between a box and a start, end or choice mark onto the mark's middle.
+priv fn straighten(mut pts: Vec<flowchart.P>, from: GKind, a: scene.Rect, to: GKind, b: scene.Rect) {
+    let from_mark = from is .Start | .End | .Choice
+    if from_mark == (to is .Start | .End | .Choice) { return }
+    let (mark, other) = if from_mark { (a, b) } else { (b, a) }
+    let upright = std.f64.abs(pts[0].x - pts[1].x) < 0.5
+    let at = if upright { mark.x + mark.w / 2.0 } else { mark.y + mark.h / 2.0 }
+    let lo = if upright { other.x } else { other.y }
+    let hi = lo + if upright { other.w } else { other.h }
+    if at < lo + 6.0 || at > hi - 6.0 { return }
+    for i in 0..2 { if upright { pts[i].x = at } else { pts[i].y = at } }
+}
+
+priv fn draw_edges(mut s: scene.Scene, eviews: Vec<EView>, gviews: Vec<GView>, lay: graph.Layout, ox: f64, oy: f64, nrects: Vec<scene.Rect>, npolys: Vec<Vec<flowchart.P>>, curve: flowchart.Curve) {
     for i in 0..eviews.len() {
         let ev = eviews[i]
         if ev.layout_only { continue }
@@ -436,6 +468,14 @@ priv fn draw_edges(mut s: scene.Scene, eviews: Vec<EView>, lay: graph.Layout, ox
         let pts: Vec<flowchart.P> = []
         for p in raw_pts { pts.push(shift_point(p, ox, oy)) }
         let route_pts = pts.clone()
+        let n = pts.len()
+        if n == 2 && ev.from_ep is .Node(a) && ev.to_ep is .Node(b) {
+            straighten(mut route_pts, gviews[a.to_u64()].kind, nrects[a.to_u64()], gviews[b.to_u64()].kind, nrects[b.to_u64()])
+        }
+        if lay.edges[i].curved && !ev.note_edge && n >= 4 {
+            if ev.from_ep is .Node(a) { settle(mut route_pts, 0, 1, 2, gviews[a.to_u64()].kind, nrects[a.to_u64()]) }
+            if ev.to_ep is .Node(b) { settle(mut route_pts, n - 1, n - 2, n - 3, gviews[b.to_u64()].kind, nrects[b.to_u64()]) }
+        }
         match ev.from_ep {
             .Node(n) => {
                 let ni = n.to_u64()
@@ -621,7 +661,12 @@ priv fn build_scene<M: scene.Measure>(model: Model, conf: Conf, root_dir: flowch
         gviews.push(move gv)
     }
     let note_gnode: Vec<u64> = []
-    let note_dummy: Vec<u64> = []
+    // Notes on both sides balance each other. On one side only, they need an unseen twin.
+    let left_notes: Map<str, bool> = Map.new()
+    let right_notes: Map<str, bool> = Map.new()
+    for note in model.notes { if note.left { left_notes.insert(note.owner.clone(), true) } else { right_notes.insert(note.owner.clone(), true) } }
+    let note_dummy: Vec<Option<u64>> = []
+    let dummies: u64 = 0
     for ni in 0..model.notes.len() {
         let gv = measure_note(model.notes[ni], conf, wrap, m)
         gv.id = model.notes[ni].id.clone()
@@ -631,9 +676,12 @@ priv fn build_scene<M: scene.Measure>(model: Model, conf: Conf, root_dir: flowch
         gnodes.push(graph.Node { width: nw, height: nh, parent: .None })
         note_gnode.push(gi)
         gviews.push(move gv)
+        let owner = model.notes[ni].owner.clone()
+        if left_notes.lookup(owner) is .Some(_) && right_notes.lookup(owner) is .Some(_) { note_dummy.push(.None); continue }
+        dummies += 1
         let di = gnodes.len()
         gnodes.push(graph.Node { width: nw, height: nh, parent: .None })
-        note_dummy.push(di)
+        note_dummy.push(.Some(di))
         gviews.push(GView {
             kind: .Hidden,
             style: flowchart.Style {},
@@ -708,6 +756,7 @@ priv fn build_scene<M: scene.Measure>(model: Model, conf: Conf, root_dir: flowch
     }
 
     // A noted state sits in an invisible cluster with its note, beside it across the flow.
+    let wrapped: Map<str, u64> = Map.new()
     for ni in 0..model.notes.len() {
         let note = model.notes[ni]
         let owner_id = note.owner.clone()
@@ -716,31 +765,32 @@ priv fn build_scene<M: scene.Measure>(model: Model, conf: Conf, root_dir: flowch
         let owner_state = model.states[si]
         let owner_ep = endpoint_for(model, owner_id, state_at, state_gnode)
         let note_ep = graph.Endpoint.Node(note_gnode[ni].to_u32())
-        let dummy_ep = graph.Endpoint.Node(note_dummy[ni].to_u32())
-        let s_idx = gclusters.len()
-        let orig_parent: Option<u32> = if owner_state.composite is .Some(c) {
-            let old = gclusters[c].parent
-            gclusters[c].parent = .Some(s_idx.to_u32())
-            old
-        } else {
-            let gi = state_gnode[si] ?? 0
-            let old = gnodes[gi].parent
-            gnodes[gi].parent = .Some(s_idx.to_u32())
-            old
+        let known = wrapped.lookup(owner_id)
+        let s_idx = known ?? gclusters.len()
+        if known is .None {
+            wrapped.insert(owner_id.clone(), s_idx)
+            let orig_parent: Option<u32> = if owner_state.composite is .Some(c) {
+                let old = gclusters[c].parent
+                gclusters[c].parent = .Some(s_idx.to_u32())
+                old
+            } else {
+                let gi = state_gnode[si] ?? 0
+                let old = gnodes[gi].parent
+                gnodes[gi].parent = .Some(s_idx.to_u32())
+                old
+            }
+            let fdir = container_dir(model, owner_state.parent, root_dir)
+            let side: graph.Direction = if vertical(fdir) { .Right } else { .Down }
+            gclusters.push(graph.Cluster {
+                title_width: 0.0,
+                title_height: 0.0,
+                padding: 0.0,
+                parent: orig_parent,
+                direction: .Some(side),
+            })
         }
-        let fdir = container_dir(model, owner_state.parent, root_dir)
-        let side: graph.Direction = if vertical(fdir) { .Right } else { .Down }
-        gclusters.push(graph.Cluster {
-            title_width: 0.0,
-            title_height: 0.0,
-            padding: 0.0,
-            parent: orig_parent,
-            direction: .Some(side),
-        })
         let ngi = note_gnode[ni]
-        let dgi = note_dummy[ni]
         gnodes[ngi].parent = .Some(s_idx.to_u32())
-        gnodes[dgi].parent = .Some(s_idx.to_u32())
         let from_ep = if note.left { note_ep } else { owner_ep }
         let to_ep = if note.left { owner_ep } else { note_ep }
         let from_id = if note.left { note.id.clone() } else { owner_id.clone() }
@@ -756,6 +806,9 @@ priv fn build_scene<M: scene.Measure>(model: Model, conf: Conf, root_dir: flowch
         })
         gedges.push(graph.Edge { from: from_ep, to: to_ep, min_rank_span: 1, label_width: 0.0, label_height: 0.0 })
         // An unseen twin on the other side keeps the state itself aligned with the flow.
+        let dgi = note_dummy[ni] ?? continue
+        gnodes[dgi].parent = .Some(s_idx.to_u32())
+        let dummy_ep = graph.Endpoint.Node(dgi.to_u32())
         let dummy_from = if note.left { owner_ep } else { dummy_ep }
         let dummy_to = if note.left { dummy_ep } else { owner_ep }
         eviews.push(EView {
@@ -772,10 +825,10 @@ priv fn build_scene<M: scene.Measure>(model: Model, conf: Conf, root_dir: flowch
 
     let node_limit = std.f64.min(options.max_nodes.to_f64(), 4000.0).to_u64()
     let edge_limit = std.f64.min(options.max_edges.to_f64(), 8000.0).to_u64()
-    let real_nodes = gviews.len() - note_dummy.len()
+    let real_nodes = gviews.len() - dummies
     if real_nodes > node_limit { fail .Limit { what: "nodes", max: node_limit } }
     if gclusters.len() > node_limit * 3 + 16 { fail .Limit { what: "clusters", max: node_limit * 3 + 16 } }
-    let real_edges = gedges.len() - note_dummy.len()
+    let real_edges = gedges.len() - dummies
     if real_edges > edge_limit { fail .Limit { what: "edges", max: edge_limit } }
     let opt = graph.Options {
         direction: flowchart.graph_dir(root_dir),
@@ -819,7 +872,7 @@ priv fn build_scene<M: scene.Measure>(model: Model, conf: Conf, root_dir: flowch
         npolys.push(node_poly(gviews[i], r))
     }
     draw_composites(mut sc, model, cviews, lay, ox, oy)
-    draw_edges(mut sc, eviews, lay, ox, oy, nrects, npolys, conf.curve)
+    draw_edges(mut sc, eviews, gviews, lay, ox, oy, nrects, npolys, conf.curve)
     draw_edge_labels(mut sc, eviews, lay, ox, oy, conf)
     draw_nodes(mut sc, model, gviews, lay, ox, oy)
     sc

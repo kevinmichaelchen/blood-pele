@@ -1006,3 +1006,12 @@ test "a group that feeds a sibling group sits wholly before it" {
         assert if d == .Down { a.y + a.h <= b.y } else { a.x + a.w <= b.x }
     }
 }
+
+test "a loop through a group still starts at the entry" {
+    let nodes = [Node { width: 14.0, height: 14.0 }, Node { width: 50.0, height: 40.0 }, Node { width: 50.0, height: 40.0, parent: .Some(0) }, Node { width: 50.0, height: 40.0 }]
+    let clusters = [Cluster {}]
+    let edges = [edge(.Node(0), .Node(1)), edge(.Node(1), .Cluster(0)), edge(.Cluster(0), .Node(3)), edge(.Node(3), .Cluster(0)), edge(.Cluster(0), .Node(1)), edge(.Node(3), .Node(1))]
+    let l = layout(nodes, clusters, edges, Options {})?
+    no_faults(nodes, clusters, edges, Options {}, l)
+    assert l.nodes[0].y < l.nodes[1].y && l.nodes[1].y < l.clusters[0].y && l.clusters[0].y < l.nodes[3].y
+}

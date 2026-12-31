@@ -583,3 +583,22 @@ test "mutated state text never traps or hangs" (seed: u64, mut random: std.Tape)
         iter += 1
     }
 }
+
+test "lines meet on the middle of an end mark" {
+    let g = scene.Rect { x: 40.0, y: 100.0, w: 14.0, h: 14.0 }
+    let from = scene.Rect { x: 20.0, y: 0.0, w: 60.0, h: 30.0 }
+    let pts = [flowchart.P { x: 44.0, y: 30.0 }, flowchart.P { x: 44.0, y: 100.0 }].to_vec()
+    straighten(mut pts, .Simple, from, .End, g)
+    assert pts[0].x == 47.0 && pts[1].x == 47.0
+    let bent = [flowchart.P { x: 90.0, y: 30.0 }, flowchart.P { x: 90.0, y: 60.0 }, flowchart.P { x: 50.0, y: 80.0 }, flowchart.P { x: 50.0, y: 100.0 }].to_vec()
+    settle(mut bent, 3, 2, 1, .End, g)
+    assert bent[3].x == 47.0 && bent[2].x == 47.0 && bent[1].x == 90.0
+}
+
+test "a state keeps all of its notes" {
+    let text = "stateDiagram-v2\n a --> b\n note right of a: one\n note right of a: two\n note left of a: three\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    for w in ["one", "two", "three"] { assert svg.contains(">$w<") }
+}

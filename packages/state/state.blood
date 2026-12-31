@@ -74,7 +74,6 @@ struct Frame {
 struct Builder {
     model: Model,
     state_at: Map<str, u64>,
-    note_at: Map<str, u64>,
     start_marks: Map<str, str>,
     end_marks: Map<str, str>,
     frames: Vec<Frame>,
@@ -456,19 +455,11 @@ priv fn parse_acc_descr_block(lines: [scene.Line], start: u64, line: u64) -> (st
     (std.text.join(parts, "\n"), i)
 }
 
-priv fn set_note(mut b: Builder, owner: str, left: bool, text: str, line: u64) {
-    if b.note_at.lookup(owner) is .Some(i) {
-        b.model.notes[i].left = left
-        b.model.notes[i].text = text.clone()
-        b.model.notes[i].line = line
-        return
-    }
+priv fn add_note(mut b: Builder, owner: str, left: bool, text: str, line: u64) {
     let nid_base = "${owner}----note-${b.note_counter}"
     let nid = nid_base.clone()
     b.note_counter += 1
-    let idx = b.model.notes.len()
     b.model.notes.push(Note { id: nid, owner: owner.clone(), left, text: text.clone(), line })
-    b.note_at.insert(owner.clone(), idx)
 }
 
 priv fn parse_note(mut b: Builder, rest: str, line: u64, lines: [scene.Line], next_i: u64) -> u64 fails { scene.Error } {
@@ -492,7 +483,7 @@ priv fn parse_note(mut b: Builder, rest: str, line: u64, lines: [scene.Line], ne
     let tail = id_r.rest.trim().clone()
     if tail.starts_with(":") {
         let text = tail[1..tail.len()].trim().clone()
-        set_note(mut b, owner, left, text, line)
+        add_note(mut b, owner, left, text, line)
         return next_i
     }
     if !tail.is_empty() && !tail.starts_with("#") {
@@ -504,7 +495,7 @@ priv fn parse_note(mut b: Builder, rest: str, line: u64, lines: [scene.Line], ne
         let t = lines[i].text.trim().clone()
         if std.text.ascii_lower_str(t) == "end note" {
             let text = std.text.join(parts, "\n")
-            set_note(mut b, owner, left, text, line)
+            add_note(mut b, owner, left, text, line)
             return i + 1
         }
         if !t.is_empty() { parts.push(t) }
@@ -742,7 +733,6 @@ pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Mo
     let b = Builder {
         model: new_model(src.title),
         state_at: Map.new(),
-        note_at: Map.new(),
         start_marks: Map.new(),
         end_marks: Map.new(),
         frames: [],
