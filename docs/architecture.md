@@ -1,6 +1,6 @@
 # Architecture and plan
 
-A private, from-scratch renderer in Blood, for one user. This replaces the earlier proposal to fork Pele. It may become public later.
+A from-scratch renderer in Blood. This replaces the earlier proposal to fork Pele.
 
 ## Goals
 
