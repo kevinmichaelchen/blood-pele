@@ -120,7 +120,7 @@ priv fn dots_inside_cards(s: scene.Scene) -> bool {
                     _ => {}
                 }
             },
-            .Text(_) => {}
+            .Text(_) | .Icon(_) => {}
         }
     }
     true

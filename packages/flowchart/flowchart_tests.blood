@@ -146,6 +146,23 @@ test "bracket shapes and icons draw placeholders" {
     assert svg.contains("Picture")
 }
 
+test "icon nodes draw a tile with the label outside it" {
+    let text = "flowchart LR\n a@{ icon: \"t:x\", form: \"circle\", label: \"Below the tile\" }\n"
+    text.push(" b@{ icon: \"t:y\", form: square, pos: \"t\", h: 80, label: \"Above\" }\n c@{ icon: \"t:x\" }\n a --> b --> c\n")
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert scene.icon_names(s) == ["t:x", "t:y"]
+    let places: Vec<scene.Rect> = []
+    let labels: Vec<f64> = []
+    for item in s.items {
+        if item is .Icon(i) { places.push(i.rect) }
+        if item is .Text(t) { labels.push(t.y) }
+    }
+    assert places.len() == 3
+    assert labels[0] > places[0].bottom() && labels[1] < places[1].y
+    assert places[1].w > places[0].w && places[2].w == 48.0
+}
+
 test "labels support quotes markdown entities and newlines" {
     let text = "flowchart LR\n"
     text.push(" A[\"This ❤ Unicode\"] --> B[\"`**Bold** _italic_`\"]\n")

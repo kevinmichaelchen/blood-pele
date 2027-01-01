@@ -99,6 +99,11 @@ priv fn edge_style(model: Flowchart, i: u64, e: Edge) -> Style {
     st
 }
 
+priv const ICON_SIDE: f64 = 48.0
+priv const ICON_GAP: f64 = 6.0
+
+priv fn icon_side(n: Node) -> f64 { std.f64.max(n.asset_h ?? ICON_SIDE, 16.0) }
+
 priv fn icon_set(name: str) -> bool {
     match name { "fa" | "fab" | "fas" | "far" | "fal" | "fad" | "fak" => true, _ => false }
 }
@@ -141,7 +146,12 @@ pub fn measure_nodes<M: scene.Measure>(model: Flowchart, conf: Conf, wrap: f64, 
             scene.layout(raw, font, .Some(wrap), n.markdown, m)
         }
         let size = shape_size(n.shape, label.width, label.height)
-        if n.asset {
+        if n.icon.is_some() {
+            let side = icon_side(n)
+            let below = if label.height > 0.0 { ICON_GAP + label.height } else { 0.0 }
+            let shift = (side + ICON_GAP) / 2.0
+            size = ShapeSize { w: std.f64.max(label.width, side), h: side + below, dy: if n.label_above { -shift } else { shift } }
+        } else if n.asset {
             let target = if n.asset_h is .Some(h) { h } else { 48.0 }
             size = ShapeSize {
                 w: std.f64.max(label.width + 36.0, target + 16.0),
@@ -379,6 +389,26 @@ priv fn node_ink(st: Style, shape: Shape) -> scene.Paint {
     style_ink(st, shape_filled(shape))
 }
 
+priv fn draw_icon(mut s: scene.Scene, n: Node, name: str, rect: scene.Rect, st: Style) {
+    let side = icon_side(n)
+    let tile = scene.Rect {
+        x: rect.x + (rect.w - side) / 2.0,
+        y: if n.label_above { rect.y + rect.h - side } else { rect.y },
+        w: side,
+        h: side,
+    }
+    if n.form != .Bare {
+        let geom: scene.Geom = match n.form {
+            .Circle => .Ellipse { cx: tile.x + side / 2.0, cy: tile.y + side / 2.0, rx: side / 2.0, ry: side / 2.0 },
+            .Rounded => .Box { rect: tile, radius: 8.0 },
+            _ => .Box { rect: tile, radius: 0.0 },
+        }
+        s.shape(scene.Shape { geom, fill: paint_of_node(st, .Rect), stroke: stroke_of(st, .Border), width: st.stroke_width ?? 1.0, dash: st.dash ?? .Solid })
+    }
+    let inset = match n.form { .Bare => 0.0, .Circle => 0.22, _ => 0.16 }
+    s.icon(scene.IconPlace { name: name.clone(), rect: tile.grow(-side * inset), ink: style_ink(st, false) })
+}
+
 pub fn draw_nodes(mut s: scene.Scene, model: Flowchart, views: Vec<NodeView>, layout: graph.Layout, ox: f64, oy: f64) {
     for i in 0..model.nodes.len() {
         let n = model.nodes[i]
@@ -391,7 +421,9 @@ pub fn draw_nodes(mut s: scene.Scene, model: Flowchart, views: Vec<NodeView>, la
         let dash: scene.Dash = st.dash ?? .Solid
         let href: Option<str> = if model.links.lookup(n.id) is .Some(u) { .Some(u.clone()) } else { .None }
         s.open(scene.Group { role: .Node, class: "node", id: n.id.clone(), bounds: .Some(rect), href })
-        if n.asset {
+        if n.icon is .Some(name) {
+            draw_icon(mut s, n, name, rect, st)
+        } else if n.asset {
             draw_shape(mut s, .Rect, rect, fill, stroke, width, dash)
             // A small dashed picture mark makes the placeholder clear.
             let inner = scene.Rect { x: rect.x + 8.0, y: rect.y + 8.0, w: rect.w - 16.0, h: rect.h - 16.0 }
@@ -402,7 +434,8 @@ pub fn draw_nodes(mut s: scene.Scene, model: Flowchart, views: Vec<NodeView>, la
             draw_shape(mut s, n.shape, rect, fill, stroke, width, dash)
         }
         if v.has_label && v.label.lines.len() > 0 {
-            let ink = node_ink(st, n.shape)
+            // An icon keeps its label outside the tile, on the page.
+            let ink = if n.icon.is_some() { style_ink(st, false) } else { node_ink(st, n.shape) }
             let label = scene.copy_label(v.label)
             scene.put(mut s, label, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0 + v.dy, .Middle, ink)
         }

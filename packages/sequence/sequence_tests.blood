@@ -213,6 +213,7 @@ priv fn message_faults(s: scene.Scene) -> Vec<str> {
                     }
                 }
             }
+            .Icon(_) => {}
             .Text(t) => {
                 if classes.len() > 0 && classes[classes.len() - 1] == "edge-label" {
                     labels.push(LabelBox { id: ids[ids.len() - 1].clone(), box: text_bounds(t) })

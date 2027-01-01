@@ -241,6 +241,12 @@ test "group edges attach at group borders and reach junctions" {
     assert count_markers(s2, "one-two-0") == 1
 }
 
+test "named icons are asked for and built-in ones are drawn" {
+    let s = drawn("architecture-beta\n group g(logos:aws)[Cloud]\n service a(logos:go)[A] in g\n service b(database)[B] in g\n")?
+    assert scene.check(s).is_empty()
+    assert scene.icon_names(s) == ["logos:aws", "logos:go"]
+}
+
 test "icon and label configuration changes the drawing" {
     let body = "architecture-beta\ngroup g[Group]\nservice a[Alpha] in g\nservice b[Beta] in g\na:R -- L:b"
     let plain = drawn(body)?
@@ -392,7 +398,7 @@ test "bent architecture edges have rounded corners" {
                     }
                 }
             }
-            .Text(_) => {}
+            .Text(_) | .Icon(_) => {}
         }
     }
     assert quads > 0
@@ -413,6 +419,7 @@ test "container fill and title weight match flowchart subgraphs" {
                 }
             },
             .Text(t) => if t.text.contains("Group") { title_bold = t.font.bold },
+            .Icon(_) => {}
         }
     }
     assert fill

@@ -56,7 +56,7 @@ Open issues lists those that name the type. Zoom issues (#105 #112 #113 #130 #13
 ### architecture (`pele:src/diagrams/architecture/`)
 - Header `architecture-beta`. `group` (icon/title/in), `service` (icon-or-icon-text/title/in), `junction` (in), edges with direction letters and `{group}` / `<` `>` markers, `align row|column`, labels, titles, accessibility text.
 - Draws groups as rounded rectangles, services as icon squares with labels, junctions as dots, routed edges with marker heads and edge labels.
-- Built-in icons: database, server, disk, internet, cloud; others come from the `icons` option.
+- Built-in icons: database, server, disk, internet, cloud; others come from the `icons` option. Here they come from Iconify packs, cleaned by `packages/scene/icons.blood`.
 - Config: `architecture.iconSize`, `fontSize`, `padding`. Returns no links.
 - `tighten` fits width; group titles wrap with `titleRoom`.
 

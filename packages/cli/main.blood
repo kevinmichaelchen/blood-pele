@@ -1,6 +1,6 @@
 namespace cli
 
-priv const USAGE: str = "usage: pele [FILE] [-o OUT] [--width PX] [--theme light|dark|css] [--today YYYY-MM-DD] [--check]\nReads standard input when FILE is missing or -.\n"
+priv const USAGE: str = "usage: pele [FILE] [-o OUT] [--width PX] [--theme light|dark|css] [--today YYYY-MM-DD] [--icons PACK.json]... [--check]\nReads standard input when FILE is missing or -.\n"
 
 /// Exit codes: 0 drawn, 1 the diagram or file is at fault, 2 the command is.
 pub fn main() -> u8 {
@@ -23,24 +23,46 @@ priv fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError 
     std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
 }
 
+/// Reads the packs only if the drawing has icons. Names those not found, but draws all the same.
+priv fn find_icons(drawn: scene.Scene, packs: [str]) -> Option<Vec<scene.Icon>> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let found: Vec<scene.Icon> = []
+    let wanted = scene.icon_names(drawn)
+    if wanted.is_empty() { return .Some(found) }
+    for path in packs {
+        let pack = std.sys.Fs.read_text(path)?
+        let some = scene.load_icons(pack, wanted) catch {
+            _ => { std.sys.Stdio.eprintln("pele: $path is not an Iconify JSON pack"); return .None }
+        }
+        found.append_move(move some)
+    }
+    let have: Set<str> = Set.new<str>()
+    for icon in found { have.insert(icon.name.clone()) }
+    for name in wanted {
+        if !have.contains(name) { std.sys.Stdio.eprintln("pele: no usable icon named $name") }
+    }
+    .Some(found)
+}
+
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let file = "-"
     let out: Option<str> = .None
     let options = scene.Options {}
     let colors: scene.Colors = .Variables
     let checking = false
+    let packs: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
         i += 1
         if a == "--check" { checking = true; continue }
         if a == "--help" || a == "-h" { std.sys.Stdio.write_out(USAGE)?; return 0 }
-        if a == "-o" || a == "--width" || a == "--today" || a == "--theme" {
+        if a == "-o" || a == "--width" || a == "--today" || a == "--theme" || a == "--icons" {
             if i == args.len() { return usage() }
             let v = args[i].clone()
             i += 1
             match a {
                 "-o" => out = .Some(v),
+                "--icons" => packs.push(v),
                 "--width" => {
                     let w = std.num.parse_f64(v) ?? 0.0
                     if !std.f64.is_finite(w) || w <= 0.0 { return usage() }
@@ -64,20 +86,16 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { st
         file = a
     }
     let text = if file == "-" { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } else { std.sys.Fs.read_text(file)? }
+    let drawn = pele.layout(text, options, scene.TableMeasure {}) catch {
+        e => { std.sys.Stdio.eprintln("pele: ${e.message()}"); return 1 }
+    }
     if checking {
-        let drawn = pele.layout(text, options, scene.TableMeasure {}) catch {
-            e => { std.sys.Stdio.eprintln("pele: ${e.message()}"); return 1 }
-        }
         let faults = scene.check(drawn)
         for f in faults { std.sys.Stdio.eprintln("fault: $f") }
         if !faults.is_empty() { return 1 }
-        let svg = scene.to_svg(drawn, options, colors)
-        if out is .Some(path) { save(path, svg)? } else { std.sys.Stdio.write_out(svg)? }
-        return 0
     }
-    let svg = pele.render(text, options, colors) catch {
-        e => { std.sys.Stdio.eprintln("pele: ${e.message()}"); return 1 }
-    }
+    let icons = match find_icons(drawn, packs)? { .Some(found) => found, .None => return 1 }
+    let svg = scene.to_svg(drawn, options, colors, icons)
     if out is .Some(path) { save(path, svg)? } else { std.sys.Stdio.write_out(svg)? }
     0
 }

@@ -308,7 +308,30 @@ pub fn safe_link(href: str) -> bool {
     false
 }
 
-pub fn to_svg(s: Scene, options: Options = Options {}, colors: Colors = .Variables) -> str {
+/// Each icon is written once, however often it is used.
+priv fn write_icons(mut out: std.bytes.Bytes, icons: [Icon]) {
+    if icons.is_empty() { return }
+    let done: Set<str> = Set.new<str>()
+    out.push_str("<defs>")
+    for icon in icons {
+        if done.contains(icon.id) { continue }
+        done.insert(icon.id.clone())
+        out.push_str("<symbol")
+        text_attr(mut out, "id", icon.id)
+        out.push_str(" viewBox=\"")
+        for v in [icon.x, icon.y, icon.w] { num(mut out, v); out.push_byte(' ') }
+        num(mut out, icon.h)
+        out.push_byte('"')
+        if icon.colored { out.push_str(" fill=\"#000\"") }
+        out.push_byte('>')
+        out.push_str(icon.body)
+        out.push_str("</symbol>")
+    }
+    out.push_str("</defs>")
+}
+
+/// `icons` holds those from `load_icons`. A box with a cross stands for any other.
+pub fn to_svg(s: Scene, options: Options = Options {}, colors: Colors = .Variables, icons: [Icon] = []) -> str {
     let out = std.bytes.Bytes.with_capacity(1024 + s.items.len() * 120)
     out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"pele pele-${s.kind}\" viewBox=\"0 0 ")
     num(mut out, s.width)
@@ -341,6 +364,9 @@ pub fn to_svg(s: Scene, options: Options = Options {}, colors: Colors = .Variabl
         out.push_str("</desc>")
     }
     if flows(s) { out.push_str(FLOW_STYLE) }
+    write_icons(mut out, icons)
+    let icon_ids: Map<str, str> = Map.new()
+    for icon in icons { icon_ids.insert(icon.name.clone(), icon.id.clone()) }
     // Whether each open group also opened a link.
     let linked: Vec<bool> = []
     for item in s.items {
@@ -364,6 +390,20 @@ pub fn to_svg(s: Scene, options: Options = Options {}, colors: Colors = .Variabl
             }
             .Shape(shape) => write_shape(mut out, shape, colors),
             .Text(t) => write_text(mut out, t, options.font_size, colors),
+            .Icon(icon) => if icon_ids.lookup(icon.name) is .Some(id) {
+                out.push_str("<use")
+                text_attr(mut out, "href", "#$id")
+                attr(mut out, "x", icon.rect.x)
+                attr(mut out, "y", icon.rect.y)
+                attr(mut out, "width", icon.rect.w)
+                attr(mut out, "height", icon.rect.h)
+                paint_attr(mut out, "color", icon.ink, colors)
+                out.push_str("/>")
+            } else {
+                let (frame, cross) = missing_icon(icon.rect, icon.ink)
+                write_shape(mut out, frame, colors)
+                write_shape(mut out, cross, colors)
+            }
         }
     }
     out.push_str("</svg>\n")

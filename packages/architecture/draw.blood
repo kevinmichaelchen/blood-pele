@@ -1411,16 +1411,7 @@ priv fn draw_icon(mut s: scene.Scene, name: str, r: scene.Rect) {
         s.shape(scene.Shape { geom: .Path { segs }, fill: .None, stroke: paint, width: 1.5 })
         return
     }
-    // Neutral placeholder for icons we cannot draw.
-    let rect = scene.Rect { x: cx - k * 0.85, y: cy - k * 0.85, w: 1.7 * k, h: 1.7 * k }
-    s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill: .None, stroke: paint, width: 1.4 })
-    let segs: Vec<scene.Seg> = [
-        .Move { x: rect.x + rect.w * 0.25, y: rect.y + rect.h * 0.25 },
-        .Line { x: rect.x + rect.w * 0.75, y: rect.y + rect.h * 0.75 },
-        .Move { x: rect.x + rect.w * 0.75, y: rect.y + rect.h * 0.25 },
-        .Line { x: rect.x + rect.w * 0.25, y: rect.y + rect.h * 0.75 },
-    ]
-    s.shape(scene.Shape { geom: .Path { segs }, fill: .None, stroke: paint, width: 1.4 })
+    s.icon(scene.IconPlace { name: name.trim().clone(), rect: r })
 }
 
 priv fn add_arrow(mut s: scene.Scene, tip: flowchart.P, away: flowchart.P, paint: scene.Paint) {

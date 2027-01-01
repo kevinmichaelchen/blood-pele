@@ -405,12 +405,23 @@ pub fn apply_node_meta(mut b: Builder, idx: u64, raw: str, line: u64) fails { sc
             set_node_label(mut b, idx, cleaned.0, cleaned.1)
         } else if key == "icon" || key == "img" {
             b.model.nodes[idx].asset = true
-            if val.len() >= 2 && val.starts_with("\"") { b.model.nodes[idx].asset = true }
+            let name = meta_shape_value(val)
+            if key == "icon" && !name.is_empty() { b.model.nodes[idx].icon = .Some(name) }
+        } else if key == "form" {
+            b.model.nodes[idx].form = match meta_shape_value(val) {
+                "square" => .Square,
+                "rounded" => .Rounded,
+                "circle" => .Circle,
+                _ => .Bare,
+            }
+        } else if key == "pos" {
+            b.model.nodes[idx].label_above = meta_shape_value(val) == "t"
         } else if key == "h" || key == "w" {
             let n = std.num.parse_f64(meta_shape_value(val)) ?? 0.0
             if std.f64.is_finite(n) && n > 0.0 && n <= 4000.0 { b.model.nodes[idx].asset_h = .Some(n) }
         }
     }
+    if b.model.nodes[idx].icon.is_some() { b.model.nodes[idx].shape = .Rect }
 }
 
 priv fn consume_meta(mut p: Cur, line: u64) -> str fails { scene.Error } {
