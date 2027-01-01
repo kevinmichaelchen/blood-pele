@@ -5,9 +5,11 @@ A Mermaid-to-SVG renderer written from scratch in [Blood](https://blood-lang.org
 **Status:** the command-line tool draws all 33 of Pele's diagram types. So does the browser viewer, which adds zoom and pan. PNG export and some extras are not built yet. See the [plan](docs/architecture.md).
 
 ```sh
-blood build cli.main --release -o ./pele
-./pele diagram.mmd -o diagram.svg
+mise use github:kevinmichaelchen/blood-pele   # or download from the releases page
+pele diagram.mmd -o diagram.svg
 ```
+
+To build it yourself: `blood build cli.main --release -o ./pele`. `./release.sh VERSION` builds the archives for every platform.
 
 | Option | Effect |
 |---|---|
