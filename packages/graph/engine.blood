@@ -125,6 +125,13 @@ priv fn umax(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
 priv fn fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
 priv fn fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
 
+/// A key beside its id, so that comparing two does not go back to the table of keys.
+@derive(Copy)
+priv struct Keyed { key: f64, id: u32 }
+
+/// Runs this short are sorted in place before merging.
+priv const RUN: u64 = 16
+
 priv fn sort_ids_by_key(move ids: Vec<u32>, keys: [f64]) -> Vec<u32> {
     let n = ids.len()
     if n <= 1 { return ids }
@@ -143,10 +150,29 @@ priv fn sort_ids_by_key(move ids: Vec<u32>, keys: [f64]) -> Vec<u32> {
         }
         return move ids
     }
-    let a = ids
-    let b: Vec<u32> = []
-    for _ in 0..n { b.push(0) }
-    let width: u64 = 1
+    // Most sweeps meet a rank that is already in order.
+    let ordered = for i in 1..n {
+        if keys[ids[i - 1]] > keys[ids[i]] { break false }
+    } else { true }
+    if ordered { return move ids }
+    let a: Vec<Keyed> = Vec.with_capacity(n)
+    for id in ids { a.push(Keyed { key: keys[id], id }) }
+    let from: u64 = 0
+    while from < n {
+        let to = umin(from + RUN, n)
+        for i in from + 1..to {
+            let x = a[i]
+            let j = i
+            while j > from && a[j - 1].key > x.key {
+                a[j] = a[j - 1]
+                j -= 1
+            }
+            a[j] = x
+        }
+        from = to
+    }
+    let b: Vec<Keyed> = Vec.filled(n, Keyed { key: 0.0, id: 0 })
+    let width = RUN
     while width < n {
         let i: u64 = 0
         while i < n {
@@ -154,26 +180,22 @@ priv fn sort_ids_by_key(move ids: Vec<u32>, keys: [f64]) -> Vec<u32> {
             let hi = umin(i + 2 * width, n)
             let l = i
             let r = mid
-            let k = i
-            while k < hi {
-                let take_left = if l >= mid { false } else if r >= hi { true } else {
-                    keys[a[l]] <= keys[a[r]]
-                }
-                if take_left {
+            for k in i..hi {
+                if l < mid && (r >= hi || a[l].key <= a[r].key) {
                     b[k] = a[l]
                     l += 1
                 } else {
                     b[k] = a[r]
                     r += 1
                 }
-                k += 1
             }
-            i += 2 * width
+            i = hi
         }
         std.mem.swap(mut a, mut b)
         width *= 2
     }
-    return move a
+    for i in 0..n { ids[i] = a[i].id }
+    return move ids
 }
 
 priv fn copy_order(ranks: [Vec<u32>]) -> Vec<u32> {
@@ -892,25 +914,28 @@ priv fn ord_less(a: OrdItem, b: OrdItem) -> bool {
 priv fn sort_ord_items(move items: Vec<OrdItem>) -> Vec<OrdItem> {
     let n = items.len()
     if n <= 1 { return move items }
-    if n <= 16 {
-        let i: u64 = 1
-        while i < n {
-            let x = items[i]
-            let j: u64 = i
-            while j > 0 {
-                let prev = items[j - 1]
-                if !ord_less(x, prev) { break }
-                items[j] = prev
+    let ordered = for i in 1..n {
+        if ord_less(items[i], items[i - 1]) { break false }
+    } else { true }
+    if ordered { return move items }
+    let a = items
+    let from: u64 = 0
+    while from < n {
+        let to = umin(from + RUN, n)
+        for i in from + 1..to {
+            let x = a[i]
+            let j = i
+            while j > from && ord_less(x, a[j - 1]) {
+                a[j] = a[j - 1]
                 j -= 1
             }
-            items[j] = x
-            i += 1
+            a[j] = x
         }
-        return move items
+        from = to
     }
-    let a = items
+    if n <= RUN { return move a }
     let b: Vec<OrdItem> = Vec.filled(n, OrdItem { key: 0.0, kind: 0, cluster: 0, vid: 0, order: 0 })
-    let width: u64 = 1
+    let width = RUN
     while width < n {
         let i: u64 = 0
         while i < n {
@@ -1552,6 +1577,29 @@ priv fn cluster_gaps(
     extra
 }
 
+/// What a vertex is drawn towards along one line, and how strongly.
+@derive(Copy)
+priv struct Pull { at: u32, pull: f64 }
+
+/// The pull along each line, in the order of `next`.
+priv fn pulls(ex: Expanded, past: [bool], off: [u64], next: [u32], scope_root: u32, cluster_parent: [u32]) -> Vec<Pull> {
+    let out: Vec<Pull> = Vec.with_capacity(next.len())
+    for v in 0..ex.vr.len() {
+        let home = ex.vhome[v]
+        for p in off[v]..off[v + 1] {
+            let near = next[p]
+            let at = if past[near] && ex.vkind[v] == 0 { next[off[near]] } else { near }
+            let other = ex.vhome[at]
+            let together = if home == NO_U32 || other == NO_U32 { home == other } else {
+                common_home(home, other, scope_root, cluster_parent) != NO_U32
+            }
+            let pull = if (ex.vkind[v] == 0) != (ex.vkind[at] == 0) { 0.000001 } else if !together { CROSS_PULL } else { 1.0 }
+            out.push(Pull { at, pull })
+        }
+    }
+    out
+}
+
 priv fn place_level(
     ex: Expanded,
     vv: [Vec<u32>],
@@ -1607,6 +1655,9 @@ priv fn place_level(
     for v in 0..nv {
         past.push(ex.vkind[v] == 1 && !holds_box[ex.vr[v].to_u64()] && in_off[v + 1] - in_off[v] == 1 && out_off[v + 1] - out_off[v] == 1)
     }
+    // Worked out once, because the passes below go over every line many times.
+    let above = pulls(ex, past, in_off, in_src, scope_root, cluster_parent)
+    let below = pulls(ex, past, out_off, out_dst, scope_root, cluster_parent)
     let desired: Vec<f64> = Vec.filled(nv, 0.0)
     let maxw = pos_width(vv)
     let pva_out: Vec<f64> = Vec.filled(maxw, 0.0)
@@ -1631,29 +1682,13 @@ priv fn place_level(
                         let v = list[i].to_u64()
                         let sum: f64 = 0.0
                         let wsum: f64 = 0.0
-                        let a = in_off[v]
-                        let b = in_off[v + 1]
-                        let p0 = a
-                        while p0 < b {
-                            let u0 = in_src[p0].to_u64()
-                            let u = if past[u0] && ex.vkind[v] == 0 { in_src[in_off[u0]].to_u64() } else { u0 }
-                            let same_region = if ex.vhome[v] == NO_U32 && ex.vhome[u] == NO_U32 { true } else if ex.vhome[v] == NO_U32 || ex.vhome[u] == NO_U32 { false } else { common_home(ex.vhome[v], ex.vhome[u], scope_root, cluster_parent) != NO_U32 }
-                            let wt = if (ex.vkind[v] == 0) != (ex.vkind[u] == 0) { 0.000001 } else if !same_region { CROSS_PULL } else { 1.0 }
-                            sum += xs[u] * wt
-                            wsum += wt
-                            p0 += 1
+                        for p in in_off[v]..in_off[v + 1] {
+                            sum += xs[above[p].at] * above[p].pull
+                            wsum += above[p].pull
                         }
-                        let c = out_off[v]
-                        let d = out_off[v + 1]
-                        let p1 = c
-                        while p1 < d {
-                            let w0 = out_dst[p1].to_u64()
-                            let w = if past[w0] && ex.vkind[v] == 0 { out_dst[out_off[w0]].to_u64() } else { w0 }
-                            let same_region = if ex.vhome[v] == NO_U32 && ex.vhome[w] == NO_U32 { true } else if ex.vhome[v] == NO_U32 || ex.vhome[w] == NO_U32 { false } else { common_home(ex.vhome[v], ex.vhome[w], scope_root, cluster_parent) != NO_U32 }
-                            let wt = if (ex.vkind[v] == 0) != (ex.vkind[w] == 0) { 0.000001 } else if !same_region { CROSS_PULL } else { 1.0 }
-                            sum += xs[w] * wt
-                            wsum += wt
-                            p1 += 1
+                        for p in out_off[v]..out_off[v + 1] {
+                            sum += xs[below[p].at] * below[p].pull
+                            wsum += below[p].pull
                         }
                         desired[v] = if wsum > 0.0 { sum / wsum } else { xs[v] }
                     }
