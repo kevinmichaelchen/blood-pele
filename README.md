@@ -44,3 +44,7 @@ A viewer has `update`, `view`, `setView`, `zoomTo`, `zoomBy`, `reset`, `refresh`
 - [Architecture and plan](docs/architecture.md)
 - [What each diagram type must do](docs/parity.md)
 - [What people report about Pele](docs/research/pele-issues.md)
+
+## Licence
+
+[MIT](LICENSE). Parts based on other projects are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

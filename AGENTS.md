@@ -1,6 +1,6 @@
 # blood-pele
 
-A Mermaid-to-SVG renderer written from scratch in Blood 0.0.28. Private, for one user.
+A Mermaid-to-SVG renderer written from scratch in Blood 0.0.28.
 
 Read [docs/architecture.md](docs/architecture.md) first. [docs/parity.md](docs/parity.md) lists what each diagram type must do.
 
