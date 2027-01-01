@@ -33,10 +33,11 @@ Read [docs/architecture.md](docs/architecture.md) first. [docs/parity.md](docs/p
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood check && blood lint && blood test
+blood check && blood lint && blood test --engine native
 blood build cli.main --release -o ./pele
 ```
 
+- Keep `--engine native`: the same tests take about 15 seconds instead of two minutes. While working on one type, `blood test --engine native packages/<type>` takes about two.
 - Every type needs a random-input test that runs `scene.check` on the result, like the last test in `packages/pie/pie_tests.blood`.
 - Mark boxes, containers and edges with the right `Role`. The checker ignores what is not marked.
 - A package that does not parse blocks every other package's tests. Develop in a scratch workspace and copy in only code that passes.
