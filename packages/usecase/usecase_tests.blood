@@ -205,7 +205,8 @@ test "metadata properties configure actors, use cases, boundaries and edges" {
     assert scene.check(s).is_empty()
     let svg = scene.to_svg(s)
     assert svg.contains("starts")
-    assert !svg.contains("anim")
+    assert svg.contains("class=\"pele-flow\"")
+    assert scene.to_svg(drawn_table(text.replace("fast", "slow"))?).contains("class=\"pele-flow pele-slow\"")
 }
 
 test "direction and max width turn across diagrams down" {
@@ -226,7 +227,7 @@ test "Pele issue 110 routing and repeated relations stay inside the drawing" {
     assert svg.contains("one") && svg.contains("again")
 }
 
-test "Pele issue 152 and 153 style values are safe and animations are not emitted" {
+test "Pele issue 152 and 153 style values are safe and animation CSS is dropped" {
     let text = "usecase-beta\n  actor A\n  B\n  A e1@--> B\n  classDef anim animation: 2s;\n  class e1 anim\n  style B fill:var(--x),stroke:rgb(2,3,4)\n"
     let s = drawn_table(text)?
     assert scene.check(s).is_empty()

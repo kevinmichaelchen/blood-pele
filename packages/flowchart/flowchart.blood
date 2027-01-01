@@ -48,6 +48,7 @@ pub struct Edge {
     pub end_marker: Marker = .None,
     pub min_span: u32 = 1,
     pub curve: Option<Curve> = .None,
+    pub flow: scene.Flow = .Still,
     pub classes: Vec<str> = [],
 }
 

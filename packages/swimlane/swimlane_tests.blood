@@ -211,13 +211,13 @@ test "Pele issue 152 styles drop var and accept rgb colours" {
     assert !svg.contains("rgb(")
 }
 
-test "Pele issue 153 animation settings emit no animation" {
+test "Pele issue 153 animated edges flow and animation CSS is dropped" {
     let text = "swimlane-beta LR\n  A e1@--> B\n  e1@{ animate: true }\n  classDef animate stroke-dasharray: 9,5,animation: dash 25s linear infinite;\n  class e1 animate\n"
     let s = drawn_table(text)?
     assert scene.check(s).is_empty()
     let svg = scene.to_svg(s)
-    assert !svg.contains("anim")
-    assert svg.contains("stroke-dasharray")
+    assert svg.contains("class=\"pele-flow\"")
+    assert !svg.contains("dash 25s")
 }
 
 test "max width turns and tightens a swimlane diagram" {

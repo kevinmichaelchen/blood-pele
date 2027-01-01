@@ -61,12 +61,20 @@ pub enum Geom {
 @derive(Copy, Eq, Show)
 pub enum Dash { Solid, Dashed, Dotted }
 
+/// Whether dashes move along a line, to show which way things go.
+@derive(Copy, Eq, Show)
+pub enum Flow { Still, Slow, Fast }
+
 pub struct Shape {
     pub geom: Geom
     pub fill: Paint = .None
     pub stroke: Paint = .None
     pub width: f64 = 1.0
     pub dash: Dash = .Solid
+    /// A solid line that flows is drawn dashed, as the movement could not be seen otherwise.
+    pub flow: Flow = .Still
+    /// Flows from the end of the path to its start.
+    pub backward: bool = false
 }
 
 @derive(Copy, Eq, Show)

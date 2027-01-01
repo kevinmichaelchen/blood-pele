@@ -58,6 +58,7 @@ struct EdgeView {
     arrow: ArrowKind,
     note_edge: bool,
     semantic: bool,
+    flow: scene.Flow,
     label: scene.Label,
     style: flowchart.Style,
 }
@@ -800,6 +801,7 @@ priv fn build_scene<M: scene.Measure>(model: Model, src: scene.Source, options: 
         if fi == std.u64.MAX || ti == std.u64.MAX { continue }
         let style = resolve_style(model.class_defs, r.classes, r.styles)
         let semantic = r.rtype == .Include || r.rtype == .Extend
+        let flow: scene.Flow = if !r.animate { .Still } else if r.animation == .Some("slow") { .Slow } else { .Fast }
         let label = if semantic {
             let kind = if r.rtype == .Include { "include" } else { "extend" }
             let ef = font_with(style, small)
@@ -817,7 +819,7 @@ priv fn build_scene<M: scene.Measure>(model: Model, src: scene.Source, options: 
         eviews.push(EdgeView {
             from_node: fi, to_node: ti, from_id: r.source.clone(), to_id: r.target.clone(),
             edge_id: r.id.clone(), rtype: r.rtype, arrow: r.arrow, note_edge: false,
-            semantic, label, style,
+            semantic, flow, label, style,
         })
     }
     for n in model.notes {
@@ -828,7 +830,7 @@ priv fn build_scene<M: scene.Measure>(model: Model, src: scene.Source, options: 
         eviews.push(EdgeView {
             from_node: fi, to_node: ti, from_id: n.id.clone(), to_id: n.target.clone(),
             edge_id: "${n.id}-edge", rtype: .Association, arrow: .LineSolid, note_edge: true,
-            semantic: false, label: scene.Label {}, style,
+            semantic: false, flow: .Still, label: scene.Label {}, style,
         })
     }
 
@@ -979,7 +981,7 @@ priv fn build_scene<M: scene.Measure>(model: Model, src: scene.Source, options: 
         let dash: scene.Dash = if ev.note_edge || ev.semantic { .Dotted }
             else if ev.style.dash is .Some(d) { d } else { .Solid }
         sc.open(scene.Group { role: .Edge, class: "edge", id: ev.edge_id.clone(), from: ev.from_id.clone(), to: ev.to_id.clone() })
-        sc.shape(scene.Shape { geom: .Path { segs: rr.segs }, fill: .None, stroke: paint, width: sw, dash })
+        sc.shape(scene.Shape { geom: .Path { segs: rr.segs }, fill: .None, stroke: paint, width: sw, dash, flow: ev.flow, backward: sm != .None && em == .None && !is_extension })
         if !ev.note_edge {
             if sm != .None { flowchart.add_marker(mut sc, sm, tip_s, rr.start_out, paint, .Background, sw) }
             if is_extension { draw_extension(mut sc, tip_e, rr.end_out, paint, sw) }

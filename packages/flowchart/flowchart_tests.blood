@@ -500,8 +500,34 @@ test "Pele issue 152 styles accept safe colours and drop var and urls" {
     assert !svg_r.contains("rgb(")
 }
 
-test "Pele issue 153 edge animation settings emit no animation" {
-    let text = "flowchart LR\n A e1@--> B\n e1@{ animate: true }\n"
+priv fn flow_of(body: str) -> str fails { scene.Error } {
+    scene.to_svg(drawn_table("flowchart LR\n A e1@--> B\n B --> C\n$body")?)
+}
+
+test "Pele issue 153 animated edges flow at the speed asked for" {
+    let fast = flow_of(" e1@{ animate: true }\n")?
+    assert fast.contains("<style>") && fast.contains("prefers-reduced-motion")
+    assert fast.contains(" stroke-dasharray=\"6 4\" class=\"pele-flow\"")
+    // Only the edge that asked moves.
+    let first = fast.find("class=\"pele-flow") ?? 0
+    assert !fast[first + 1..fast.len()].contains("class=\"pele-flow")
+    assert flow_of(" e1@{ animation: fast }\n")? == fast
+    assert flow_of(" e1@{ animation: \"slow\", animate: true }\n")?.contains("class=\"pele-flow pele-slow\"")
+    let still = flow_of("")?
+    assert !still.is_empty() && !still.contains("stroke-dasharray") && !still.contains("<style")
+    assert flow_of(" e1@{ animate: false }\n")? == still
+    assert flow_of(" e1@{ animate: true }\n e1@{ animate: false }\n")? == still
+    assert flow_of(" e1@{ animation: 1s;}</style><script> }\n")? == still
+}
+
+test "an edge with only a start marker flows towards it" {
+    let svg = scene.to_svg(drawn_table("flowchart LR\n A e1@<-- B\n C e2@<--> D\n e1@{ animate: true }\n e2@{ animate: true }\n")?)
+    assert svg.contains("class=\"pele-flow pele-back\"")
+    assert svg.contains("class=\"pele-flow\"")
+}
+
+test "animation written as CSS in a class is dropped" {
+    let text = "flowchart LR\n A e1@--> B\n"
     text.push(" classDef animate stroke-dasharray: 9,5,animation: dash 25s linear infinite;\n class e1 animate\n")
     let s = drawn_table(text)?
     assert scene.check(s).is_empty()
