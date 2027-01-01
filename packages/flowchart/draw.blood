@@ -454,7 +454,8 @@ pub fn draw_edges(mut s: scene.Scene, model: Flowchart, eviews: Vec<EdgeView>, l
         let width = if st.stroke_width is .Some(w) { w } else if e.stroke == .Thick { 2.5 } else { 1.0 }
         let dash: scene.Dash = if st.dash is .Some(d) { d } else if e.stroke == .Dotted { .Dotted } else { .Solid }
         s.open(scene.Group { role: .Edge, class: "edge", id: e.id.clone(), from: e.from_id.clone(), to: e.to_id.clone() })
-        s.shape(scene.Shape { geom: .Path { segs: rr.segs }, fill: .None, stroke: paint, width, dash })
+        let backward = e.start_marker != .None && e.end_marker == .None
+        s.shape(scene.Shape { geom: .Path { segs: rr.segs }, fill: .None, stroke: paint, width, dash, flow: e.flow, backward })
         add_marker(mut s, e.start_marker, rr.start_tip, rr.start_out, paint, .Background, width)
         add_marker(mut s, e.end_marker, rr.end_tip, rr.end_out, paint, .Background, width)
         s.close()

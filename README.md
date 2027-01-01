@@ -16,6 +16,16 @@ blood build cli.main --release -o ./pele
 | `--theme light\|dark\|css` | Fixed colours, or CSS variables the page can set (default) |
 | `--check` | Also report drawing faults such as overlaps and overflowing text |
 
+Arrows can move, with Mermaid's own syntax, in flowcharts, swimlanes and use case diagrams:
+
+```
+flowchart LR
+  A e1@--> B
+  e1@{ animate: true }
+```
+
+`animation: fast` and `animation: slow` set the speed. The movement is CSS inside the SVG, so it needs no script, and it stops for readers who ask their system for less motion.
+
 ## In a page
 
 ```sh

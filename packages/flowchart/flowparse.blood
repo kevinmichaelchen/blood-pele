@@ -574,7 +574,7 @@ pub fn parse_flow_statement(mut b: Builder, text: str, line: u64, options: scene
     }
 }
 
-/// Reads an `e1@{ curve: ... }` line that changes an existing edge.
+/// Reads an `e1@{ curve: ..., animate: true, animation: slow }` line that changes an existing edge.
 pub fn try_edge_meta(mut b: Builder, text: str, line: u64) -> bool fails { scene.Error } {
     let t = text.trim().clone()
     let at = 0
@@ -589,11 +589,20 @@ pub fn try_edge_meta(mut b: Builder, text: str, line: u64) -> bool fails { scene
     let p = Cur { text: t, at: k, line }
     let raw = consume_meta(mut p, line)?
     let eidx = b.edge_at.get(id) ?? 0
+    // A named speed wins over `animate`, whichever comes first.
+    let speed: Option<scene.Flow> = .None
     for pair in split_pairs(raw) {
         let key = std.text.ascii_lower_str(pair.0.trim())
         if key == "curve" {
             if parse_curve_name(pair.1) is .Some(c) { b.model.edges[eidx].curve = .Some(c) }
+        } else if key == "animate" {
+            let on = std.text.ascii_lower_str(meta_shape_value(pair.1))
+            if on == "true" { b.model.edges[eidx].flow = .Fast } else if on == "false" { b.model.edges[eidx].flow = .Still }
+        } else if key == "animation" {
+            let name = std.text.ascii_lower_str(meta_shape_value(pair.1))
+            if name == "fast" { speed = .Some(.Fast) } else if name == "slow" { speed = .Some(.Slow) }
         }
     }
+    if speed is .Some(f) { b.model.edges[eidx].flow = f }
     true
 }

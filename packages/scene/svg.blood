@@ -35,6 +35,17 @@ priv const NAMED: [Paint; 9] = [
     .Background, .Ink, .Muted, .Line, .Surface, .SurfaceAlt, .Border, .Accent, .Critical,
 ]
 
+/// The dashes move by 10, which every dash pattern divides, so the loop has no jump. Diagram text
+/// never reaches this: it can only ask for one of the speeds.
+priv const FLOW_STYLE: str = "<style>.pele-flow{animation:pele-flow .5s linear infinite}.pele-slow{animation-duration:1.25s}.pele-back{animation-direction:reverse}@keyframes pele-flow{to{stroke-dashoffset:-10}}@media (prefers-reduced-motion:reduce){.pele-flow{animation:none}}</style>"
+
+priv fn flows(s: Scene) -> bool {
+    for item in s.items {
+        if item is .Shape(shape) && shape.flow != .Still { return true }
+    }
+    false
+}
+
 /// Writes `x` with at most two decimals and no trailing zeros.
 priv fn num(mut out: std.bytes.Bytes, x: f64) {
     let y = std.f64.abs(x) * 100.0
@@ -192,9 +203,15 @@ priv fn write_shape(mut out: std.bytes.Bytes, s: Shape, colors: Colors) {
         paint_attr(mut out, "stroke", s.stroke, colors)
         if s.width != 1.0 { attr(mut out, "stroke-width", s.width) }
         match s.dash {
-            .Solid => {}
+            .Solid => if s.flow != .Still { out.push_str(" stroke-dasharray=\"6 4\"") }
             .Dashed => out.push_str(" stroke-dasharray=\"6 4\""),
             .Dotted => out.push_str(" stroke-dasharray=\"2 3\""),
+        }
+        if s.flow != .Still {
+            out.push_str(" class=\"pele-flow")
+            if s.flow == .Slow { out.push_str(" pele-slow") }
+            if s.backward { out.push_str(" pele-back") }
+            out.push_byte('"')
         }
     }
     out.push_str("/>")
@@ -323,6 +340,7 @@ pub fn to_svg(s: Scene, options: Options = Options {}, colors: Colors = .Variabl
         xml.escape_text(mut out, d)
         out.push_str("</desc>")
     }
+    if flows(s) { out.push_str(FLOW_STYLE) }
     // Whether each open group also opened a link.
     let linked: Vec<bool> = []
     for item in s.items {

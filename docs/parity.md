@@ -97,7 +97,7 @@ Open issues lists those that name the type. Zoom issues (#105 #112 #113 #130 #13
 - Config: none read. Uses series colors directly. No math, no links. `turnToFit`.
 
 ### flowchart (`pele:src/diagrams/flowchart/`)
-- Header `graph`, `flowchart`, `flowchart-elk`. Nodes with Mermaid's documented and internal shape names (`pele:src/diagrams/flowchart/shapes.ts`), subgraphs, edge syntax with markers/labels, `&` groups, `direction`, `style`, `classDef`, `class`, `linkStyle`, `click` links (callbacks ignored), node images, accessibility text. Math enabled. Comments stripped.
+- Header `graph`, `flowchart`, `flowchart-elk`. Nodes with Mermaid's documented and internal shape names (`pele:src/diagrams/flowchart/shapes.ts`), subgraphs, edge syntax with markers/labels, `&` groups, `direction`, `style`, `classDef`, `class`, `linkStyle`, `click` links (callbacks ignored), node images, accessibility text. Math enabled. Comments stripped. Beyond Pele: `animate` and `animation` on an edge move its dashes.
 - Draws shapes, icons, images, subgraph clusters, edge casings/routes/markers/labels, loop edges.
 - Links via `click` render and are returned in `links`; images pass `imageSchemes`.
 - Config: `flowchart.curve`, `wrappingWidth`, `nodeSpacing`, `rankSpacing`, `inheritDir`. Layered layout. `turnToFit` and `tighten`, title wrapping.
