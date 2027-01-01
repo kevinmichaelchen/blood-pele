@@ -558,13 +558,12 @@ pub fn build<M: scene.Measure>(model: Model, src: scene.Source, options: scene.O
     // Visible shape obstacles.
     let obstacles: Vec<scene.Rect> = Vec.new()
     for i in 0..ns { if !hidden_shape[i] { obstacles.push(shape_rects[i]) } }
-    // Header strips where edge labels should not cover boundary text.
-    let label_obs: Vec<scene.Rect> = Vec.new()
-    for o in obstacles { label_obs.push(o) }
+    // Where boundary titles start out, so line labels can keep off them.
+    let headers: Vec<scene.Rect> = Vec.new()
     for i in 0..nb {
         if hidden_bound[i] { continue }
         let r = boundary_rects[i]
-        label_obs.push(scene.Rect { x: r.x, y: r.y, w: r.w, h: bviews[i].header_h })
+        headers.push(scene.Rect { x: r.x + 16.0, y: r.y, w: std.f64.max(1.0, bviews[i].header_max_w), h: bviews[i].header_h })
     }
 
     let nr = model.rels.len()
@@ -773,36 +772,12 @@ pub fn build<M: scene.Measure>(model: Model, src: scene.Source, options: scene.O
                 for o in obstacles { if o.grow(1.0).overlaps(cand) { hit = true } }
                 if !hit { mut_cand = cand }
             }
-            let mut_overlap = for o in taken_labels {
-                if o.grow(1.0).overlaps(mut_cand) { break true }
-            } else { false }
-            if mut_overlap && mut_bl > 1.0 {
-                let ux = (pb.x - pa.x) / mut_bl
-                let uy = (pb.y - pa.y) / mut_bl
-                let tmid = mut_bl / 2.0
-                let mut_moved = false
-                let mut_step: u64 = 1
-                while mut_step <= 30 && !mut_moved {
-                    let d = mut_step.to_f64() * 10.0
-                    for sgn in 0..2 {
-                        if mut_moved { continue }
-                        let t = if sgn == 0 { tmid + d } else { tmid - d }
-                        if t < 0.0 || t > mut_bl { continue }
-                        let cx2 = pa.x + ux * t
-                        let cy2 = pa.y + uy * t
-                        let cand2 = scene.Rect { x: cx2 - bw / 2.0, y: cy2 - bh / 2.0, w: bw, h: bh }
-                        let mut_hit2 = for o in obstacles {
-                            if o.grow(1.0).overlaps(cand2) { break true }
-                        } else { false }
-                        if !mut_hit2 {
-                            mut_hit2 = for o in taken_labels {
-                                if o.grow(1.0).overlaps(cand2) { break true }
-                            } else { false }
-                        }
-                        if !mut_hit2 { mut_cand = cand2; mut_moved = true }
-                    }
-                    mut_step += 1
-                }
+            // An offset asked for in the diagram wins, unless it would cover a box or another label.
+            let covered = for o in taken_labels { if o.grow(1.0).overlaps(mut_cand) { break true } } else {
+                for o in obstacles { if o.grow(1.0).overlaps(mut_cand) { break true } } else { false }
+            }
+            if covered || (ox == 0.0 && oy == 0.0) {
+                mut_cand = best_label_spot(pts, base, mut_bi, obstacles, taken_labels, headers, mut budget)
             }
             mut_lr = .Some(mut_cand)
             taken_labels.push(mut_cand)
@@ -1176,6 +1151,43 @@ pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Op
     draw_built(model, natural, options, src)
 }
 
+/// How much of `r` lies over `o`, with any contact counting for something.
+priv fn hidden_share(o: scene.Rect, r: scene.Rect) -> f64 {
+    if !o.grow(1.0).overlaps(r) { return 0.0 }
+    let w = std.f64.min(o.right(), r.right()) - std.f64.max(o.x, r.x)
+    let h = std.f64.min(o.bottom(), r.bottom()) - std.f64.max(o.y, r.y)
+    0.1 + std.f64.max(w, 0.0) * std.f64.max(h, 0.0) / std.f64.max(r.w * r.h, 1.0)
+}
+
+/// The place along a line where its label hides least, looking outwards from the middle.
+priv fn best_label_spot(pts: [flowchart.P], base: scene.Rect, longest: u64, boxes: [scene.Rect], labels: [scene.Rect], headers: [scene.Rect], mut budget: graph.Work) -> scene.Rect {
+    let best = base
+    let least: f64 = 1.0e18
+    for turn in 0..pts.len() {
+        // The longest stretch first, then the others in order.
+        let i = if turn == 0 { longest } else if turn <= longest { turn - 1 } else { turn }
+        if i + 1 >= pts.len() { continue }
+        let a = pts[i]
+        let b = pts[i + 1]
+        let len = std.f64.hypot(b.x - a.x, b.y - a.y)
+        if len < 1.0 { continue }
+        for step in 0..61 {
+            let off = ((step + 1) / 2).to_f64() * 10.0
+            let at = len / 2.0 + if step % 2 == 1 { off } else { -off }
+            if at < 0.0 || at > len { continue }
+            if !graph.charge(mut budget, boxes.len() + labels.len() + headers.len()) { return best }
+            let r = scene.Rect { x: a.x + (b.x - a.x) * at / len - base.w / 2.0, y: a.y + (b.y - a.y) * at / len - base.h / 2.0, w: base.w, h: base.h }
+            let cost = off / 1000.0 + if turn == 0 { 0.0 } else { 0.5 }
+            for o in labels { cost += 200.0 * hidden_share(o, r) }
+            for o in boxes { cost += 100.0 * hidden_share(o, r) }
+            for o in headers { if o.overlaps(r) { cost += 10.0 } }
+            if cost < least { least = cost; best = r }
+            if cost < 0.5 { return best }
+        }
+    }
+    best
+}
+
 priv fn any_rel_hits(rels: [RelView], r: scene.Rect) -> bool {
     let gr = graph.Rect { x: r.x, y: r.y, w: r.w, h: r.h }
     for rv in rels {
@@ -1252,7 +1264,7 @@ priv fn draw_built(model: Model, b: Built, options: scene.Options, src: scene.So
         let bid = if bd.alias.is_empty() { "boundary-${i}" } else { bd.alias.clone() }
         let cls = if bd.is_node { "cluster c4-node" } else { "cluster c4-boundary" }
         s.open(scene.Group { role: .Cluster, class: cls, id: bid, bounds: .Some(r), href: bd.link.clone() })
-        let fill: scene.Paint = if model.elem_bg.lookup(bd.alias.clone()) is .Some(c) { flowchart.style_paint_color(c) } else { .Surface }
+        let fill: scene.Paint = if model.elem_bg.lookup(bd.alias.clone()) is .Some(c) { flowchart.style_paint_color(c) } else { .None }
         let stroke: scene.Paint = if model.elem_border.lookup(bd.alias.clone()) is .Some(c) { flowchart.style_paint_color(c) } else { .Border }
         let dash: scene.Dash = if bd.is_node { .Solid } else { .Dashed }
         s.shape(scene.Shape { geom: .Box { rect: r, radius: 6.0 }, fill, stroke, width: 1.2, dash })

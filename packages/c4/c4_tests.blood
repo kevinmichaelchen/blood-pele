@@ -385,6 +385,16 @@ test "blocked relations route outside the row" {
     assert mut_maxy > c.bottom() + 1.0
 }
 
+test "labels of crossing relations never hide one another" {
+    let b = built_of("C4Component\nContainer(a, \"A\")\nContainer(b, \"B\")\nContainer(x, \"X\")\nContainer(y, \"Y\")\nRel(a, x, \"Uses\", \"JSON\")\nRel(a, y, \"Uses\", \"JSON/HTTPS\")\nRel(b, x, \"Uses\", \"JSON/HTTPS\")\nRel(b, y, \"Uses\", \"JSON\")\nUpdateRelStyle(b, x, $$offsetY=\"-10\")\nUpdateLayoutConfig($$c4ShapeInRow=\"2\")\n")?
+    let spots: Vec<scene.Rect> = []
+    for r in b.rels { if r.label_rect is .Some(l) { spots.push(l) } }
+    assert spots.len() == 4
+    for i in 0..spots.len() {
+        for j in 0..i { assert hidden_share(spots[i], spots[j]) < 0.35 }
+    }
+}
+
 test "small gaps widen for long relation labels" {
     let text = "C4Context\nSystem(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"SupercalifragilisticexpialidociousLongWord\")\n"
     let b = built_of(text)?
@@ -411,7 +421,7 @@ test "a relation crossing a boundary title moves the title right" {
     assert mut_tx > mut_brect.x + 30.0
 }
 
-test "containers use the lighter subgraph fill" {
+test "boundaries stay clear unless given a colour" {
     let s = drawn("C4Context\nBoundary(b, \"B\") {\nSystem(a, \"A\")\n}")?
     let in_b = false
     let fill_ok = false
@@ -421,7 +431,7 @@ test "containers use the lighter subgraph fill" {
             .Close => in_b = false,
             .Shape(sh) => if in_b {
                 if sh.geom is .Box {
-                    if sh.fill == .Surface { fill_ok = true }
+                    if sh.fill == .None { fill_ok = true }
                 }
             },
             .Text(_) => {}

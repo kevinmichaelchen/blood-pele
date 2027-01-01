@@ -419,6 +419,27 @@ test "container fill and title weight match flowchart subgraphs" {
     assert !title_bold
 }
 
+test "a service fed by three others lines up with the middle one" {
+    let s = drawn("architecture-beta\nservice a(server)[A]\nservice b(server)[B]\nservice c(server)[C]\nservice d(server)[D]\na:R --> L:d\nb:R --> L:d\nc:R --> L:d\nalign column a b c\n")?
+    let b = node_rect(s, "b") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let d = node_rect(s, "d") ?? scene.Rect { x: 0.0, y: -99.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs(b.y - d.y) < 0.5
+}
+
+test "a group title moves off a line that enters through it" {
+    let s = drawn("architecture-beta\ngroup g(cloud)[Storage]\nservice a(server)[A]\nservice b(server)[B] in g\nservice c(server)[C] in g\na:B --> T:b\nb:R -- L:c\n")?
+    let g = group_rect(s, "g") ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let b = node_rect(s, "b") ?? g
+    let titles: u64 = 0
+    for item in s.items {
+        if item is .Text(t) && t.text == "Storage" {
+            titles += 1
+            assert t.x > b.x + b.w / 2.0 && t.x + t.width < g.right()
+        }
+    }
+    assert titles == 1
+}
+
 test "unconnected services wrap into rows" {
     let text = "architecture-beta\n"
     for i in 0..50 { text.push("service s$i[S]\n") }
