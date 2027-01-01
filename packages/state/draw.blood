@@ -141,14 +141,14 @@ priv fn measure_state<M: scene.Measure>(model: Model, st: State, si: u64, conf: 
             let raw_label = if st.descr.len() > 0 { st.descr[0].clone() } else { st.id.clone() }
             let raw = flowchart.without_icons(raw_label)
             let font = flowchart.style_font(scene.Font { size: conf.base }, style)
-            let label = if raw.is_empty() { scene.Label {} } else { scene.layout(raw, font, .Some(wrap), true, m) }
+            let label = if raw.is_empty() { scene.Label {} } else { scene.layout_whole(raw, font, wrap, conf.wrap, true, m) }
             let lines: Vec<scene.Label> = []
             let small_font = scene.Font { size: conf.small, bold: style.bold ?? false, italic: style.italic ?? false }
             let mut_idx: u64 = 1
             while mut_idx < st.descr.len() {
                 let line_raw = if st.descr[mut_idx].is_empty() { " " } else { st.descr[mut_idx].clone() }
                 let cleaned = flowchart.without_icons(line_raw)
-                lines.push(scene.layout(cleaned, small_font, .Some(wrap), true, m))
+                lines.push(scene.layout_whole(cleaned, small_font, wrap, conf.wrap, true, m))
                 mut_idx += 1
             }
             let w0 = label.width
@@ -738,7 +738,7 @@ priv fn build_scene<M: scene.Measure>(model: Model, conf: Conf, root_dir: flowch
     let edge_font = scene.Font { size: conf.small }
     for e in model.edges {
         let raw = flowchart.without_icons(e.label.trim().clone())
-        let label = if raw.is_empty() { scene.Label {} } else { scene.layout(raw, edge_font, .Some(wrap), true, m) }
+        let label = if raw.is_empty() { scene.Label {} } else { scene.layout_whole(raw, edge_font, wrap, conf.wrap, true, m) }
         let lw = if label.width > 0.0 || label.height > 0.0 { label.width + 12.0 } else { 0.0 }
         let lh = if lw > 0.0 { label.height + 4.0 } else { 0.0 }
         let from_ep = endpoint_for(model, e.from, state_at, state_gnode)

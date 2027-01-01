@@ -1,0 +1,10 @@
+/// What the browser calls. Built as WebAssembly; web/pele.js is the other half.
+Package {
+    name: "web"
+    version: "0.1.0"
+    src: "."
+    entry: "web"
+    caps: []
+    deps: [Dep { name: "scene" }, Dep { name: "pele" }, Dep { name: "view" }]
+    ffi: Ffi { symbols: ["pele_*"] }
+}

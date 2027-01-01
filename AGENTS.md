@@ -21,7 +21,11 @@ Read [docs/architecture.md](docs/architecture.md) first. [docs/parity.md](docs/p
 | `packages/scene` | Source reading, drawing model, text measuring, SVG output, checker |
 | `packages/graph` | Layered layout for boxes and arrows. Knows nothing about Mermaid or SVG |
 | `packages/<type>` | One diagram type: `parse(src, options)` and `draw(model, src, options, measure)` |
-| `packages/pele` | Picks the type; command-line tool |
+| `packages/pele` | Picks the type |
+| `packages/cli` | Command-line tool |
+| `packages/view` | Zoom and pan arithmetic. Knows nothing about browsers |
+| `packages/web` | What the browser calls, built by `web/build.sh` |
+| `web/pele.js` | The loader: fonts, elements and events only. Anything that can be worked out without the page belongs in `packages/view` |
 
 `packages/pie` is the pattern to copy. Shared code goes in `scene` only when two types need it.
 
@@ -30,7 +34,7 @@ Read [docs/architecture.md](docs/architecture.md) first. [docs/parity.md](docs/p
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood check && blood lint && blood test
-blood build pele.main --release -o ./pele
+blood build cli.main --release -o ./pele
 ```
 
 - Every type needs a random-input test that runs `scene.check` on the result, like the last test in `packages/pie/pie_tests.blood`.

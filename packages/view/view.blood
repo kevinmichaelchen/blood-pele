@@ -1,0 +1,144 @@
+/// Which part of a drawing shows in its box, and how large.
+///
+/// The box never changes size when the drawing is enlarged, so nothing on the page moves and no
+/// scrollbar can come or go because of a zoom.
+namespace view
+
+/// The browser keeps this between events and passes it back, as 15 numbers in this order.
+@repr(C)
+@derive(Eq, Show)
+pub struct View {
+    /// The drawing's own size.
+    pub nat_w: f64
+    pub nat_h: f64
+    /// The size of the box it shows in, in page pixels.
+    pub box_w: f64
+    pub box_h: f64
+    /// The scale at which all of it fits across the box, and the one in use.
+    pub fit: f64
+    pub scale: f64
+    /// The point of the drawing at the box's top left corner.
+    pub x: f64
+    pub y: f64
+    /// 1 while the drawing sits where it was first put, 0 once the reader has moved it.
+    pub resting: f64
+    /// The most it can be enlarged, as a multiple of its own size.
+    pub most: f64
+    /// 1 when a drawing that already fits can be enlarged too.
+    pub always: f64
+    /// 1 when it can be dragged before it is enlarged.
+    pub loose: f64
+    /// Where a narrow drawing rests: 0 left, 0.5 middle, 1 right.
+    pub align: f64
+    /// What to show now: the size of the part that fills the box.
+    pub shown_w: f64
+    pub shown_h: f64
+}
+
+priv fn usable(x: f64, other: f64) -> f64 { if std.f64.is_finite(x) && x > 0.0 { x } else { other } }
+
+/// A drawing larger than the view stops at its own edges. A smaller one stays whole inside it.
+priv fn keep(at: f64, view: f64, whole: f64) -> f64 {
+    let slack = whole - view
+    let v = if std.f64.is_finite(at) { at } else { 0.0 }
+    std.f64.max(std.f64.min(slack, 0.0), std.f64.min(v, std.f64.max(slack, 0.0)))
+}
+
+priv fn View.settle(mut v: View) {
+    v.shown_w = v.box_w / v.scale
+    v.shown_h = v.box_h / v.scale
+    v.x = keep(v.x, v.shown_w, v.nat_w)
+    v.y = keep(v.y, v.shown_h, v.nat_h)
+}
+
+priv fn View.limit(v: View) -> f64 { std.f64.max(v.fit, usable(v.most, 3.0)) }
+
+pub fn View.zoomable(v: View) -> bool { v.always > 0.0 || v.fit < 0.999 }
+
+pub fn View.can_enlarge(v: View) -> bool { v.zoomable() && v.scale < v.limit() * 0.999 }
+
+pub fn View.can_reduce(v: View) -> bool { v.scale > v.fit * 1.001 }
+
+/// Put the drawing back where it starts.
+pub fn View.rest(mut v: View) {
+    v.scale = v.fit
+    v.resting = 1.0
+    v.x = (v.nat_w - v.box_w / v.scale) * v.align
+    v.y = 0.0
+    v.settle()
+}
+
+/// Take in new sizes for the drawing or its box. A reader who has zoomed in keeps their place.
+pub fn View.fit_to(mut v: View, nat_w: f64, nat_h: f64, box_w: f64, box_h: f64) {
+    let fresh = v.scale <= 0.0
+    let mid_x = v.x + v.shown_w / 2.0
+    let mid_y = v.y + v.shown_h / 2.0
+    let redrawn = v.nat_w != nat_w || v.nat_h != nat_h
+    v.nat_w = usable(nat_w, 1.0)
+    v.nat_h = usable(nat_h, 1.0)
+    v.box_w = usable(box_w, 1.0)
+    v.box_h = usable(box_h, 1.0)
+    v.fit = std.f64.min(1.0, v.box_w / v.nat_w)
+    if fresh || v.resting > 0.0 || v.scale < v.fit || (v.scale <= v.fit * 1.001 && v.loose <= 0.0) {
+        v.rest()
+        return
+    }
+    v.scale = std.f64.min(v.scale, v.limit())
+    // After a redraw the corner is the better guess: most edits leave what comes before them alone.
+    if !redrawn {
+        v.x = mid_x - v.box_w / v.scale / 2.0
+        v.y = mid_y - v.box_h / v.scale / 2.0
+    }
+    v.settle()
+}
+
+/// Show the drawing at a scale, keeping the point under (`px`, `py`) in the box where it is.
+pub fn View.zoom_to(mut v: View, scale: f64, px: f64, py: f64) {
+    if !v.zoomable() || !std.f64.is_finite(scale) { return }
+    let to = std.f64.min(std.f64.max(scale, v.fit), v.limit())
+    if to <= v.fit * 1.001 { v.rest(); return }
+    let at_x = if std.f64.is_finite(px) { px } else { v.box_w / 2.0 }
+    let at_y = if std.f64.is_finite(py) { py } else { v.box_h / 2.0 }
+    v.x += at_x / v.scale - at_x / to
+    v.y += at_y / v.scale - at_y / to
+    v.scale = to
+    v.resting = 0.0
+    v.settle()
+}
+
+/// Move the drawing by a number of page pixels. Says whether it moved.
+pub fn View.drag(mut v: View, dx: f64, dy: f64) -> bool {
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) { return false }
+    if v.loose <= 0.0 && !v.can_reduce() { return false }
+    let x = v.x
+    let y = v.y
+    v.x -= dx / v.scale
+    v.y -= dy / v.scale
+    v.settle()
+    let moved = v.x != x || v.y != y
+    if moved { v.resting = 0.0 }
+    moved
+}
+
+/// Whether a swipe should move the drawing. When there is nothing more to see that way, it
+/// belongs to the page, so a reader can never get stuck on a drawing that fills the screen.
+pub fn View.takes_swipe(v: View, dx: f64, dy: f64) -> bool {
+    let trial = v.clone()
+    let across = std.f64.abs(dx) > std.f64.abs(dy)
+    let pixel = 1.0
+    if across { trial.drag(std.f64.copysign(pixel, dx), 0.0) } else { trial.drag(0.0, std.f64.copysign(pixel, dy)) }
+}
+
+/// Go back to a place saved earlier.
+pub fn View.set(mut v: View, scale: f64, x: f64, y: f64) {
+    if !std.f64.is_finite(scale) || scale <= v.fit * 1.001 {
+        v.rest()
+        if v.loose <= 0.0 { return }
+    } else if v.zoomable() {
+        v.scale = std.f64.min(scale, v.limit())
+    } else { return }
+    v.x = x
+    v.y = y
+    v.resting = 0.0
+    v.settle()
+}

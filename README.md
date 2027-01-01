@@ -2,10 +2,10 @@
 
 A Mermaid-to-SVG renderer written from scratch in [Blood](https://blood-lang.org). It aims to match [Pele](https://github.com/obsidianmd/pele)'s features, fix the bugs Pele never got to, and run faster.
 
-**Status:** the command-line tool draws all 33 of Pele's diagram types. The browser viewer, PNG export and some extras are not built yet. See the [plan](docs/architecture.md).
+**Status:** the command-line tool draws all 33 of Pele's diagram types. So does the browser viewer, which adds zoom and pan. PNG export and some extras are not built yet. See the [plan](docs/architecture.md).
 
 ```sh
-blood build pele.main --release -o ./pele
+blood build cli.main --release -o ./pele
 ./pele diagram.mmd -o diagram.svg
 ```
 
@@ -15,6 +15,31 @@ blood build pele.main --release -o ./pele
 | `--width PX` | Fit the drawing to this width |
 | `--theme light\|dark\|css` | Fixed colours, or CSS variables the page can set (default) |
 | `--check` | Also report drawing faults such as overlaps and overflowing text |
+
+## In a page
+
+```sh
+brew install llvm lld   # once
+web/build.sh            # writes dist/: pele.js, pele.wasm and a demo page
+python3 -m http.server -d dist
+```
+
+```js
+import { mount } from './pele.js';
+
+const viewer = await mount(element, text, { align: 'center' });
+viewer.update(newText);
+```
+
+| Option of `mount` | Effect |
+|---|---|
+| `zoom` | `false` for none, or an object: `max` (3), `always`, `drag` (before zooming too), `wheel` (`'modifier'`, `'always'`, `'never'`), `controls`, `labels` |
+| `view` | Where to start: a `viewer.view` saved earlier |
+| `align` | `'left'`, `'center'` or `'right'`, when the drawing is narrower than the page |
+| `width`, `fontSize`, `padding`, `colors`, `today` | As for `render(text, options)`, which returns SVG text |
+| `onRender`, `onView`, `onError` | Called after a drawing, a move and a fault |
+
+A viewer has `update`, `view`, `setView`, `zoomTo`, `zoomBy`, `reset`, `refresh`, `destroy`, `svg` and `error`. Pinch, Ctrl or ⌘ with the wheel, double click and `+` `-` `0` all zoom. The page sets colours and fonts with `--pele-*` variables; the demo page shows a dark theme.
 
 - [Architecture and plan](docs/architecture.md)
 - [What each diagram type must do](docs/parity.md)

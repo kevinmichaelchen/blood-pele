@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>blood-pele</title>
+<style>
+  :root { color-scheme: light dark; --page: #f4f2ee; --ink: #23201c; --rule: #d3cec4; --card: #fff; }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #191817; --ink: #e9e5de; --rule: #3a3733; --card: #211f1e;
+      --pele-bg: #211f1e; --pele-fg: #e9e5de; --pele-muted: #a39d94; --pele-line: #c9c3b9;
+      --pele-surface: #2d2a28; --pele-surface-alt: #3a3633; --pele-border: #7d766c; --pele-accent: #8da6ee; --pele-critical: #ff8a80;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; grid-template: auto 1fr / minmax(16rem, 2fr) 5fr; background: var(--page); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+  header { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; align-items: center; padding: .6rem 1rem; border-bottom: 1px solid var(--rule); }
+  h1 { margin: 0 auto 0 0; font-size: 1rem; }
+  select, button { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--rule); border-radius: 5px; padding: .2rem .6rem; }
+  textarea { resize: none; border: 0; border-right: 1px solid var(--rule); padding: 1rem; background: transparent; color: inherit; font: 13px/1.6 ui-monospace, monospace; min-height: 12rem; }
+  textarea:focus-visible { outline: 2px solid #5b7bd5; outline-offset: -2px; }
+  main { padding: 1rem; min-width: 0; }
+  #drawing { background: var(--card); border: 1px solid var(--rule); border-radius: 6px; padding: 1rem; }
+  #time { font-variant-numeric: tabular-nums; opacity: .7; }
+  @media (max-width: 720px) { body { grid-template: auto auto 1fr / 1fr; } textarea { border-right: 0; border-bottom: 1px solid var(--rule); } }
+</style>
+<header>
+  <h1>blood-pele</h1>
+  <output id="time"></output>
+  <label>Example <select id="example"></select></label>
+  <button id="save" type="button">Download SVG</button>
+</header>
+<textarea id="source" spellcheck="false" aria-label="Diagram source"></textarea>
+<main><div id="drawing"></div></main>
+<script type="module">
+  import { mount, render } from './pele.js';
+
+  const EXAMPLES = {
+    Flowchart: `flowchart LR
+  order([Order placed]) --> stock{In stock?}
+  stock -->|yes| pack[Pack]
+  stock -->|no| supplier[Ask the supplier]
+  supplier --> stock
+  pack --> ship[Ship] --> door((Delivered))
+  subgraph warehouse [Warehouse]
+    pack
+    ship
+  end`,
+    Sequence: `sequenceDiagram
+  participant B as Browser
+  participant A as App
+  participant D as Database
+  B->>+A: Open the page
+  A->>+D: Find the record
+  D-->>-A: One row
+  alt allowed
+    A-->>B: The page
+  else not allowed
+    A-->>B: 403
+  end
+  deactivate A
+  Note over B,A: The session lasts an hour`,
+    State: `stateDiagram-v2
+  [*] --> Draft
+  Draft --> Review: submit
+  Review --> Draft: ask for changes
+  Review --> Published: approve
+  Published --> [*]`,
+    Gantt: `gantt
+  title Kitchen
+  dateFormat YYYY-MM-DD
+  section Prepare
+  Measure :done, m, 2026-03-02, 3d
+  Order cabinets :active, o, after m, 14d
+  section Build
+  Remove the old one :r, after o, 2d
+  Fit cabinets :f, after r, 5d
+  Open :milestone, after f, 0d`,
+    Pie: `pie title Pets
+  "Dogs" : 42
+  "Cats" : 35
+  "Fish" : 12`,
+  };
+  const $ = (id) => document.getElementById(id);
+  const names = Object.keys(EXAMPLES);
+  $('example').append(...names.map((name) => new Option(name)));
+  $('source').value = EXAMPLES[names[0]];
+
+  const viewer = await mount($('drawing'), $('source').value, { align: 'center' });
+  const draw = () => {
+    const start = performance.now();
+    viewer.update($('source').value);
+    $('time').textContent = viewer.error ? '' : `${(performance.now() - start).toFixed(1)} ms`;
+  };
+  draw();
+  $('source').addEventListener('input', draw);
+  $('example').addEventListener('change', () => {
+    $('source').value = EXAMPLES[$('example').value];
+    viewer.reset();
+    draw();
+  });
+  $('save').addEventListener('click', () => {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([render($('source').value, { colors: 'light' })], { type: 'image/svg+xml' }));
+    link.download = 'diagram.svg';
+    link.click();
+    URL.revokeObjectURL(link.href);
+  });
+</script>
+</html>

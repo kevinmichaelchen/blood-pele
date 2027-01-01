@@ -1,8 +1,7 @@
-/// The library entry point and command-line tool.
+/// The library entry point: picks the diagram type.
 Package {
     name: "pele"
     version: "0.1.0"
     src: "."
-    entry: "pele.main"
     deps: [Dep { name: "scene" }, Dep { name: "pie" }, Dep { name: "sequence" }, Dep { name: "state" }, Dep { name: "flowchart" }, Dep { name: "class" }, Dep { name: "er" }, Dep { name: "packet" }, Dep { name: "radar" }, Dep { name: "quadrant" }, Dep { name: "xychart" }, Dep { name: "gantt" }, Dep { name: "timeline" }, Dep { name: "journey" }, Dep { name: "mindmap" }, Dep { name: "kanban" }, Dep { name: "treeview" }, Dep { name: "ishikawa" }, Dep { name: "info" }, Dep { name: "git" }, Dep { name: "sankey" }, Dep { name: "treemap" }, Dep { name: "venn" }, Dep { name: "cynefin" }, Dep { name: "wardley" }, Dep { name: "eventmodeling" }, Dep { name: "railroad" }, Dep { name: "swimlane" }, Dep { name: "usecase" }, Dep { name: "agentflow" }, Dep { name: "requirement" }, Dep { name: "architecture" }, Dep { name: "block" }, Dep { name: "c4" }]
 }

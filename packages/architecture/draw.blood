@@ -848,9 +848,9 @@ pub fn build<M: scene.Measure>(
             })
             continue
         }
-        let wrap: Option<f64> = if conf.label_wrap > 0.0 { .Some(conf.label_wrap) } else { .None }
         let label = if nd.title.is_empty() { scene.Label {} }
-            else { scene.layout(nd.title.clone(), label_font, wrap, false, m) }
+            else if conf.label_wrap > 0.0 { scene.layout_whole(nd.title, label_font, conf.label_wrap, 120.0, false, m) }
+            else { scene.layout(nd.title, label_font, .None, false, m) }
         let w = std.f64.max(conf.icon_size, label.width)
         let h = if label.height > 0.0 {
             std.f64.max(conf.icon_size + LABEL_GAP + label.height, std.f64.ceil(conf.icon_size * 1.3))
