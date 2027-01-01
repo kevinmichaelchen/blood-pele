@@ -2,7 +2,7 @@
 
 A Mermaid-to-SVG renderer written from scratch in [Blood](https://blood-lang.org). It aims to match [Pele](https://github.com/obsidianmd/pele)'s features, fix the bugs Pele never got to, and run faster.
 
-**Status: early.** Pie charts and sequence diagrams work. Everything else is being built. See the [plan](docs/architecture.md).
+**Status:** the command-line tool draws all 33 of Pele's diagram types. The browser viewer, PNG export and some extras are not built yet. See the [plan](docs/architecture.md).
 
 ```sh
 blood build pele.main --release -o ./pele
