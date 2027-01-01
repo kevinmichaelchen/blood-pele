@@ -1,0 +1,501 @@
+namespace block
+
+priv fn drawn(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, scene.TableMeasure {})
+}
+
+priv fn built_of(text: str) -> Built fails { scene.Error } {
+    let src = scene.read(text)?
+    let m = parse(src)?
+    build(m, src, scene.Options {}, false, 0.0, scene.TableMeasure {})
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn group_rect(s: scene.Scene, id: str, role: scene.Role) -> Option<scene.Rect> {
+    for item in s.items {
+        if item is .Open(g) && g.id == id && g.role == role && g.bounds is .Some(r) { return .Some(r) }
+    }
+    .None
+}
+
+priv fn count_sub(hay: str, pat: str) -> u64 {
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos <= hay.len() {
+        let at = hay.find_from(pat, pos) catch { NotFound => break }
+        n += 1
+        pos = at + pat.len()
+    }
+    n
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    let _ = s
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    let svg = scene.to_svg(s)
+    !svg.is_empty() && !svg.contains("<script")
+}
+
+
+priv fn assert_limit(text: str) {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => { assert false; return } }
+    let limited = false
+    let m = parse(src) catch {
+        scene.Error.Limit { .. } => { limited = true; Model { class_defs: Map.new(), styles: Map.new(), link_styles: Map.new() } }
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => Model { class_defs: Map.new(), styles: Map.new(), link_styles: Map.new() },
+    }
+    let _ = m
+    assert limited
+}
+
+test "blocks, labels, merges and both headers" {
+    let m = model_of("block\n  a b\n  a[\"Named\"]\n  b((\"x\")) --> a\n")?
+    assert m.blocks.len() == 2
+    assert m.blocks[0].id == "a" && m.blocks[0].label == "Named"
+    assert m.blocks[1].shape == .Circle && m.blocks[1].label == "x"
+    assert m.edges.len() == 1
+    assert m.edges[0].from_id == "b" && m.edges[0].to_id == "a"
+    let base = scene.to_svg(drawn("block-beta\n  a b c\n")?)
+    let plain = scene.to_svg(drawn("block\n  a b c\n")?)
+    assert base == plain
+    let root_s = drawn("block\n  root leaf\n  root --> leaf\n")?
+    assert scene.check(root_s).is_empty()
+    let ids = model_of("block\n  a space:2\n  block\n    b\n  end\n")?
+    assert ids.blocks.len() == 4
+    assert ids.blocks[0].id == "a" && ids.blocks[0].space == false
+    assert ids.blocks[1].id == "id-0" && ids.blocks[1].space
+    assert ids.blocks[2].id == "id-1" && ids.blocks[2].composite
+    assert ids.blocks[3].id == "b"
+}
+
+test "every bracket shape parses and draws" {
+    let shapes = [
+        ("a", "rect"), ("a[\"x\"]", "rect"), ("a(\"x\")", "rounded"), ("a([\"x\"])", "stadium"),
+        ("a[[\"x\"]]", "fr-rect"), ("a[(\"x\")]", "cyl"), ("a((\"x\"))", "circle"),
+        ("a(((\"x\")))", "dbl-circ"), ("a>\"x\"]", "odd"), ("a{\"x\"}", "diam"),
+        ("a{{\"x\"}}", "hex"), ("a[/\"x\"/]", "lean-r"), ("a[\\\"x\"\\]", "lean-l"),
+        ("a[/\"x\"\\]", "trap-b"), ("a[\\\"x\"/]", "trap-t"),
+    ]
+    for item in shapes {
+        let text = "block\n  ${item.0}"
+        let s = drawn(text)?
+        assert scene.check(s).is_empty()
+        let svg = scene.to_svg(s)
+        assert svg.contains("shape-${item.1}")
+    }
+}
+
+test "columns, rows, spans, spaces and auto columns" {
+    let row = drawn("block\n  a b c")?
+    let a = group_rect(row, "a", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let b = group_rect(row, "b", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let c = group_rect(row, "c", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs(a.y - b.y) < 0.01 && std.f64.abs(b.y - c.y) < 0.01
+    assert std.f64.abs((b.x - a.x) - (c.x - b.x)) < 0.01
+    let wrap = drawn("block\n  columns 3\n  a b c d")?
+    let wa = group_rect(wrap, "a", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let wd = group_rect(wrap, "d", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs(wd.x - wa.x) < 0.01 && wd.y > wa.y
+    let stacked = drawn("block\n  columns 1\n  a b")?
+    let sa = group_rect(stacked, "a", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let sb = group_rect(stacked, "b", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs(sa.x - sb.x) < 0.01 && sb.y > sa.y
+    let spans = drawn("block\n  columns 3\n  a[\"A label\"] b:2 c:2 d")?
+    let ba = group_rect(spans, "a", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let bb = group_rect(spans, "b", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs(bb.w - (2.0 * ba.w + 12.0)) < 0.05
+    let cut = drawn("block\n  columns 3\n  a b:3 c")?
+    let ca = group_rect(cut, "a", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let cb = group_rect(cut, "b", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let cc = group_rect(cut, "c", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs(cb.w - (2.0 * ca.w + 12.0)) < 0.05
+    assert std.f64.abs(cc.x - ca.x) < 0.01 && cc.y > ca.y
+    let spaces = drawn("block\n  columns 3\n  a space b\n  c d e")?
+    let spa = group_rect(spaces, "a", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let spb = group_rect(spaces, "b", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let spd = group_rect(spaces, "d", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let spe = group_rect(spaces, "e", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs(spb.x - spe.x) < 0.01
+    assert std.f64.abs(spd.x - (spa.x + spb.x) / 2.0) < 0.5
+    let wide_space = drawn("block\n  ida space:3 idb idc")?
+    let ia = group_rect(wide_space, "ida", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let ib = group_rect(wide_space, "idb", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let ic = group_rect(wide_space, "idc", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs((ib.x - ia.x) - 4.0 * (ic.x - ib.x)) < 0.05
+    let zero = drawn("block\n  a:0 b")?
+    let za = group_rect(zero, "a", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let zb = group_rect(zero, "b", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert std.f64.abs(za.w - zb.w) < 0.01
+    let auto = scene.to_svg(drawn("block\n  columns auto\n  a b")?)
+    let plain = scene.to_svg(drawn("block\n  a b")?)
+    assert auto == plain
+}
+
+test "nested composite blocks size around children and show titles" {
+    let s = drawn("block\n  columns 1\n  top\n  block:group[\"Group title\"]\n    columns 2\n    a b c d\n  end")?
+    assert scene.check(s).is_empty()
+    let g = group_rect(s, "group", .Cluster) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let top = group_rect(s, "top", .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for id in ["a", "b", "c", "d"] {
+        let r = group_rect(s, id, .Node) ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert r.x >= g.x + 11.0 && r.right() <= g.right() - 11.0 && r.y >= g.y + 11.0 && r.bottom() <= g.bottom() - 11.0
+    }
+    assert std.f64.abs(top.w - g.w) < 0.05
+    let svg = scene.to_svg(s)
+    assert svg.contains("Group title")
+}
+
+test "block arrows draw heads for all direction combinations" {
+    let dirs: Vec<(str, u64)> = [("right", 1u64), ("left", 1u64), ("up", 1u64), ("down", 1u64), ("x", 2u64), ("y", 2u64), ("x, down", 3u64), ("x, y", 4u64), ("up, up", 1u64)]
+    for item in dirs {
+        let text = "block\n  a<[\"Label\"]>(${item.0})"
+        let m = model_of(text)?
+        assert m.blocks[0].shape == .Arrow
+        let s = drawn(text)?
+        assert scene.check(s).is_empty()
+        let svg = scene.to_svg(s)
+        assert svg.contains("shape-block-arrow")
+        assert svg.contains("Label")
+    }
+    let blank = drawn("block\n  a<[\"&nbsp;&nbsp;&nbsp;\"]>(right)")?
+    let labelled = drawn("block\n  a<[\"Label\"]>(right)")?
+    assert blank.height < labelled.height
+    assert scene.to_svg(blank) != scene.to_svg(labelled)
+}
+
+test "edges, markers, labels, thickness, loops and chains" {
+    let text = "block\n  columns 3\n  a space b\n  c space d\n  a --> b\n  c --o d\n  a --x c\n  b <--> d\n  a == \"thick\" ==> b\n  c -. \"dotted\" .-> d\n  b --- d"
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 7
+    assert count_role(s, .Label) == 2
+    let svg = scene.to_svg(s)
+    assert svg.contains("thick") && svg.contains("dotted")
+    assert svg.contains("stroke-width=\"2.5\"")
+    assert svg.contains("stroke-dasharray")
+    let chain = model_of("block\n  a --> b --> c -- \"x\" --> d")?
+    assert chain.edges.len() == 3
+    assert chain.edges[0].from_id == "a" && chain.edges[0].to_id == "b"
+    assert chain.edges[2].label == "x"
+    let lp = drawn("block\n  a\n  a -- \"again\" --> a")?
+    assert scene.check(lp).is_empty()
+    assert scene.to_svg(lp).contains("again")
+    let par = drawn("block\n  a space:3 b\n  a -- \"forward label\" --> b\n  b -- \"reverse label\" --> a")?
+    assert scene.check(par).is_empty()
+    let svg_par = scene.to_svg(par)
+    assert svg_par.contains("forward label") && svg_par.contains("reverse label")
+    let self2 = drawn("block\n  a\n  a --> a\n  a --> a")?
+    assert scene.check(self2).is_empty()
+}
+
+test "styles, classDef, class, linkStyle and contrast" {
+    let text = "block\n  classDef hot fill:#f96,stroke:#333,color:#400;\n  class a, b hot\n  style c fill:red;stroke:blue,stroke-width:2px\n  a b c\n  class d, e hot\n  d e\n"
+    let s = drawn(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("#ff9966") && svg.contains("#333333")
+    assert svg.contains("stroke-width=\"2\"")
+    let def = drawn("block\n  a b\n  classDef default stroke:#f00\n  classDef other fill:#0f0\n  class b other")?
+    assert count_sub(scene.to_svg(def), "stroke=\"#ff0000\"") == 1
+    assert count_sub(scene.to_svg(def), "#00ff00") >= 1
+    let comp = drawn("block\n  block:g\n    a\n  end\n  style g fill:#fee,stroke:#f00")?
+    assert scene.check(comp).is_empty()
+    let svg_c = scene.to_svg(comp)
+    assert svg_c.contains("#ffeeee") && svg_c.contains("#ff0000")
+    let contrast = drawn("block\n  a[\"Dark\"] b[\"Plain\"]\n  style a fill:#1f3a5f")?
+    let svg_k = scene.to_svg(contrast)
+    assert svg_k.contains("#ffffff")
+    let links = drawn("block\n  a space b\n  a --> b\n  linkStyle 0 stroke:#f00,stroke-width:3px\n  linkStyle default color:blue\n")?
+    assert scene.check(links).is_empty()
+    let svg_l = scene.to_svg(links)
+    assert svg_l.contains("#ff0000")
+}
+
+test "title, escaping, entities and comments" {
+    let plain = drawn("block\n  a")?
+    let titled = drawn("---\ntitle: Systems\n---\nblock\n  a")?
+    assert titled.height > plain.height
+    assert scene.to_svg(titled).contains("Systems")
+    let s = drawn("block\n  a[\"<b>bold</b> & #quot;q#quot; #9829;\"]\n  b[\"<img src=x onerror=alert(1)>\"]\n  %% a comment\n")?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<img") && !svg.contains("<b>")
+    assert svg.contains("q") && svg.contains("♥")
+    let _ = plain
+}
+
+test "styles and config use safe values and math-like text stays inert" {
+    let unsafe = drawn("block\n  a\n  style a fill:var(--color-red),stroke:url(x),animation:spin")?
+    let svg_u = scene.to_svg(unsafe)
+    assert !svg_u.contains("color-red") && !svg_u.contains("url(") && !svg_u.contains("anim")
+    let rgb = drawn("block\n  a\n  style a fill:rgb(1,2,3)")?
+    assert scene.to_svg(rgb).contains("#010203")
+    let pad = drawn("---\nconfig:\n  block:\n    padding: 32\n---\nblock\n  a b c")?
+    let thin = drawn("---\nconfig:\n  block:\n    padding: 4\n---\nblock\n  a b c")?
+    assert pad.width > thin.width
+}
+
+test "max width compresses a block diagram without clipping" {
+    let text = "block\n  a[\"Service\"] space b[\"Database\"]\n  a -- \"read\" --> b\n  a -- \"write rows\" --> b\n  b -- \"notify\" --> a"
+    let natural = drawn(text)?
+    let narrow = drawn(text, scene.Options { max_width: .Some(380.0) })?
+    assert scene.check(narrow).is_empty()
+    assert narrow.width <= natural.width
+    assert narrow.width <= 380.0
+    let tiny = drawn(text, scene.Options { max_width: .Some(120.0) })?
+    assert scene.check(tiny).is_empty()
+}
+
+test "syntax errors name their lines" {
+    assert_syntax_err("block\n  columns 0\n  a b\n", 2)
+    assert_syntax_err("block\n  a - b\n", 2)
+    assert_syntax_err("block\n  a[label]\n", 2)
+    assert_syntax_err("block\n  block\n    a\n", 3)
+    assert_syntax_err("block\n  a\n  end\n", 3)
+    assert_syntax_err("block\n  default\n", 2)
+    assert_syntax_err("block\n  accTitle: t\n  a\n", 2)
+    assert_syntax_err("block\n  a[\"unclosed]\n", 2)
+    assert_syntax_err("block\n", 1)
+    assert_syntax_err("---\ntitle: x\n---\nblock\n  a\n  end\n", 6)
+    let unsupported = scene.read("pie\n")?
+    let bad = false
+    let m = parse(unsupported) catch {
+        scene.Error.Unsupported { .. } => { bad = true; Model { class_defs: Map.new(), styles: Map.new(), link_styles: Map.new() } }
+        scene.Error.Empty | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => Model { class_defs: Map.new(), styles: Map.new(), link_styles: Map.new() },
+    }
+    let _ = m
+    assert bad
+}
+
+test "deep nesting, huge columns and spans finish or fail clearly" {
+    let deep = "block\n"
+    for _ in 0..200 { deep.push("block\n") }
+    deep.push("a\n")
+    for _ in 0..200 { deep.push("end\n") }
+    let src_d = scene.read(deep)?
+    let limited = false
+    let md = parse(src_d) catch {
+        scene.Error.Limit { .. } => { limited = true; Model { class_defs: Map.new(), styles: Map.new(), link_styles: Map.new() } }
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => Model { class_defs: Map.new(), styles: Map.new(), link_styles: Map.new() },
+    }
+    let _ = md
+    assert limited
+    assert_limit("block\n  columns 999999999\n  a b\n")
+    assert_limit("block\n  a:999999999 b\n")
+    assert_limit("block\n  columns 3\n  a:999999999 b\n")
+}
+
+test "emoji labels do not overflow their boxes" {
+    let s = drawn("block\n  a[\"🚀 launch\"] b[\"🎉 party\"]\n  a --> b\n")?
+    assert scene.check(s).is_empty()
+}
+
+
+// Pele issue 128: an edge to or from an enclosing composite must be drawn and connected.
+test "Pele issue 128 edges to and from a composite stay connected" {
+    let s = drawn("block\n  columns 2\n  block:g\n    a b\n  end\n  c\n  a --> g\n  g --> c\n")?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 2
+    assert count_role(s, .Cluster) == 1
+}
+
+test "random valid block diagrams draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let words = ["start", "data", "check", "store", "done", "wide label", "ok"]
+    let shapes = ["", "(\"WW\")", "([\"WW\"])", "[(\"WW\")]", "((\"WW\"))", "{\"WW\"}", "{{\"WW\"}}", "[/\"WW\"/]", "[\"WW\"]"]
+    let arrows = ["-->", "---", "--o", "--x", "<-->", "==>", "-.->"]
+    let dirs = ["right", "left", "up", "down", "x", "y", "x, down"]
+    let rounds: u64 = 14
+    let iter: u64 = 0
+    while iter < rounds {
+        let text = if random.pick(2) == 0 { "block\n" } else { "block-beta\n" }
+        if random.pick(2) == 0 { text.push("columns ${random.pick(4) + 1}\n") }
+        if random.pick(3) == 0 { text.push("classDef hot fill:#f96,stroke:#333\n") }
+        if random.pick(4) == 0 { text.push("style id0 fill:#eef,stroke:#333\n") }
+        let n = 2 + random.pick(6)
+        let ids = ["a", "b", "c", "d", "e", "f", "g", "h"]
+        for i in 0..n {
+            if random.pick(6) == 0 {
+                text.push("space")
+                if random.pick(2) == 0 { text.push(":${random.pick(3) + 1}") }
+                text.push("\n")
+            } else {
+                let id = ids[i % 8]
+                let span = if random.pick(4) == 0 { ":${random.pick(3) + 1}" } else { "" }
+                if random.pick(6) == 0 {
+                    let w = words[random.pick(words.len())]
+                    let sp = if random.pick(2) == 0 { span.clone() } else { "" }
+                    text.push("block:g$i$sp\n")
+                    for k in 0..(2 + random.pick(3)) {
+                        if random.pick(4) == 0 { text.push("space\n") }
+                        else { text.push("b${i}_$k{\"${w}\"}\n") }
+                    }
+                    text.push("end\n")
+                    let _ = sp
+                } else {
+                    let w = words[random.pick(words.len())]
+                    if random.pick(8) == 0 {
+                        let d = dirs[random.pick(dirs.len())]
+                        text.push("${id}<[\"$w\"]>($d)$span\n")
+                    } else {
+                        let sh = shapes[random.pick(shapes.len())]
+                        let body = sh.replace("WW", w)
+                        text.push("${id}${body}$span\n")
+                    }
+                }
+            }
+        }
+        if random.pick(3) == 0 { text.push("class a hot\n") }
+        let edges = random.pick(n * 2) + 1
+        for _ in 0..edges {
+            let a = ids[random.pick(n)]
+            let b = ids[random.pick(n)]
+            let arrow = arrows[random.pick(arrows.len())]
+            if random.pick(3) == 0 {
+                let larrow = if random.pick(2) == 0 { "-- \"label\" -->" } else { "== \"label\" ==>" }
+                text.push("$a $larrow $b\n")
+            } else {
+                text.push("$a $arrow $b\n")
+            }
+        }
+        let opts = if random.pick(3) == 0 { scene.Options { max_width: .Some(180.0 + random.pick(280).to_f64()) } } else { scene.Options {} }
+        let s = drawn(text, opts) catch {
+            scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => {
+                dbg("random block failed for: $text")
+                assert false
+                scene.Scene { kind: "block", width: 1.0, height: 1.0 }
+            }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("random block faults: ${faults[0]} for: $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+test "block corpus 21 centers its label on the line" {
+    let b = built_of(corpus_block_inputs()[21].clone())?
+    assert b.edges.len() == 1
+    let e = b.edges[0]
+    assert e.label_rect is .Some(_)
+    let lr = e.label_rect ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let n = e.points.len()
+    assert n >= 2
+    let a = e.points[0]
+    let c = e.points[n - 1]
+    let mid = (a.x + c.x) / 2.0
+    assert std.f64.abs((lr.x + lr.w / 2.0) - mid) < 12.0
+}
+
+test "a dashed edge into a composite child arrives at its top" {
+    let text = "block-beta\n columns 3\n a[\"Start\"] b((\"Hub\")) c{\"Ok?\"}\n space:2 d[(\"Store\")]\n block:g:2\n  columns 2\n  e f[\"Long label here\"]\n end\n h>\"flag\"]\n a --> b\n b -- \"asks\" --> c\n c --> d\n d -.-> f\n x<[\"go\"]>(right)\n"
+    let src = scene.read(text)?
+    let m = parse(src)?
+    let b = build(m, src, scene.Options {}, false, 0.0, scene.TableMeasure {})
+    let mut_fi = std.u64.MAX
+    let mut_ti = std.u64.MAX
+    for i in 0..m.blocks.len() {
+        if m.blocks[i].id == "f" { mut_ti = i }
+        if m.blocks[i].id == "d" { mut_fi = i }
+    }
+    assert mut_fi != std.u64.MAX && mut_ti != std.u64.MAX
+    let fr = b.shape_rects[mut_ti]
+    let mut_ok = false
+    for e in b.edges {
+        if e.from_id == "d" && e.to_id == "f" {
+            let n = e.points.len()
+            assert n >= 2
+            let last = e.points[n - 1]
+            if std.f64.abs(last.y - fr.y) < 0.6 && std.f64.abs(last.x - (fr.x + fr.w / 2.0)) < 0.6 { mut_ok = true }
+        }
+    }
+    assert mut_ok
+    let _ = mut_fi
+}
+
+test "composite containers use the lighter subgraph fill" {
+    let s = drawn("block\n  block:g\n    a b\n  end")?
+    let in_g = false
+    let fill_ok = false
+    for item in s.items {
+        match item {
+            .Open(gp) => if gp.role == .Cluster && gp.id == "g" { in_g = true },
+            .Close => in_g = false,
+            .Shape(sh) => if in_g {
+                if sh.geom is .Box {
+                    if sh.fill == .Surface { fill_ok = true }
+                }
+            },
+            .Text(_) => {}
+        }
+    }
+    assert fill_ok
+}
+
+test "mutated block text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_block_inputs()
+    let fragments = ["-->", "---", "--o", "--x", "==>", "-.->", "\"", "[", "]", "(", ")", "{", "}", ":", ":::", "columns 3\n", "columns 999999999\n", "block:g\n", "end\n", "space\n", "style a fill:url(x)\n", "class a b\n", "a:999999999\n", "<script>", "&nbsp;", ";", "-"]
+    let rounds: u64 = 40
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            next.push(text[0..cut].clone())
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(6)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                next.push(text[endpos..len].clone())
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                next.push(text[endpos..len].clone())
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("block mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

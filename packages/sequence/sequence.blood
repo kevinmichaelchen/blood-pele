@@ -1,0 +1,1073 @@
+/// Sequence diagrams: source, model and parser.
+namespace sequence
+
+@derive(Copy, Eq, Show)
+pub enum Placement {
+    Left
+    Right
+    Over
+}
+
+@derive(Copy, Eq, Show)
+pub enum Signal {
+    Solid
+    Dotted
+    SolidOpen
+    DottedOpen
+    SolidCross
+    DottedCross
+    SolidPoint
+    DottedPoint
+    BidirSolid
+    BidirDotted
+    SolidTop
+    SolidBottom
+    StickTop
+    StickBottom
+    SolidTopDotted
+    SolidBottomDotted
+    StickTopDotted
+    StickBottomDotted
+    SolidTopRev
+    SolidBottomRev
+    StickTopRev
+    StickBottomRev
+    SolidTopRevDotted
+    SolidBottomRevDotted
+    StickTopRevDotted
+    StickBottomRevDotted
+}
+
+pub fn Signal.dotted(s: Signal) -> bool {
+    match s {
+        .Solid | .SolidOpen | .SolidCross | .SolidPoint | .BidirSolid | .SolidTop | .SolidBottom | .StickTop | .StickBottom | .SolidTopRev | .SolidBottomRev | .StickTopRev | .StickBottomRev => false,
+        _ => true,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameKind {
+    Loop
+    Alt
+    Opt
+    Par
+    Critical
+    Break
+    Rect
+}
+
+@derive(Eq, Show)
+pub enum Entry {
+    Message { from: str, to: str, text: str, wrap: bool, sig: Signal, central_from: bool, central_to: bool }
+    Note { left: str, right: str, two: bool, placement: Placement, text: str, wrap: bool }
+    ActiveStart { actor: str }
+    ActiveEnd { actor: str }
+    Autonumber { start: Option<f64>, step: Option<f64>, visible: bool }
+    FrameStart { frame: u64, kind: FrameKind, text: str, wrap: bool }
+    Divider { frame: u64, kind: FrameKind, text: str, wrap: bool }
+    FrameEnd { frame: u64, kind: FrameKind }
+}
+
+pub struct Link { pub title: str, pub url: str }
+
+pub struct Actor {
+    pub id: str
+    pub label: str
+    pub kind: str = "participant"
+    pub wrap: bool = false
+    pub box_id: Option<u64> = .None
+    pub class_name: str = ""
+    pub links: Vec<Link> = []
+    pub details: str = ""
+    pub created_at: Option<u64> = .None
+    pub destroyed_at: Option<u64> = .None
+    pub used: bool = false
+}
+
+pub struct Box {
+    pub name: str
+    pub fill: str = "transparent"
+    pub wrap: bool = false
+}
+
+pub struct Sequence {
+    pub actors: Vec<Actor> = []
+    pub boxes: Vec<Box> = []
+    pub entries: Vec<Entry> = []
+    pub title: Option<str> = .None
+    pub acc_title: Option<str> = .None
+    pub acc_descr: Option<str> = .None
+}
+
+@derive(Copy)
+priv struct OpenFrame { kind: FrameKind, id: u64, line: u64 }
+
+priv struct Builder {
+    seq: Sequence,
+    at: Map<str, u64>,
+    active: Map<str, u64>,
+    frames: Vec<OpenFrame>,
+    frame_count: u64 = 0,
+    current_box: Option<u64> = .None,
+    box_line: u64 = 0,
+    last_created: Option<str> = .None,
+    last_destroyed: Option<str> = .None,
+    auto_wrap: bool = false,
+}
+
+priv fn is_space_byte(b: u8) -> bool { b == 32 || b == 9 }
+
+priv fn find_ascii(s: str, ch: u8) -> u64 {
+    let at: u64 = 0
+    while at < s.len() {
+        if s.byte(at) == ch { return at }
+        at += 1
+    }
+    s.len()
+}
+
+/// A line with its comment removed, as Mermaid's lexer sees it.
+priv fn clean_tail(raw: str) -> str {
+    let n = raw.len()
+    let at: u64 = 0
+    while at < n {
+        let b = raw.byte(at)
+        if b == 35 || b == 38 {
+            let j = at + 1
+            if b == 38 && j < n && raw.byte(j) == 35 { j += 1 }
+            while j < n && std.text.is_ascii_alnum(raw.byte(j)) { j += 1 }
+            if j > at + 1 && j < n && raw.byte(j) == 59 {
+                at = j + 1
+                continue
+            }
+            if b == 38 { at += 1; continue }
+            return raw[0..at].trim().clone()
+        }
+        if b == 59 { return raw[0..at].trim().clone() }
+        at += 1
+    }
+    raw.trim().clone()
+}
+
+/// Splits `raw` at the prefix `wrap:` or `nowrap:`. Returns the text and its explicit wrap setting.
+priv fn extract_wrap(raw: str) -> (str, Option<bool>) {
+    let text = raw.trim().clone()
+    let low = std.text.ascii_lower_str(text)
+    let lead = if low.starts_with(":") { 1 } else { 0 }
+    if low[lead..low.len()].starts_with("nowrap:") {
+        let body = text[lead + 7..text.len()].trim().clone()
+        return (body, .Some(false))
+    }
+    if low[lead..low.len()].starts_with("wrap:") {
+        let body = text[lead + 5..text.len()].trim().clone()
+        return (body, .Some(true))
+    }
+    (text, .None)
+}
+
+priv fn parse_message_text(raw: str, auto_wrap: bool) -> (str, bool) {
+    let (text, flag) = extract_wrap(raw)
+    (text, flag ?? auto_wrap)
+}
+
+/// Matches a keyword at the start of `line`, followed by whitespace or the end.
+priv fn word_rest(line: str, word: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(line)
+    if !low.starts_with(word) { return .None }
+    if low.len() == word.len() { return .Some("") }
+    let b = low.byte(word.len())
+    if b == 32 || b == 9 { .Some(line[word.len()..line.len()].trim().clone()) } else { .None }
+}
+
+priv fn split_ws(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        while at < n && is_space_byte(text.byte(at)) { at += 1 }
+        if at >= n { break }
+        let start = at
+        while at < n && !is_space_byte(text.byte(at)) { at += 1 }
+        out.push(text[start..at].clone())
+    }
+    out
+}
+
+priv fn find_actor(b: Builder, id: str) -> Option<u64> { b.at.lookup(id) }
+
+priv fn touch_actor(mut b: Builder, id: str) -> u64 {
+    if b.at.lookup(id) is .Some(i) {
+        b.seq.actors[i].used = true
+        return i
+    }
+    let i = b.seq.actors.len()
+    b.seq.actors.push(Actor { id: id.clone(), label: id.clone(), wrap: b.auto_wrap, used: true })
+    b.at.insert(id.clone(), i)
+    i
+}
+
+priv fn implicit_actor(mut b: Builder, id: str) -> u64 {
+    if b.at.lookup(id) is .Some(i) { return i }
+    let i = b.seq.actors.len()
+    b.seq.actors.push(Actor { id: id.clone(), label: id.clone(), wrap: b.auto_wrap })
+    b.at.insert(id.clone(), i)
+    i
+}
+
+/// Parses `{ "type": "database", "alias": "Store" }` into its two known keys.
+priv fn parse_participant_config(content: str, line: u64) -> (Option<str>, Option<str>, Option<bool>) fails { scene.Error } {
+    let kind: Option<str> = .None
+    let alias: Option<str> = .None
+    let alias_wrap: Option<bool> = .None
+    let n = content.len()
+    let at: u64 = 0
+    while at < n {
+        while at < n && (is_space_byte(content.byte(at)) || content.byte(at) == 44) { at += 1 }
+        if at >= n { break }
+        let quote: u8 = 0
+        if content.byte(at) == 34 || content.byte(at) == 39 {
+            quote = content.byte(at)
+            at += 1
+        }
+        let key_start = at
+        while at < n {
+            let c = content.byte(at)
+            if quote != 0 {
+                if c == quote { break }
+            } else if c == 58 || c == 44 { break }
+            at += 1
+        }
+        if at >= n { fail .Syntax { line, message: "Participant config has no colon." } }
+        let key_raw = content[key_start..at].trim().clone()
+        if quote != 0 {
+            if content.byte(at) != quote { fail .Syntax { line, message: "Participant config has an unclosed quote." } }
+            at += 1
+            while at < n && is_space_byte(content.byte(at)) { at += 1 }
+        }
+        if at >= n || content.byte(at) != 58 {
+            fail .Syntax { line, message: "Participant config has no colon." }
+        }
+        at += 1
+        while at < n && is_space_byte(content.byte(at)) { at += 1 }
+        if at >= n { fail .Syntax { line, message: "Participant config has no value." } }
+        let vquote: u8 = 0
+        if content.byte(at) == 34 || content.byte(at) == 39 {
+            vquote = content.byte(at)
+            at += 1
+        }
+        let vstart = at
+        if vquote != 0 {
+            while at < n && content.byte(at) != vquote { at += 1 }
+            if at >= n { fail .Syntax { line, message: "Participant config has an unclosed quote." } }
+            let value = content[vstart..at].trim().clone()
+            at += 1
+            let key = key_raw.trim().clone()
+            if key == "type" && !value.is_empty() { kind = .Some(value.clone()) }
+            if key == "alias" && !value.is_empty() { alias = .Some(value.clone()) }
+            while at < n && is_space_byte(content.byte(at)) { at += 1 }
+            if at < n && content.byte(at) != 44 { fail .Syntax { line, message: "Participant config is not valid." } }
+        } else {
+            while at < n && content.byte(at) != 44 { at += 1 }
+            let value = content[vstart..at].trim().clone()
+            let key = key_raw.trim().clone()
+            if key == "type" && !value.is_empty() { kind = .Some(value.clone()) }
+            if key == "alias" && !value.is_empty() {
+                let (text, flag) = extract_wrap(value)
+                alias = .Some(text)
+                alias_wrap = flag
+            }
+        }
+    }
+    (kind, alias, alias_wrap)
+}
+
+priv struct Declaration {
+    id: str,
+    kind: str,
+    label: Option<str>,
+    wrap: Option<bool>,
+    config: Option<str>,
+}
+
+priv fn parse_declaration(rest: str, draw_kind: str, line: u64) -> Declaration fails { scene.Error } {
+    let text = rest.trim().clone()
+    if text.is_empty() { fail .Syntax { line, message: "Expected a participant name." } }
+    let id = ""
+    let alias: Option<str> = .None
+    let wrap: Option<bool> = .None
+    let config: Option<str> = .None
+    let at_sym = text.find("@{") ?? std.u64.MAX
+    if at_sym != std.u64.MAX {
+        id = text[0..at_sym].trim().clone()
+        if id.is_empty() { fail .Syntax { line, message: "Expected a participant name." } }
+        let close = text.find_from("}", at_sym + 2) catch { NotFound => fail .Syntax { line, message: "Participant config has no closing brace." } }
+        config = .Some(text[at_sym + 2..close].trim().clone())
+        let after = text[close + 1..text.len()].trim().clone()
+        if !after.is_empty() {
+            let low_after = std.text.ascii_lower_str(after)
+            if low_after.starts_with("as ") || low_after == "as" {
+                let (label, flag) = extract_wrap(after[2..after.len()].trim())
+                alias = .Some(label)
+                wrap = flag
+            } else {
+                fail .Syntax { line, message: "Unexpected text after the participant config." }
+            }
+        }
+    } else {
+        let low = std.text.ascii_lower_str(text)
+        let sep = low.find(" as ") ?? std.u64.MAX
+        if sep != std.u64.MAX && sep > 0 {
+            id = text[0..sep].trim().clone()
+            let (label, flag) = extract_wrap(text[sep + 4..text.len()].trim())
+            if label.is_empty() { fail .Syntax { line, message: "Expected a name after \"as\"." } }
+            alias = .Some(label)
+            wrap = flag
+        } else {
+            id = text.clone()
+        }
+    }
+    let kind = draw_kind.clone()
+    if config is .Some(c) {
+        let (ckind, calias, cwrap) = parse_participant_config(c, line)?
+        if ckind is .Some(k) { kind = k }
+        if alias is .None && calias is .Some(a) {
+            alias = .Some(a.clone())
+            wrap = cwrap
+        }
+    }
+    Declaration {
+        id,
+        kind,
+        label: alias.clone(),
+        wrap,
+        config,
+    }
+}
+
+priv fn declare_actor(mut b: Builder, d: Declaration, line: u64, creating: bool) -> Option<str> fails { scene.Error } {
+    let box = b.current_box
+    if d.id.is_empty() { fail .Syntax { line, message: "Expected a participant name." } }
+    if b.at.lookup(d.id) is .Some(i) {
+        if creating {
+            fail .Syntax { line, message: "It is not possible to have actors with the same id, even if one is destroyed before the next is created." }
+        }
+        let old_box = b.seq.actors[i].box_id
+        if box is .Some(cb) && old_box is .Some(ob) && cb != ob {
+            fail .Syntax { line, message: "A participant should only be defined in one box." }
+        }
+        if old_box is .None && box is .Some(_) { b.seq.actors[i].box_id = box }
+        if d.label is .None && d.config is .None { return .None }
+        if d.label is .Some(l) {
+            b.seq.actors[i].label = l.clone()
+            b.seq.actors[i].kind = d.kind.clone()
+            b.seq.actors[i].wrap = d.wrap ?? b.auto_wrap
+        } else if d.config is .Some(_) {
+            b.seq.actors[i].kind = d.kind.clone()
+        }
+        return .None
+    }
+    let label = if d.label is .Some(l) { l.clone() } else { d.id.clone() }
+    let wrap = d.wrap ?? b.auto_wrap
+    let i = b.seq.actors.len()
+    let created: Option<u64> = if creating { .Some(b.seq.entries.len()) } else { .None }
+    b.seq.actors.push(Actor {
+        id: d.id.clone(),
+        label: label.clone(),
+        kind: d.kind.clone(),
+        wrap,
+        box_id: box,
+        created_at: created,
+    })
+    b.at.insert(d.id.clone(), i)
+    if creating { .Some(d.id.clone()) } else { .None }
+}
+
+priv fn consume_pending(mut b: Builder, from: str, to: str, line: u64) fails { scene.Error } {
+    if b.last_created is .Some(c) {
+        if to != c {
+            fail .Syntax { line, message: "The created participant $c does not have an associated creating message after its declaration." }
+        }
+        if b.at.lookup(c) is .Some(i) {
+            b.seq.actors[i].created_at = .Some(b.seq.entries.len())
+        }
+        b.last_created = .None
+    } else if b.last_destroyed is .Some(d) {
+        if to != d && from != d {
+            fail .Syntax { line, message: "The destroyed participant $d does not have an associated destroying message after its declaration." }
+        }
+        if b.at.lookup(d) is .Some(i) {
+            b.seq.actors[i].destroyed_at = .Some(b.seq.entries.len())
+        }
+        b.last_destroyed = .None
+    }
+}
+
+priv fn activate(mut b: Builder, id: str, line: u64) {
+    let count = b.active.lookup(id) ?? 0
+    b.active.insert(id.clone(), count + 1)
+    if b.at.lookup(id) is .Some(i) { b.seq.actors[i].used = true }
+    b.seq.entries.push(Entry.ActiveStart { actor: id.clone() })
+}
+
+priv fn deactivate(mut b: Builder, id: str, line: u64) fails { scene.Error } {
+    let count = b.active.lookup(id) ?? 0
+    if count < 1 {
+        fail .Syntax { line, message: "Trying to inactivate an inactive participant ($id)." }
+    }
+    b.active.insert(id.clone(), count - 1)
+    if b.at.lookup(id) is .Some(i) { b.seq.actors[i].used = true }
+    b.seq.entries.push(Entry.ActiveEnd { actor: id.clone() })
+}
+
+priv fn parse_note(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let low = std.text.ascii_lower_str(rest)
+    let placement: Placement = .Over
+    let who = ""
+    let body = ""
+    if low.starts_with("over ") || low == "over" {
+        placement = .Over
+        let after = rest[4..rest.len()].trim().clone()
+        let colon = find_ascii(after, 58)
+        if colon >= after.len() { fail .Syntax { line, message: "Expected \":\" and note text." } }
+        who = after[0..colon].trim().clone()
+        body = clean_tail(after[colon + 1..after.len()])
+    } else if low.starts_with("left of ") {
+        placement = .Left
+        let after = rest[8..rest.len()].trim().clone()
+        let colon = find_ascii(after, 58)
+        if colon >= after.len() { fail .Syntax { line, message: "Expected \":\" and note text." } }
+        who = after[0..colon].trim().clone()
+        body = clean_tail(after[colon + 1..after.len()])
+    } else if low.starts_with("right of ") {
+        placement = .Right
+        let after = rest[9..rest.len()].trim().clone()
+        let colon = find_ascii(after, 58)
+        if colon >= after.len() { fail .Syntax { line, message: "Expected \":\" and note text." } }
+        who = after[0..colon].trim().clone()
+        body = clean_tail(after[colon + 1..after.len()])
+    } else {
+        fail .Syntax { line, message: "Expected \"left of\", \"right of\" or \"over\" in a note." }
+    }
+    let (text, wrap) = parse_message_text(body, b.auto_wrap)
+    let left = who.clone()
+    let right = who.clone()
+    let two = false
+    if placement == .Over {
+        let comma = who.find(",") ?? std.u64.MAX
+        if comma != std.u64.MAX {
+            left = who[0..comma].trim().clone()
+            right = who[comma + 1..who.len()].trim().clone()
+            two = true
+            if left.is_empty() || right.is_empty() {
+                fail .Syntax { line, message: "Expected two participants in the note." }
+            }
+        }
+    }
+    if left.is_empty() { fail .Syntax { line, message: "Expected a participant in the note." } }
+    touch_actor(mut b, left)
+    if two { touch_actor(mut b, right) }
+    b.seq.entries.push(Entry.Note { left, right, two, placement, text, wrap })
+}
+
+@derive(Copy)
+priv struct ArrowMatch { sig: Signal, len: u64 }
+
+priv fn arrow_at(line: str, at: u64) -> Option<ArrowMatch> {
+    let rest = line[at..line.len()]
+    let candidates: [(str, Signal); 30] = [
+        ("<<-->>", .BidirDotted), ("<<->>", .BidirSolid),
+        ("-->>", .Dotted), ("-->", .DottedOpen), ("--x", .DottedCross), ("--X", .DottedCross),
+        ("--)", .DottedPoint), ("--|\\", .SolidTopDotted), ("--|/", .SolidBottomDotted),
+        ("--\\\\", .StickTopDotted), ("--//", .StickBottomDotted),
+        ("/|--", .SolidTopRevDotted), ("\\|--", .SolidBottomRevDotted), ("//--", .StickTopRevDotted), ("\\\\--", .StickBottomRevDotted),
+        ("->>", .Solid), ("-x", .SolidCross), ("-X", .SolidCross), ("-)", .SolidPoint),
+        ("-|\\", .SolidTop), ("-|/", .SolidBottom), ("-\\\\", .StickTop), ("-//", .StickBottom),
+        ("/|-", .SolidTopRev), ("\\|-", .SolidBottomRev), ("//-", .StickTopRev), ("\\\\-", .StickBottomRev),
+        ("->", .SolidOpen),
+        ("", .Solid), ("", .Solid),
+    ]
+    for c in candidates {
+        if c.0.is_empty() { break }
+        if rest.starts_with(c.0) { return .Some(ArrowMatch { sig: c.1, len: c.0.len() }) }
+    }
+    .None
+}
+
+priv fn parse_message(mut b: Builder, line: str, line_no: u64) fails { scene.Error } {
+    let n = line.len()
+    let at: u64 = 0
+    let arrow_start: Option<u64> = .None
+    let arrow_len: u64 = 0
+    let sig: Signal = .Solid
+    let central_pos: Option<u64> = .None
+    while at < n {
+        if at + 1 < n && line.byte(at) == 40 && line.byte(at + 1) == 41 && central_pos is .None {
+            central_pos = .Some(at)
+            at += 2
+            continue
+        }
+        if arrow_at(line, at) is .Some(am) {
+            arrow_start = .Some(at)
+            arrow_len = am.len
+            sig = am.sig
+            break
+        }
+        let decoded = std.text.decode_char(line, at)
+        at += decoded.len
+    }
+    let apos = arrow_start ?? fail .Syntax { line: line_no, message: "Expected an arrow in the message." }
+    let sender_end = if central_pos is .Some(cp) { cp } else { apos }
+    if central_pos is .Some(cp) {
+        // Only spaces may sit between the marker and the arrow.
+        let k = cp + 2
+        while k < apos {
+            if !is_space_byte(line.byte(k)) { fail .Syntax { line: line_no, message: "Unexpected text before the arrow." } }
+            k += 1
+        }
+    }
+    let from = line[0..sender_end].trim().clone()
+    if from.is_empty() { fail .Syntax { line: line_no, message: "Expected a sender before the arrow." } }
+    let pos = apos + arrow_len
+    while pos < n && is_space_byte(line.byte(pos)) { pos += 1 }
+    let central_from = central_pos is .Some(_)
+    let mark_plus = false
+    let mark_minus = false
+    let mark_central = false
+    if pos + 1 < n && line.byte(pos) == 40 && line.byte(pos + 1) == 41 {
+        mark_central = true
+        pos += 2
+        while pos < n && is_space_byte(line.byte(pos)) { pos += 1 }
+    } else if pos < n && line.byte(pos) == 43 {
+        mark_plus = true
+        pos += 1
+        while pos < n && is_space_byte(line.byte(pos)) { pos += 1 }
+    } else if pos < n && line.byte(pos) == 45 {
+        mark_minus = true
+        pos += 1
+        while pos < n && is_space_byte(line.byte(pos)) { pos += 1 }
+    }
+    let colon = find_ascii(line[pos..n], 58)
+    if colon >= n - pos { fail .Syntax { line: line_no, message: "Expected \":\" and message text." } }
+    let to = line[pos..pos + colon].trim().clone()
+    if to.is_empty() { fail .Syntax { line: line_no, message: "Expected a receiver before the colon." } }
+    let raw_text = line[pos + colon + 1..n].trim().clone()
+    let (text, wrap) = parse_message_text(clean_tail(raw_text), b.auto_wrap)
+    let _ = touch_actor(mut b, from)
+    let _ = touch_actor(mut b, to)
+    consume_pending(mut b, from, to, line_no)?
+    if mark_minus {
+        let count = b.active.lookup(from) ?? 0
+        if count < 1 { fail .Syntax { line: line_no, message: "Trying to inactivate an inactive participant ($from)." } }
+    }
+    b.seq.entries.push(Entry.Message {
+        from: from.clone(),
+        to: to.clone(),
+        text,
+        wrap,
+        sig,
+        central_from,
+        central_to: mark_central,
+    })
+    if mark_plus { activate(mut b, to, line_no) }
+    if mark_minus { deactivate(mut b, from, line_no)? }
+}
+
+priv fn valid_number_token(tok: str) -> bool {
+    let n = tok.len()
+    if n == 0 { return false }
+    let at: u64 = 0
+    let digits: u64 = 0
+    while at < n && std.text.is_ascii_digit(tok.byte(at)) { at += 1; digits += 1 }
+    if at == n { return digits > 0 }
+    if tok.byte(at) != 46 { return false }
+    at += 1
+    let frac: u64 = 0
+    while at < n && std.text.is_ascii_digit(tok.byte(at)) { at += 1; frac += 1 }
+    if frac < 1 || frac > 2 || at != n { return false }
+    digits > 0 || frac > 0
+}
+
+priv fn parse_autonumber(mut b: Builder, rest: str, line_no: u64) fails { scene.Error } {
+    let text = rest.trim().clone()
+    if text.is_empty() {
+        b.seq.entries.push(Entry.Autonumber { start: .None, step: .None, visible: true })
+        return
+    }
+    let low = std.text.ascii_lower_str(text)
+    if low == "off" {
+        b.seq.entries.push(Entry.Autonumber { start: .None, step: .None, visible: false })
+        return
+    }
+    let parts = split_ws(text)
+    if parts.len() < 1 || parts.len() > 2 {
+        fail .Syntax { line: line_no, message: "Expected a number, a step and no other text after autonumber." }
+    }
+    for p in parts {
+        if !valid_number_token(p) {
+            fail .Syntax { line: line_no, message: "\"$p\" is not a valid autonumber value." }
+        }
+    }
+    let start = std.num.parse_f64(parts[0]) catch { std.Malformed { .. } => fail .Syntax { line: line_no, message: "\"${parts[0]}\" is not a number." } }
+    let step: Option<f64> = .None
+    if parts.len() == 2 {
+        let s = std.num.parse_f64(parts[1]) catch { std.Malformed { .. } => fail .Syntax { line: line_no, message: "\"${parts[1]}\" is not a number." } }
+        step = .Some(s)
+    }
+    b.seq.entries.push(Entry.Autonumber { start: .Some(start), step, visible: true })
+}
+
+priv fn split_box(raw: str) -> (str, str) {
+    let text = raw.trim().clone()
+    let low = std.text.ascii_lower_str(text)
+    for prefix in ["rgba", "rgb", "hsla", "hsl"] {
+        if low.starts_with(prefix) {
+            let q = prefix.len()
+            while q < text.len() && is_space_byte(text.byte(q)) { q += 1 }
+            if q < text.len() && text.byte(q) == 40 {
+                let close = text.rfind(")") ?? std.u64.MAX
+                if close != std.u64.MAX && close >= q {
+                    let color = text[0..close + 1].trim().clone()
+                    let title = text[close + 1..text.len()].trim().clone()
+                    return (color, title)
+                }
+            }
+        }
+    }
+    let word_end: u64 = 0
+    while word_end < text.len() {
+        let b = text.byte(word_end)
+        if std.text.is_ascii_alnum(b) || b == 95 { word_end += 1 } else { break }
+    }
+    let color = if word_end > 0 { text[0..word_end].clone() } else { "transparent" }
+    let title = text[word_end..text.len()].trim().clone()
+    (color, title)
+}
+
+priv fn css_color_name_ok(c: str) -> bool {
+    let low = std.text.ascii_lower_str(c.trim())
+    if low.is_empty() { return false }
+    if low == "transparent" || low == "currentcolor" || low == "inherit" || low == "none" { return true }
+    if low.starts_with("rgb(") || low.starts_with("rgba(") || low.starts_with("hsl(") || low.starts_with("hsla(") {
+        return low.ends_with(")") && low.len() <= 120
+    }
+    let names = [
+        "aqua", "aliceblue", "antiquewhite", "beige", "bisque", "black", "blue", "blueviolet", "brown",
+        "cadetblue", "chartreuse", "chocolate", "coral", "cornflowerblue", "crimson", "cyan", "darkblue",
+        "darkcyan", "darkgoldenrod", "darkgray", "darkgreen", "darkgrey", "darkkhaki", "darkmagenta",
+        "darkolivegreen", "darkorange", "darkorchid", "darkred", "darksalmon", "darkseagreen", "darkslateblue",
+        "darkslategray", "darkslategrey", "darkturquoise", "darkviolet", "deeppink", "deepskyblue", "dimgray",
+        "dimgrey", "dodgerblue", "firebrick", "floralwhite", "forestgreen", "fuchsia", "gainsboro", "ghostwhite",
+        "gold", "goldenrod", "gray", "green", "greenyellow", "grey", "honeydew", "hotpink", "indianred", "indigo",
+        "ivory", "khaki", "lavender", "lavenderblush", "lawngreen", "lemonchiffon", "lightblue", "lightcoral",
+        "lightcyan", "lightgoldenrodyellow", "lightgray", "lightgreen", "lightgrey", "lightpink", "lightsalmon",
+        "lightseagreen", "lightskyblue", "lightslategray", "lightslategrey", "lightsteelblue", "lightyellow",
+        "lime", "limegreen", "linen", "magenta", "maroon", "mediumaquamarine", "mediumblue", "mediumorchid",
+        "mediumpurple", "mediumseagreen", "mediumslateblue", "mediumspringgreen", "mediumturquoise",
+        "mediumvioletred", "midnightblue", "mintcream", "mistyrose", "moccasin", "navajowhite", "navy", "oldlace",
+        "olive", "olivedrab", "orange", "orangered", "orchid", "palegoldenrod", "palegreen", "paleturquoise",
+        "palevioletred", "papayawhip", "peachpuff", "peru", "pink", "plum", "powderblue", "purple",
+        "rebeccapurple", "red", "rosybrown", "royalblue", "saddlebrown", "salmon", "sandybrown", "seagreen",
+        "seashell", "sienna", "silver", "skyblue", "slateblue", "slategray", "slategrey", "snow", "springgreen",
+        "steelblue", "tan", "teal", "thistle", "tomato", "turquoise", "violet", "wheat", "white", "whitesmoke",
+        "yellow", "yellowgreen",
+    ]
+    for name in names { if low == name { return true } }
+    false
+}
+
+priv fn parse_box(mut b: Builder, rest: str, line_no: u64) {
+    let raw = rest.trim().clone()
+    let (color0, title0) = split_box(raw)
+    let color = if css_color_name_ok(color0) { color0.clone() } else { "transparent" }
+    let title_raw = if css_color_name_ok(color0) { title0 } else { raw.clone() }
+    let (title, flag) = extract_wrap(title_raw)
+    let wrap = flag ?? b.auto_wrap
+    let box = b.seq.boxes.len()
+    b.seq.boxes.push(Box { name: title.clone(), fill: color, wrap })
+    b.current_box = .Some(box)
+    b.box_line = line_no
+}
+
+priv fn parse_participant_line(mut b: Builder, rest: str, draw_kind: str, line_no: u64, creating: bool) fails { scene.Error } {
+    let d = parse_declaration(rest, draw_kind, line_no)?
+    let last = declare_actor(mut b, d, line_no, creating)?
+    if creating { b.last_created = last }
+}
+
+priv fn parse_actor_value(mut b: Builder, text: str, line_no: u64) -> str {
+    let id = text.trim().clone()
+    let _ = touch_actor(mut b, id)
+    id
+}
+
+priv fn parse_menu(mut b: Builder, kind: str, rest: str, line_no: u64) fails { scene.Error } {
+    let colon = find_ascii(rest, 58)
+    if colon >= rest.len() { fail .Syntax { line: line_no, message: "Expected a colon in the $kind statement." } }
+    let who = rest[0..colon].trim().clone()
+    if who.is_empty() { fail .Syntax { line: line_no, message: "Expected a participant in the $kind statement." } }
+    let body = clean_tail(rest[colon + 1..rest.len()])
+    if b.at.lookup(who) is .Some(i) {
+        if kind == "link" {
+            let at_pos = body.find("@") ?? std.u64.MAX
+            if at_pos != std.u64.MAX {
+                let title = body[0..at_pos].trim().clone()
+                let url = body[at_pos + 1..body.len()].trim().clone()
+                if b.seq.actors[i].links.len() < 32 {
+                    b.seq.actors[i].links.push(Link { title, url })
+                }
+            }
+        } else if kind == "links" {
+            // Keep only simple "key": "value" pairs; anything else is ignored, as Mermaid logs it.
+            let pairs = parse_string_pairs(body)
+            for p in pairs {
+                if b.seq.actors[i].links.len() < 32 {
+                    b.seq.actors[i].links.push(Link { title: p.0.clone(), url: p.1.clone() })
+                }
+            }
+        } else if kind == "properties" {
+            let pairs = parse_string_pairs(body)
+            for p in pairs {
+                if p.0 == "class" { b.seq.actors[i].class_name = p.1.clone() }
+            }
+        } else if kind == "details" {
+            b.seq.actors[i].details = body
+        }
+    }
+}
+
+priv fn parse_string_pairs(body: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = body.len()
+    let at: u64 = 0
+    while at < n {
+        while at < n && (is_space_byte(body.byte(at)) || body.byte(at) == 123 || body.byte(at) == 125 || body.byte(at) == 44) { at += 1 }
+        if at >= n { break }
+        if body.byte(at) != 34 && body.byte(at) != 39 { break }
+        let q = body.byte(at)
+        at += 1
+        let ks = at
+        while at < n && body.byte(at) != q { at += 1 }
+        if at >= n { break }
+        let key = body[ks..at].clone()
+        at += 1
+        while at < n && (is_space_byte(body.byte(at)) || body.byte(at) == 58) { at += 1 }
+        if at >= n || (body.byte(at) != 34 && body.byte(at) != 39) { break }
+        let vq = body.byte(at)
+        at += 1
+        let vs = at
+        while at < n && body.byte(at) != vq { at += 1 }
+        if at >= n { break }
+        let value = body[vs..at].clone()
+        at += 1
+        out.push((key, value))
+        while at < n && body.byte(at) != 44 { at += 1 }
+        if at < n { at += 1 }
+    }
+    out
+}
+
+priv fn frame_kind_for(word: str) -> Option<FrameKind> {
+    match word {
+        "loop" => .Some(.Loop), "rect" => .Some(.Rect), "opt" => .Some(.Opt), "alt" => .Some(.Alt),
+        "par" => .Some(.Par), "par_over" => .Some(.Par), "critical" => .Some(.Critical), "break" => .Some(.Break),
+        _ => .None,
+    }
+}
+
+priv fn frame_word(k: FrameKind) -> str {
+    match k {
+        .Loop => "loop", .Alt => "alt", .Opt => "opt", .Par => "par", .Critical => "critical", .Break => "break", .Rect => "rect",
+    }
+}
+
+priv fn parse_acc_descr_block(src: scene.Source, mut b: Builder, rest: str, start_line: u64, mut i: u64) fails { scene.Error } {
+    let after = rest.trim().clone()
+    let body = after[1..after.len()].clone()
+    let close = body.find("}") ?? std.u64.MAX
+    let parts: Vec<str> = []
+    if close != std.u64.MAX {
+        let piece = body[0..close].trim().clone()
+        if !piece.is_empty() { parts.push(piece) }
+    } else {
+        let first = body.trim().clone()
+        if !first.is_empty() { parts.push(first) }
+        let closed = false
+        while i < src.lines.len() {
+            let t = src.lines[i].text.clone()
+            i += 1
+            let at = t.find("}") ?? std.u64.MAX
+            if at != std.u64.MAX {
+                let piece = t[0..at].trim().clone()
+                if !piece.is_empty() { parts.push(piece) }
+                closed = true
+                break
+            }
+            if !t.is_empty() { parts.push(t.trim().clone()) }
+        }
+        if !closed {
+            fail .Syntax { line: start_line, message: "accDescr has no closing brace." }
+        }
+    }
+    b.seq.acc_descr = .Some(scene.decode_entities(std.text.join(parts, "\n")))
+}
+
+/// Parses a sequence diagram. `options` bounds the work; source line numbers survive into errors.
+/// Splits a line at semicolons, which end a statement. One that closes an entity, such as
+/// `#9829;` or `&lt;`, is part of the text.
+priv fn split_statements(line: scene.Line, mut out: Vec<scene.Line>) {
+    let start: u64 = 0
+    let entity = false
+    let n = line.text.len()
+    for i in 0..=n {
+        let b: u8 = if i < n { line.text.byte(i) } else { ';' }
+        if b == ';' && (i == n || !entity) {
+            let part = line.text[start..i].trim().clone()
+            if !part.is_empty() { out.push(scene.Line { at: line.at, text: move part, indent: line.indent }) }
+            start = i + 1
+        }
+        let word = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        entity = b == '#' || b == '&' || (entity && word)
+    }
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Sequence fails { scene.Error } {
+    let split = false
+    for line in src.lines { if line.text.contains(";") { split = true } }
+    if !split { return parse_lines(src, options)? }
+    let lines: Vec<scene.Line> = []
+    for line in src.lines { split_statements(line, mut lines) }
+    parse_lines(scene.Source { header: src.header.clone(), title: src.title.clone(), config: src.config.clone(), lines }, options)?
+}
+
+priv fn parse_lines(src: scene.Source, options: scene.Options) -> Sequence fails { scene.Error } {
+    if std.text.ascii_lower_str(src.header) != "sequencediagram" {
+        fail .Unsupported { header: src.header.clone() }
+    }
+    let seq_wrap = src.flag("sequence.wrap") ?? false
+    let top_wrap: Option<bool> = if src.flag("wrap") is .Some(v) {
+        .Some(v)
+    } else if src.text("") is .Some(v) && std.text.ascii_lower_str(v.trim()) == "wrap" {
+        .Some(true)
+    } else {
+        .None
+    }
+    let auto_wrap = top_wrap ?? seq_wrap
+    let b = Builder {
+        seq: Sequence { title: src.title.clone() },
+        at: Map.new(),
+        active: Map.new(),
+        frames: [],
+        frame_count: 0,
+        current_box: .None,
+        box_line: 0,
+        last_created: .None,
+        last_destroyed: .None,
+        auto_wrap,
+    }
+    let i: u64 = 1
+    let stmt_count: u64 = 0
+    while i < src.lines.len() {
+        if b.seq.actors.len() > options.max_nodes { fail .Limit { what: "participants", max: options.max_nodes } }
+        if b.seq.entries.len() > options.max_edges { fail .Limit { what: "statements", max: options.max_edges } }
+        let line = src.lines[i]
+        let at_line = line.at
+        let raw = line.text.clone()
+        let low = std.text.ascii_lower_str(raw)
+        if b.current_box is .Some(_) {
+            if low == "end" {
+                b.current_box = .None
+                i += 1
+                continue
+            }
+            if word_rest(raw, "participant") is .Some(rest) {
+                i += 1
+                parse_participant_line(mut b, rest, "participant", at_line, false)?
+                continue
+            }
+            if word_rest(raw, "actor") is .Some(rest) {
+                i += 1
+                parse_participant_line(mut b, rest, "actor", at_line, false)?
+                continue
+            }
+            if word_rest(raw, "destroy") is .Some(rest) {
+                i += 1
+                let who = parse_actor_value(mut b, rest, at_line)
+                let idx = implicit_actor(mut b, who.clone())
+                b.seq.actors[idx].destroyed_at = .Some(b.seq.entries.len())
+                b.last_destroyed = .Some(who)
+                continue
+            }
+            fail .Syntax { line: at_line, message: "Only participants can be declared inside a box." }
+        }
+        if low == "end" {
+            i += 1
+            if b.frames.len() == 0 { fail .Syntax { line: at_line, message: "Unexpected \"end\"." } }
+            let f = b.frames[b.frames.len() - 1]
+            b.frames.truncate(b.frames.len() - 1)
+            b.seq.entries.push(Entry.FrameEnd { frame: f.id, kind: f.kind })
+            continue
+        }
+        let else_rest = word_rest(raw, "else")
+        let and_rest = word_rest(raw, "and")
+        let option_rest = word_rest(raw, "option")
+        if else_rest is .Some(_) || and_rest is .Some(_) || option_rest is .Some(_) {
+            let w = if else_rest is .Some(_) { "else" } else if and_rest is .Some(_) { "and" } else { "option" }
+            let rest = if else_rest is .Some(r) { r } else if and_rest is .Some(r) { r } else { option_rest ?? "" }
+            i += 1
+            if b.frames.len() == 0 { fail .Syntax { line: at_line, message: "Unexpected \"$w\"; it is not inside a block." } }
+            let top = b.frames[b.frames.len() - 1]
+            let ok = (w == "else" && top.kind == .Alt) || (w == "and" && top.kind == .Par) || (w == "option" && top.kind == .Critical)
+            if !ok { fail .Syntax { line: at_line, message: "\"$w\" does not belong in a ${frame_word(top.kind)} block." } }
+            let (text0, wrap) = parse_message_text(clean_tail(rest), b.auto_wrap)
+            b.seq.entries.push(Entry.Divider { frame: top.id, kind: top.kind, text: text0, wrap })
+            continue
+        }
+        let handled = false
+        for fw in ["loop", "rect", "opt", "alt", "par_over", "par", "critical", "break"] {
+            if word_rest(raw, fw) is .Some(rest) {
+                i += 1
+                handled = true
+                let kind = frame_kind_for(fw) ?? .Loop
+                let (text, wrap) = parse_message_text(clean_tail(rest), b.auto_wrap)
+                let id = b.frame_count
+                b.frame_count += 1
+                b.frames.push(OpenFrame { kind, id, line: at_line })
+                b.seq.entries.push(Entry.FrameStart { frame: id, kind, text, wrap })
+                break
+            }
+        }
+        if handled { continue }
+        if low.starts_with("acctitle") {
+            let rest = raw[8..raw.len()].trim().clone()
+            if rest.starts_with(":") {
+                let value = rest[1..rest.len()].trim().clone()
+                b.seq.acc_title = .Some(scene.decode_entities(value))
+            } else {
+                fail .Syntax { line: at_line, message: "Expected \":\" after accTitle." }
+            }
+            i += 1
+            continue
+        }
+        if low.starts_with("accdescr") {
+            let rest = raw[8..raw.len()].trim().clone()
+            if rest.starts_with(":") {
+                let value = rest[1..rest.len()].trim().clone()
+                b.seq.acc_descr = .Some(scene.decode_entities(value))
+                i += 1
+            } else if rest.starts_with("{") {
+                i += 1
+                parse_acc_descr_block(src, mut b, rest, at_line, mut i)?
+            } else {
+                fail .Syntax { line: at_line, message: "Expected \":\" or \"{\" after accDescr." }
+            }
+            continue
+        }
+        if low.starts_with("title:") {
+            let value = raw[6..raw.len()].trim().clone()
+            if !value.is_empty() { b.seq.title = .Some(value.clone()) }
+            i += 1
+            continue
+        }
+        if word_rest(raw, "title") is .Some(rest) {
+            let value = rest.trim().clone()
+            if !value.is_empty() { b.seq.title = .Some(value.clone()) }
+            i += 1
+            continue
+        }
+        if word_rest(raw, "participant") is .Some(rest) {
+            i += 1
+            parse_participant_line(mut b, rest, "participant", at_line, false)?
+            continue
+        }
+        if word_rest(raw, "actor") is .Some(rest) {
+            i += 1
+            parse_participant_line(mut b, rest, "actor", at_line, false)?
+            continue
+        }
+        if word_rest(raw, "create") is .Some(rest) {
+            i += 1
+            if word_rest(rest, "participant") is .Some(r) {
+                parse_participant_line(mut b, r, "participant", at_line, true)?
+                continue
+            }
+            if word_rest(rest, "actor") is .Some(r) {
+                parse_participant_line(mut b, r, "actor", at_line, true)?
+                continue
+            }
+            fail .Syntax { line: at_line, message: "Expected \"participant\" or \"actor\" after create." }
+        }
+        if word_rest(raw, "destroy") is .Some(rest) {
+            i += 1
+            let who = rest.trim().clone()
+            if who.is_empty() { fail .Syntax { line: at_line, message: "Expected a participant after destroy." } }
+            let idx = implicit_actor(mut b, who.clone())
+            b.seq.actors[idx].destroyed_at = .Some(b.seq.entries.len())
+            b.last_destroyed = .Some(who)
+            continue
+        }
+        if word_rest(raw, "autonumber") is .Some(rest) {
+            i += 1
+            parse_autonumber(mut b, rest, at_line)?
+            continue
+        }
+        if word_rest(raw, "activate") is .Some(rest) {
+            i += 1
+            let who = rest.trim().clone()
+            if who.is_empty() { fail .Syntax { line: at_line, message: "Expected a participant after activate." } }
+            activate(mut b, who, at_line)
+            continue
+        }
+        if word_rest(raw, "deactivate") is .Some(rest) {
+            i += 1
+            let who = rest.trim().clone()
+            if who.is_empty() { fail .Syntax { line: at_line, message: "Expected a participant after deactivate." } }
+            deactivate(mut b, who, at_line)?
+            continue
+        }
+        if word_rest(raw, "note") is .Some(rest) {
+            i += 1
+            parse_note(mut b, rest, at_line)?
+            continue
+        }
+        if word_rest(raw, "box") is .Some(rest) {
+            i += 1
+            parse_box(mut b, rest, at_line)
+            continue
+        }
+        if word_rest(raw, "links") is .Some(rest) {
+            i += 1
+            parse_menu(mut b, "links", rest, at_line)?
+            continue
+        }
+        if word_rest(raw, "properties") is .Some(rest) {
+            i += 1
+            parse_menu(mut b, "properties", rest, at_line)?
+            continue
+        }
+        if word_rest(raw, "details") is .Some(rest) {
+            i += 1
+            parse_menu(mut b, "details", rest, at_line)?
+            continue
+        }
+        if word_rest(raw, "link") is .Some(rest) {
+            i += 1
+            parse_menu(mut b, "link", rest, at_line)?
+            continue
+        }
+        // Everything else is a message such as `A->>B: hi`.
+        i += 1
+        parse_message(mut b, raw, at_line)?
+        stmt_count += 1
+    }
+    if b.seq.actors.len() > options.max_nodes { fail .Limit { what: "participants", max: options.max_nodes } }
+    if b.seq.entries.len() > options.max_edges { fail .Limit { what: "statements", max: options.max_edges } }
+    let _ = stmt_count
+    if b.frames.len() > 0 {
+        let f = b.frames[b.frames.len() - 1]
+        fail .Syntax { line: f.line, message: "This ${frame_word(f.kind)} block has no closing end." }
+    }
+    if b.current_box is .Some(_) {
+        fail .Syntax { line: b.box_line, message: "This box has no closing end." }
+    }
+    b.seq
+}

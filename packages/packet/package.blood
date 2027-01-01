@@ -1,0 +1,8 @@
+/// Packet bit-field diagrams.
+Package {
+    name: "packet"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scene" }]
+}

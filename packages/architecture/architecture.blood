@@ -1,0 +1,539 @@
+/// Architecture diagrams: model and parser.
+namespace architecture
+
+@derive(Copy, Eq, Show)
+pub enum Side { L, R, T, B }
+
+pub struct GroupDef {
+    pub id: str,
+    pub icon: str = "",
+    pub title: str = "",
+    pub parent: Option<str> = .None,
+    pub depth: u64 = 0,
+    pub line: u64,
+}
+
+pub struct NodeDef {
+    pub id: str,
+    pub icon: str = "",
+    pub title: str = "",
+    pub junction: bool = false,
+    pub parent: Option<str> = .None,
+    pub line: u64,
+}
+
+pub struct EdgeDef {
+    pub lhs_id: str,
+    pub lhs_group: bool,
+    pub lhs_side: Side,
+    pub lhs_arrow: bool,
+    pub rhs_id: str,
+    pub rhs_group: bool,
+    pub rhs_side: Side,
+    pub rhs_arrow: bool,
+    pub lhs_ep: str,
+    pub rhs_ep: str,
+    pub label: str = "",
+    pub line: u64,
+}
+
+pub struct AlignHint {
+    pub column: bool,
+    pub members: Vec<str>,
+}
+
+pub struct Model {
+    pub title: Option<str> = .None,
+    pub acc_title: Option<str> = .None,
+    pub acc_descr: Option<str> = .None,
+    pub groups: Vec<GroupDef> = [],
+    pub nodes: Vec<NodeDef> = [],
+    pub edges: Vec<EdgeDef> = [],
+    pub aligns: Vec<AlignHint> = [],
+}
+
+pub struct Builder {
+    pub model: Model,
+    pub group_at: Map<str, u64>,
+    pub node_at: Map<str, u64>,
+}
+
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s.trim()) }
+
+priv fn is_ws(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+priv fn skip_ws(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && is_ws(s.byte(i)) { i += 1 }
+    i
+}
+
+/// Cuts an inline `%%` comment that is outside quotes.
+priv fn strip_comment(raw: str) -> str {
+    let n = raw.len()
+    let i: u64 = 0
+    let q: u8 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if q != 0 {
+            if b == 92 && i + 1 < n { i += 2; continue }
+            if b == q { q = 0 }
+            i += 1
+            continue
+        }
+        if b == 34 || b == 39 { q = b; i += 1; continue }
+        if b == 37 && i + 1 < n && raw.byte(i + 1) == 37 { return raw[0..i].trim().clone() }
+        i += 1
+    }
+    raw.trim().clone()
+}
+
+priv fn read_quoted(s: str, at: u64) -> (str, u64, bool) {
+    let n = s.len()
+    if at >= n { return ("", at, false) }
+    let q = s.byte(at)
+    if q != 34 && q != 39 { return ("", at, false) }
+    let out = ""
+    let i = at + 1
+    while i < n {
+        let b = s.byte(i)
+        if b == 92 && i + 1 < n {
+            let d = s.byte(i + 1)
+            if d == q || d == 92 || d == 110 {
+                out.push(if d == 110 { "\n" } else { s[i + 1..i + 2].clone() })
+                i += 2
+                continue
+            }
+        }
+        if b == q { return (out, i + 1, true) }
+        let cluster = std.text.cluster_at(s, i)
+        let end = std.num.max(cluster.end, i + 1)
+        out.push(s[i..end].clone())
+        i = end
+    }
+    (out, n, false)
+}
+
+priv fn read_bracketed(s: str, at: u64, open: u8, close: u8, line: u64) -> (str, u64) fails { scene.Error } {
+    if at >= s.len() || s.byte(at) != open { fail .Syntax { line, message: "Expected an opening bracket." } }
+    let n = s.len()
+    let i = at + 1
+    let q: u8 = 0
+    let depth: u64 = 1
+    while i < n {
+        let b = s.byte(i)
+        if q != 0 {
+            if b == 92 && i + 1 < n { i += 2; continue }
+            if b == q { q = 0 }
+            i += 1
+            continue
+        }
+        if b == 34 || b == 39 { q = b; i += 1; continue }
+        if b == open { depth += 1; i += 1; continue }
+        if b == close {
+            depth -= 1
+            if depth == 0 {
+                let inner = s[at + 1..i].trim().clone()
+                let value = unquote_text(inner)
+                return (value, i + 1)
+            }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    fail .Syntax { line, message: "This bracket is never closed." }
+}
+
+priv fn unquote_text(raw: str) -> str {
+    let t = raw.trim().clone()
+    let n = t.len()
+    if n >= 2 {
+        let a = t.byte(0)
+        let b = t.byte(n - 1)
+        if (a == 34 && b == 34) || (a == 39 && b == 39) {
+            let inner = t[1..n - 1].clone()
+            let out = ""
+            let i: u64 = 0
+            while i < inner.len() {
+                let b = inner.byte(i)
+                if b == 92 && i + 1 < inner.len() {
+                    let d = inner.byte(i + 1)
+                    if d == 34 || d == 39 || d == 92 {
+                        out.push(inner[i + 1..i + 2].clone()); i += 2; continue
+                    }
+                    if d == 110 { out.push("\n"); i += 2; continue }
+                }
+                let cluster = std.text.cluster_at(inner, i)
+                let end = std.num.max(cluster.end, i + 1)
+                out.push(inner[i..end].clone())
+                i = end
+            }
+            return out
+        }
+    }
+    t
+}
+
+priv fn read_ident(s: str, at: u64, stops: str) -> (str, u64) {
+    let i = skip_ws(s, at)
+    let start = i
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if is_ws(b) { break }
+        let stop = false
+        for c in stops.chars() {
+            let u: u32 = c
+            if b == u.to_u8() { stop = true }
+        }
+        if stop { break }
+        let cluster = std.text.cluster_at(s, i)
+        i = std.num.max(cluster.end, i + 1)
+    }
+    (s[start..i].clone(), i)
+}
+
+priv fn parse_side_byte(b: u8, line: u64) -> Side fails { scene.Error } {
+    match b {
+        76 => .L,
+        82 => .R,
+        84 => .T,
+        66 => .B,
+        _ => fail .Syntax { line, message: "Expected an edge side L, R, T or B." },
+    }
+}
+
+/// Reads `<id> [(icon)] ["icon"] [[title]] [in <parent>]`.
+priv fn parse_entity_body(text: str, line: u64, allow_icon: bool, allow_title: bool) -> (str, str, str, Option<str>) fails { scene.Error } {
+    let n = text.len()
+    let parsed = read_ident(text, 0, "([{:\"'")
+    let id = parsed.0
+    if id.is_empty() { fail .Syntax { line, message: "This declaration has no id." } }
+    let first = id.byte(0)
+    if first == 76 || first == 82 || first == 84 || first == 66 {
+        fail .Syntax { line, message: "An id cannot start with L, R, T or B." }
+    }
+    let icon = ""
+    let title = ""
+    let parent: Option<str> = .None
+    let at = parsed.1
+    while at < n {
+        let i = skip_ws(text, at)
+        if i >= n { break }
+        let b = text.byte(i)
+        if b == 40 && allow_icon {
+            let p = read_bracketed(text, i, 40, 41, line)?
+            icon = p.0
+            at = p.1
+            continue
+        }
+        if b == 91 && allow_title {
+            let p = read_bracketed(text, i, 91, 93, line)?
+            title = p.0
+            at = p.1
+            continue
+        }
+        if (b == 34 || b == 39) && allow_icon {
+            let q = read_quoted(text, i)
+            if !q.2 { fail .Syntax { line, message: "This quote is never closed." } }
+            icon = q.0
+            at = q.1
+            continue
+        }
+        let word_raw = read_ident(text, i, "")
+        let word = word_raw.0
+        if lower(word) == "in" {
+            let rest = text[skip_ws(text, word_raw.1)..text.len()].trim().clone()
+            if rest.is_empty() { fail .Syntax { line, message: "in needs a parent id." } }
+            parent = .Some(unquote_text(rest))
+            at = n
+            continue
+        }
+        fail .Syntax { line, message: "Unexpected text in declaration: $word" }
+    }
+    (id, icon, title, parent)
+}
+
+priv fn exists_id(b: Builder, id: str) -> bool {
+    b.group_at.contains(id) || b.node_at.contains(id)
+}
+
+priv fn add_group(mut b: Builder, text: str, line: u64, max_groups: u64) fails { scene.Error } {
+    let p = parse_entity_body(text, line, true, true)?
+    let id = p.0
+    if exists_id(b, id) { fail .Syntax { line, message: "The id [$id] is already in use." } }
+    let parent = p.3
+    let mut_depth: u64 = 0
+    if parent is .Some(pid) {
+        if pid == id { fail .Syntax { line, message: "The group [$id] cannot be placed within itself." } }
+        if b.group_at.lookup(pid.clone()) is .Some(pi) {
+            mut_depth = b.model.groups[pi].depth + 1
+        } else if b.node_at.contains(pid.clone()) {
+            fail .Syntax { line, message: "The parent of group [$id] is not a group." }
+        } else {
+            fail .Syntax { line, message: "The group [$id]'s parent [$pid] does not exist. Please create it first." }
+        }
+    }
+    if mut_depth > 64 { fail .Limit { what: "nested groups", max: 64 } }
+    if b.model.groups.len() + b.model.nodes.len() >= max_groups {
+        fail .Limit { what: "nodes", max: max_groups }
+    }
+    let idx = b.model.groups.len()
+    b.model.groups.push(GroupDef { id: id.clone(), icon: p.1, title: p.2, parent, depth: mut_depth, line })
+    b.group_at.insert(id, idx)
+}
+
+priv fn add_node(mut b: Builder, text: str, line: u64, junction: bool, max_nodes: u64) fails { scene.Error } {
+    let p = parse_entity_body(text, line, !junction, !junction)?
+    let id = p.0
+    if exists_id(b, id) { fail .Syntax { line, message: "The id [$id] is already in use." } }
+    let parent = p.3
+    if parent is .Some(pid) {
+        if b.group_at.contains(pid.clone()) {
+            // Fine.
+        } else if b.node_at.contains(pid.clone()) {
+            fail .Syntax { line, message: "The ${if junction { "junction" } else { "service" }} [$id]'s parent is not a group." }
+        } else {
+            fail .Syntax { line, message: "The ${if junction { "junction" } else { "service" }} [$id]'s parent [$pid] does not exist. Please create it first." }
+        }
+    }
+    if b.model.groups.len() + b.model.nodes.len() >= max_nodes {
+        fail .Limit { what: "nodes", max: max_nodes }
+    }
+    let idx = b.model.nodes.len()
+    b.model.nodes.push(NodeDef { id: id.clone(), icon: if junction { "" } else { p.1 }, title: if junction { "" } else { p.2 }, junction, parent, line })
+    b.node_at.insert(id, idx)
+}
+
+priv fn parse_align(mut b: Builder, text: str, line: u64) fails { scene.Error } {
+    let n = text.len()
+    let a = skip_ws(text, 0)
+    let w = read_ident(text, a, "")
+    let word = lower(w.0)
+    let column = false
+    if word == "row" { column = false }
+    else if word == "column" { column = true }
+    else { fail .Syntax { line, message: "align needs row or column." } }
+    let members: Vec<str> = []
+    let at = w.1
+    while true {
+        let i = skip_ws(text, at)
+        if i >= n { break }
+        let t = read_ident(text, i, "")
+        if t.0.is_empty() { break }
+        // Check the id is a service or junction.
+        if b.group_at.contains(t.0.clone()) || !b.node_at.contains(t.0.clone()) {
+            fail .Syntax { line, message: "align $word references [${t.0}], which is not a service or junction." }
+        }
+        for prev in members { if prev == t.0 { fail .Syntax { line, message: "align $word lists [${t.0}] more than once." } } }
+        members.push(t.0.clone())
+        at = t.1
+    }
+    if members.len() < 2 { fail .Syntax { line, message: "align $word needs at least two services or junctions." } }
+    b.model.aligns.push(AlignHint { column, members })
+}
+
+/// Resolves the endpoint of an edge, applying `{group}`.
+priv fn resolve_endpoint(b: Builder, id: str, group: bool, line: u64, side_name: str) -> str fails { scene.Error } {
+    if group {
+        if b.group_at.contains(id.clone()) {
+            return id.clone()
+        }
+        if b.node_at.lookup(id.clone()) is .Some(ni) {
+            if b.model.nodes[ni].parent is .Some(p) { return p.clone() }
+            fail .Syntax { line, message: "The $side_name id [$id] has no group to attach to." }
+        }
+        fail .Syntax { line, message: "The $side_name id [$id] does not yet exist." }
+    }
+    if b.group_at.contains(id.clone()) {
+        fail .Syntax { line, message: "The $side_name id [$id] is a group." }
+    }
+    if !b.node_at.contains(id.clone()) {
+        fail .Syntax { line, message: "The $side_name id [$id] does not yet exist. Please create it before declaring an edge to it." }
+    }
+    id.clone()
+}
+
+priv fn parse_edge(mut b: Builder, text: str, line: u64, max_edges: u64) fails { scene.Error } {
+    let n = text.len()
+    let bad = "Expected an edge such as a:R -- L:b."
+    let lp = read_ident(text, 0, ":{(\"'")
+    let lhs = lp.0
+    if lhs.is_empty() { fail .Syntax { line, message: bad } }
+    let mut_at = skip_ws(text, lp.1)
+    let lhs_group = false
+    if mut_at < n && text.byte(mut_at) == 123 {
+        let g = read_bracketed(text, mut_at, 123, 125, line)?
+        if g.0.trim() != "group" { fail .Syntax { line, message: "Unknown edge marker {${g.0}}." } }
+        lhs_group = true
+        mut_at = skip_ws(text, g.1)
+    }
+    if mut_at >= n || text.byte(mut_at) != 58 { fail .Syntax { line, message: bad } }
+    mut_at = skip_ws(text, mut_at + 1)
+    if mut_at >= n { fail .Syntax { line, message: bad } }
+    let lhs_side = parse_side_byte(text.byte(mut_at), line)?
+    mut_at = skip_ws(text, mut_at + 1)
+
+    // The middle: optional left arrow, dashes, optional [label], dashes, optional right arrow.
+    let lhs_arrow = false
+    if mut_at < n && (text.byte(mut_at) == 60 || text.byte(mut_at) == 62) {
+        lhs_arrow = true
+        mut_at = skip_ws(text, mut_at + 1)
+    }
+    let dashes1: u64 = 0
+    while mut_at < n && text.byte(mut_at) == 45 { dashes1 += 1; mut_at += 1 }
+    mut_at = skip_ws(text, mut_at)
+    let label = ""
+    if mut_at < n && text.byte(mut_at) == 91 {
+        let lab = read_bracketed(text, mut_at, 91, 93, line)?
+        label = lab.0
+        mut_at = skip_ws(text, lab.1)
+        let dashes2: u64 = 0
+        while mut_at < n && text.byte(mut_at) == 45 { dashes2 += 1; mut_at += 1 }
+        if dashes2 == 0 { fail .Syntax { line, message: "The edge label needs a dash after it." } }
+        mut_at = skip_ws(text, mut_at)
+    } else if mut_at < n && (text.byte(mut_at) == 34 || text.byte(mut_at) == 39) && dashes1 > 0 {
+        let lab = read_quoted(text, mut_at)
+        if !lab.2 { fail .Syntax { line, message: "This quote is never closed." } }
+        label = lab.0
+        mut_at = skip_ws(text, lab.1)
+        while mut_at < n && text.byte(mut_at) == 45 { mut_at += 1 }
+        mut_at = skip_ws(text, mut_at)
+    }
+    if dashes1 == 0 && label.is_empty() { fail .Syntax { line, message: bad } }
+    let rhs_arrow = false
+    if mut_at < n && (text.byte(mut_at) == 60 || text.byte(mut_at) == 62) {
+        rhs_arrow = true
+        mut_at = skip_ws(text, mut_at + 1)
+    }
+    if mut_at >= n { fail .Syntax { line, message: bad } }
+    let rhs_side = parse_side_byte(text.byte(mut_at), line)?
+    mut_at = skip_ws(text, mut_at + 1)
+    if mut_at >= n || text.byte(mut_at) != 58 { fail .Syntax { line, message: bad } }
+    mut_at = skip_ws(text, mut_at + 1)
+    let rp = read_ident(text, mut_at, "{")
+    let rhs = rp.0
+    if rhs.is_empty() { fail .Syntax { line, message: bad } }
+    mut_at = skip_ws(text, rp.1)
+    let rhs_group = false
+    if mut_at < n && text.byte(mut_at) == 123 {
+        let g = read_bracketed(text, mut_at, 123, 125, line)?
+        if g.0.trim() != "group" { fail .Syntax { line, message: "Unknown edge marker {${g.0}}." } }
+        rhs_group = true
+        mut_at = skip_ws(text, g.1)
+    }
+    if mut_at < n { fail .Syntax { line, message: "Unexpected text after the edge: ${text[mut_at..n]}" } }
+    let lhs_ep = resolve_endpoint(b, lhs, lhs_group, line, "left-hand")?
+    let rhs_ep = resolve_endpoint(b, rhs, rhs_group, line, "right-hand")?
+    if b.model.edges.len() >= max_edges { fail .Limit { what: "edges", max: max_edges } }
+    b.model.edges.push(EdgeDef {
+        lhs_id: lhs, lhs_group, lhs_side, lhs_arrow,
+        rhs_id: rhs, rhs_group, rhs_side, rhs_arrow,
+        lhs_ep, rhs_ep, label, line,
+    })
+}
+
+priv fn parse_acc(mut b: Builder, text: str, word: str, mut i: u64, src: scene.Source, line: u64) fails { scene.Error } {
+    let raw_rest = text[word.len()..text.len()].trim().clone()
+    let rest = if raw_rest.starts_with(":") { raw_rest[1..raw_rest.len()].trim().clone() } else { raw_rest }
+    if lower(word) == "acctitle" {
+        let v = unquote_text(rest)
+        if !v.is_empty() { b.model.acc_title = .Some(v) }
+        return
+    }
+    if rest.starts_with("{") {
+        let inline = rest[1..rest.len()].trim().clone()
+        let parts: Vec<str> = []
+        if inline.ends_with("}") {
+            let inner = inline[0..inline.len() - 1].trim().clone()
+            if !inner.is_empty() { parts.push(inner) }
+        } else {
+            if !inline.is_empty() { parts.push(inline) }
+            let closed = false
+            while i < src.lines.len() {
+                let l = src.lines[i]
+                i += 1
+                let t = strip_comment(l.text)
+                if t == "}" || t.ends_with("}") {
+                    if t != "}" {
+                        let piece = t[0..t.len() - 1].trim().clone()
+                        if !piece.is_empty() { parts.push(piece) }
+                    }
+                    closed = true
+                    break
+                }
+                if !t.is_empty() { parts.push(t) }
+            }
+            if !closed { fail .Syntax { line, message: "accDescr has no closing brace." } }
+        }
+        b.model.acc_descr = .Some(std.text.join(parts, "\n"))
+    } else {
+        let v = unquote_text(rest)
+        if !v.is_empty() { b.model.acc_descr = .Some(v) }
+    }
+}
+
+priv fn starts_word(text: str, word: str) -> Option<str> {
+    if text.len() < word.len() { return .None }
+    if !text.is_char_boundary(word.len()) { return .None }
+    if !scene.matches_at_any_case(text, 0, word) { return .None }
+    if text.len() == word.len() { return .Some("") }
+    let b = text.byte(word.len())
+    if is_ws(b) || b == 58 { return .Some(text[word.len()..text.len()].trim().clone()) }
+    .None
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    if lower(src.header) != "architecture-beta" {
+        fail .Unsupported { header: src.header.clone() }
+    }
+    let b = Builder { model: Model { title: src.title.clone() }, group_at: Map.new(), node_at: Map.new() }
+    let head = strip_comment(src.lines[0].text.clone())
+    if head.len() > "architecture-beta".len() {
+        let rest = head["architecture-beta".len()..head.len()].trim().clone()
+        if starts_word(rest, "title") is .Some(t) {
+            if !t.is_empty() { b.model.title = .Some(t) }
+        } else if !rest.is_empty() {
+            fail .Syntax { line: src.lines[0].at, message: "Unexpected text after architecture-beta: $rest" }
+        }
+    }
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        i += 1
+        let text = strip_comment(line.text)
+        if text.is_empty() { continue }
+        if text == "---" { continue }
+        if starts_word(text, "title") is .Some(t) {
+            if !t.is_empty() { b.model.title = .Some(unquote_text(t)) }
+            continue
+        }
+        if starts_word(text, "acctitle") is .Some(_) {
+            parse_acc(mut b, text, "accTitle", mut i, src, line.at)?
+            continue
+        }
+        if starts_word(text, "accdescr") is .Some(_) {
+            parse_acc(mut b, text, "accDescr", mut i, src, line.at)?
+            continue
+        }
+        if starts_word(text, "service") is .Some(rest) {
+            add_node(mut b, rest, line.at, false, options.max_nodes)?
+            continue
+        }
+        if starts_word(text, "junction") is .Some(rest) {
+            add_node(mut b, rest, line.at, true, options.max_nodes)?
+            continue
+        }
+        if starts_word(text, "group") is .Some(rest) {
+            add_group(mut b, rest, line.at, options.max_nodes)?
+            continue
+        }
+        if starts_word(text, "align") is .Some(rest) {
+            parse_align(mut b, rest, line.at)?
+            continue
+        }
+        parse_edge(mut b, text, line.at, options.max_edges)?
+    }
+    b.model
+}

@@ -1,0 +1,784 @@
+/// Mermaid state diagrams: model and parser.
+namespace state
+
+pub const MAX_DEPTH: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Simple, Choice, Fork, Join, Start, End }
+
+pub struct State {
+    pub id: str,
+    pub descr: Vec<str> = [],
+    pub kind: Kind = .Simple,
+    /// The container index when this state is a composite.
+    pub composite: Option<u64> = .None,
+    /// The region or composite this state belongs to; none at the root.
+    pub parent: Option<u64> = .None,
+    pub classes: Vec<str> = [],
+    pub line: u64 = 1,
+}
+
+pub struct Container {
+    pub id: str,
+    pub title: str = "",
+    pub parent: Option<u64> = .None,
+    /// Set on a region, naming its composite.
+    pub region_of: Option<u64> = .None,
+    /// Set on a composite, naming its state.
+    pub state: Option<u64> = .None,
+    /// The direction this cluster is laid out in.
+    pub dir: Option<flowchart.Dir> = .None,
+    /// The last direction statement inside this region before it is resolved.
+    pub parsed_dir: Option<flowchart.Dir> = .None,
+    pub line: u64 = 1,
+}
+
+pub struct Edge {
+    pub id: str,
+    pub from: str,
+    pub to: str,
+    pub label: str = "",
+    pub line: u64 = 1,
+}
+
+pub struct Note {
+    pub id: str,
+    pub owner: str,
+    pub left: bool,
+    pub text: str,
+    pub line: u64 = 1,
+}
+
+pub struct Model {
+    pub title: Option<str> = .None,
+    pub acc_title: Option<str> = .None,
+    pub acc_descr: Option<str> = .None,
+    pub direction: flowchart.Dir = .Tb,
+    pub states: Vec<State> = [],
+    pub containers: Vec<Container> = [],
+    pub edges: Vec<Edge> = [],
+    pub notes: Vec<Note> = [],
+    pub class_defs: Map<str, flowchart.Style>,
+    pub styles: Map<str, flowchart.Style>,
+    pub links: Map<str, str>,
+}
+
+struct Frame {
+    comp: u64,
+    state: u64,
+    regions: Vec<u64>,
+    outer: Option<u64>,
+    line: u64,
+}
+
+struct Builder {
+    model: Model,
+    state_at: Map<str, u64>,
+    start_marks: Map<str, str>,
+    end_marks: Map<str, str>,
+    frames: Vec<Frame>,
+    scope: Option<u64>,
+    pending: Vec<(str, str)>,
+    region_counter: u64,
+    note_counter: u64,
+    node_limit: u64,
+    edge_limit: u64,
+    container_limit: u64,
+}
+
+struct IdRead {
+    id: str,
+    rest: str,
+    classes: Vec<str>,
+}
+
+priv fn new_model(title: Option<str>) -> Model {
+    Model {
+        title: title.clone(),
+        class_defs: Map.new(),
+        styles: Map.new(),
+        links: Map.new(),
+    }
+}
+
+pub fn fail_at(line: u64, msg: str) -> scene.Error {
+    .Syntax { line, message: msg.clone() }
+}
+
+/// Matches `word` case-insensitively at the start of `text`, ending at a space, tab, colon or end.
+priv fn kw(text: str, word: str) -> Option<str> {
+    if text.len() < word.len() { return .None }
+    if !scene.matches_at_any_case(text, 0, word) { return .None }
+    if text.len() == word.len() { return .Some("") }
+    let b = text.byte(word.len())
+    if b == 32 || b == 9 || b == 58 {
+        .Some(text[word.len()..text.len()].trim().clone())
+    } else {
+        .None
+    }
+}
+
+priv fn strip_percent(line: str) -> str {
+    let n = line.len()
+    let at: u64 = 0
+    let quote = false
+    while at < n {
+        let b = line.byte(at)
+        if b == 34 {
+            quote = !quote
+            at += 1
+            continue
+        }
+        if !quote && b == 37 && at + 1 < n && line.byte(at + 1) == 37 {
+            if at + 2 < n && line.byte(at + 2) == 123 {
+                at += 1
+                continue
+            }
+            return line[0..at].trim().clone()
+        }
+        at += 1
+    }
+    line.trim().clone()
+}
+
+/// Drops a `#` comment that starts a token. Colons protect descriptions and style colours.
+priv fn strip_hash(line: str) -> str {
+    if line.contains(":") { return line.clone() }
+    let n = line.len()
+    if n > 0 && line.byte(0) == 35 { return "" }
+    let at: u64 = 1
+    let quote = false
+    while at < n {
+        let b = line.byte(at)
+        if b == 34 { quote = !quote; at += 1; continue }
+        if !quote && b == 35 {
+            let prev = line.byte(at - 1)
+            if prev == 32 || prev == 9 {
+                return line[0..at].trim().clone()
+            }
+        }
+        at += 1
+    }
+    line.clone()
+}
+
+priv fn read_id_expr(raw: str) -> IdRead {
+    let s = raw.trim()
+    let n = s.len()
+    let at: u64 = 0
+    while at < n {
+        let b = s.byte(at)
+        if b == 32 || b == 9 || b == 58 || b == 123 || b == 125 || b == 45 || b == 59 { break }
+        at += 1
+    }
+    let id = s[0..at].trim().clone()
+    let classes: Vec<str> = []
+    let pos = at
+    let mut_pos = pos
+    while true {
+        let after_ws = skip_spaces(s, mut_pos)
+        if after_ws + 2 < n && s.byte(after_ws) == 58 && s.byte(after_ws + 1) == 58 && s.byte(after_ws + 2) == 58 {
+            let k = after_ws + 3
+            let cs = k
+            let j = k
+            while j < n {
+                let b = s.byte(j)
+                if b == 32 || b == 9 || b == 58 || b == 123 || b == 125 || b == 45 || b == 59 { break }
+                j += 1
+            }
+            let cls = s[cs..j].trim().clone()
+            if !cls.is_empty() { classes.push(cls) }
+            mut_pos = j
+        } else {
+            break
+        }
+    }
+    let rest = s[mut_pos..n].trim().clone()
+    IdRead { id, rest, classes }
+}
+
+priv fn skip_spaces(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let b = s.byte(at)
+        if b != 32 && b != 9 { break }
+        at += 1
+    }
+    at
+}
+
+priv fn scope_tag(b: Builder) -> str {
+    match b.scope {
+        .Some(c) => b.model.containers[c].id.clone(),
+        .None => "root",
+    }
+}
+
+priv fn add_class_to_state(mut b: Builder, idx: u64, cls: str) {
+    let name = cls.trim().clone()
+    if name.is_empty() { return }
+    b.model.states[idx].classes.push(name)
+}
+
+priv fn apply_expr_classes(mut b: Builder, idx: u64, classes: Vec<str>) {
+    for c in classes { add_class_to_state(mut b, idx, c) }
+}
+
+priv fn touch_state(mut b: Builder, id: str, line: u64) -> u64 fails { scene.Error } {
+    let clean = id.trim().clone()
+    if b.state_at.lookup(clean) is .Some(i) {
+        if b.model.states[i].composite is .None {
+            if b.scope is .Some(sc) {
+                b.model.states[i].parent = .Some(sc)
+            }
+        }
+        return i
+    }
+    if b.model.states.len() >= b.node_limit {
+        fail .Limit { what: "states", max: b.node_limit }
+    }
+    let idx = b.model.states.len()
+    b.model.states.push(State { id: clean.clone(), parent: b.scope, line })
+    b.state_at.insert(clean, idx)
+    idx
+}
+
+priv fn ensure_mark(mut b: Builder, is_start: bool, line: u64) -> str fails { scene.Error } {
+    let tag = scope_tag(b)
+    let existing = if is_start { b.start_marks.lookup(tag) } else { b.end_marks.lookup(tag) }
+    if existing is .Some(id) {
+        return id.clone()
+    }
+    let base = if is_start { "${tag}_start" } else { "${tag}_end" }
+    let candidate = base.clone()
+    while b.state_at.lookup(candidate).is_some() {
+        candidate.push("_")
+    }
+    if b.model.states.len() >= b.node_limit {
+        fail .Limit { what: "states", max: b.node_limit }
+    }
+    let idx = b.model.states.len()
+    let kind: Kind = if is_start { .Start } else { .End }
+    b.model.states.push(State { id: candidate.clone(), kind, parent: b.scope, line })
+    b.state_at.insert(candidate.clone(), idx)
+    if is_start { b.start_marks.insert(tag, candidate.clone()) } else { b.end_marks.insert(tag, candidate.clone()) }
+    candidate
+}
+
+priv fn new_region(mut b: Builder, comp: u64, line: u64) -> u64 fails { scene.Error } {
+    if b.model.containers.len() >= b.container_limit {
+        fail .Limit { what: "composite regions", max: b.container_limit }
+    }
+    b.region_counter += 1
+    let idx = b.model.containers.len()
+    let rid = "divider-id-${b.region_counter}"
+    b.model.containers.push(Container {
+        id: rid,
+        parent: .Some(comp),
+        region_of: .Some(comp),
+        line,
+    })
+    idx
+}
+
+priv fn open_composite(mut b: Builder, st_idx: u64, line: u64) fails { scene.Error } {
+    let sid = b.model.states[st_idx].id.clone()
+    if b.model.states[st_idx].composite is .Some(_) {
+        fail fail_at(line, "State ${sid} is already a composite.")
+    }
+    if b.model.states[st_idx].kind != .Simple {
+        fail fail_at(line, "State ${sid} has a shape and cannot be a composite.")
+    }
+    if b.frames.len() >= MAX_DEPTH {
+        fail .Limit { what: "nested composite states", max: MAX_DEPTH }
+    }
+    if b.model.containers.len() + 2 > b.container_limit {
+        fail .Limit { what: "composite regions", max: b.container_limit }
+    }
+    let parent = b.scope
+    let cidx = b.model.containers.len()
+    b.model.states[st_idx].parent = parent
+    b.model.states[st_idx].composite = .Some(cidx)
+    b.model.containers.push(Container {
+        id: sid.clone(),
+        parent,
+        state: .Some(st_idx),
+        line,
+    })
+    let ridx = new_region(mut b, cidx, line)?
+    let regions: Vec<u64> = []
+    regions.push(ridx)
+    b.frames.push(Frame { comp: cidx, state: st_idx, regions, outer: parent, line })
+    b.scope = .Some(ridx)
+}
+
+priv fn add_region(mut b: Builder, line: u64) fails { scene.Error } {
+    if b.frames.is_empty() {
+        fail fail_at(line, "The concurrent divider -- must be inside a composite state.")
+    }
+    let fi = b.frames.len() - 1
+    let comp = b.frames[fi].comp
+    let ridx = new_region(mut b, comp, line)?
+    b.frames[fi].regions.push(ridx)
+    b.scope = .Some(ridx)
+}
+
+priv fn close_composite(mut b: Builder, line: u64) fails { scene.Error } {
+    if b.frames.is_empty() {
+        fail fail_at(line, "The closing brace has no matching composite state.")
+    }
+    let f = b.frames.pop() ?? Frame { comp: 0, state: 0, regions: [], outer: .None, line }
+    if f.regions.len() <= 1 {
+        let r0 = f.regions[0]
+        let d = b.model.containers[r0].parsed_dir ?? .Tb
+        b.model.containers[f.comp].dir = .Some(d)
+        b.model.containers[r0].dir = .None
+    } else {
+        b.model.containers[f.comp].dir = .Some(.Tb)
+        for r in f.regions {
+            b.model.containers[r].dir = b.model.containers[r].parsed_dir
+        }
+    }
+    b.scope = f.outer
+    let _ = f.state
+}
+
+priv fn add_edge(mut b: Builder, from: str, to: str, label: str, line: u64) fails { scene.Error } {
+    if b.model.edges.len() >= b.edge_limit {
+        fail .Limit { what: "edges", max: b.edge_limit }
+    }
+    let idx = b.model.edges.len()
+    b.model.edges.push(Edge { id: "edge${idx}", from: from.clone(), to: to.clone(), label: label.clone(), line })
+}
+
+priv fn merge_style_at(mut map: Map<str, flowchart.Style>, id: str, st: flowchart.Style) {
+    let base = map.lookup(id) ?? flowchart.Style {}
+    map.insert(id.clone(), flowchart.merge_style(base, st))
+}
+
+priv fn apply_class_stmt(mut b: Builder, id: str, cls: str) {
+    let clean = id.trim().clone()
+    if b.state_at.lookup(clean) is .Some(i) {
+        add_class_to_state(mut b, i, cls)
+    } else {
+        b.pending.push((clean, cls.clone()))
+    }
+}
+
+priv fn parse_classdef(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let name = flowchart.first_token(rest)
+    let decls = flowchart.rest_after_token(rest)
+    if name.is_empty() { fail fail_at(line, "classDef needs a class name and styles.") }
+    if decls.is_empty() { return }
+    let st = flowchart.parse_decls(decls)
+    merge_style_at(mut b.model.class_defs, name, st)
+}
+
+priv fn parse_class_stmt(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let r = rest.trim().clone()
+    if r.is_empty() { fail fail_at(line, "class needs state ids and a class name.") }
+    let n = r.len()
+    let mut_ws: u64 = n
+    let j: u64 = 0
+    while j < n {
+        let byte = r.byte(j)
+        if byte == 32 || byte == 9 { mut_ws = j }
+        j += 1
+    }
+    if mut_ws == n {
+        fail fail_at(line, "class needs state ids and a class name.")
+    }
+    let ids_part = r[0..mut_ws].trim().clone()
+    let cls = r[mut_ws + 1..n].trim().clone()
+    if ids_part.is_empty() || cls.is_empty() { fail fail_at(line, "class needs state ids and a class name.") }
+    for part in ids_part.split(",") {
+        let id = part.trim().clone()
+        if !id.is_empty() { apply_class_stmt(mut b, id, cls) }
+    }
+}
+
+priv fn parse_style_stmt(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let ids_raw = flowchart.first_token(rest)
+    let decls = flowchart.rest_after_token(rest)
+    if ids_raw.is_empty() || decls.is_empty() { fail fail_at(line, "style needs state ids and styles.") }
+    let st = flowchart.parse_decls(decls)
+    for part in ids_raw.split(",") {
+        let id = part.trim().clone()
+        if !id.is_empty() { merge_style_at(mut b.model.styles, id, st) }
+    }
+}
+
+priv fn read_quoted(raw: str, at: u64, line: u64) -> (str, u64) fails { scene.Error } {
+    if at >= raw.len() || raw.byte(at) != 34 {
+        let j = at
+        while j < raw.len() {
+            let b = raw.byte(j)
+            if b == 32 || b == 9 { break }
+            j += 1
+        }
+        if j == at { fail fail_at(line, "A click statement needs a URL.") }
+        return (raw[at..j].clone(), skip_spaces(raw, j))
+    }
+    let close = raw.find_from("\"", at + 1) catch { NotFound => fail fail_at(line, "A quoted string has no closing quote.") }
+    (raw[at + 1..close].clone(), skip_spaces(raw, close + 1))
+}
+
+priv fn parse_click_stmt(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let r = read_id_expr(rest)
+    if r.id.is_empty() { fail fail_at(line, "click needs a state id.") }
+    let after = r.rest.trim().clone()
+    let body = if kw(after, "href") is .Some(a) { a.trim().clone() } else { after }
+    if body.is_empty() { fail fail_at(line, "A click statement needs a URL.") }
+    let (url, pos) = read_quoted(body, 0, line)?
+    if url.trim().is_empty() { fail fail_at(line, "A click statement needs a URL.") }
+    let _ = pos
+    let clean = scene.decode_entities(url.trim().clone())
+    b.model.links.insert(r.id, clean)
+}
+
+priv fn parse_acc_descr_block(lines: [scene.Line], start: u64, line: u64) -> (str, u64) fails { scene.Error } {
+    let parts: Vec<str> = []
+    let i = start
+    let found = false
+    while i < lines.len() {
+        let t = lines[i].text.trim().clone()
+        if t == "}" || t.ends_with("}") {
+            let before = t[0..t.len() - 1].trim().clone()
+            if !before.is_empty() { parts.push(before) }
+            found = true
+            return (std.text.join(parts, "\n"), i + 1)
+        }
+        if !t.is_empty() { parts.push(t) }
+        i += 1
+    }
+    if !found { fail fail_at(line, "accDescr has no closing brace.") }
+    (std.text.join(parts, "\n"), i)
+}
+
+priv fn add_note(mut b: Builder, owner: str, left: bool, text: str, line: u64) {
+    let nid_base = "${owner}----note-${b.note_counter}"
+    let nid = nid_base.clone()
+    b.note_counter += 1
+    b.model.notes.push(Note { id: nid, owner: owner.clone(), left, text: text.clone(), line })
+}
+
+priv fn parse_note(mut b: Builder, rest: str, line: u64, lines: [scene.Line], next_i: u64) -> u64 fails { scene.Error } {
+    let r = rest.trim().clone()
+    let low = std.text.ascii_lower_str(r)
+    let left = low.starts_with("left of") && (low.len() == 7 || r.byte(7) == 32 || r.byte(7) == 9)
+    let right = low.starts_with("right of") && (low.len() == 8 || r.byte(8) == 32 || r.byte(8) == 9)
+    if !left && !right {
+        if r.starts_with("\"") {
+            // A floating note is parsed and dropped, as in Pele.
+            return next_i
+        }
+        fail fail_at(line, "Expected left of or right of in a note.")
+    }
+    let skip: u64 = if left { 7 } else { 8 }
+    let after_pos = r[skip..r.len()].trim().clone()
+    let id_r = read_id_expr(after_pos)
+    if id_r.id.is_empty() { fail fail_at(line, "A note needs a state id.") }
+    let owner = id_r.id.clone()
+    let _ = touch_state(mut b, owner, line)?
+    let tail = id_r.rest.trim().clone()
+    if tail.starts_with(":") {
+        let text = tail[1..tail.len()].trim().clone()
+        add_note(mut b, owner, left, text, line)
+        return next_i
+    }
+    if !tail.is_empty() && !tail.starts_with("#") {
+        fail fail_at(line, "Expected : or a new line after the note's state.")
+    }
+    let parts: Vec<str> = []
+    let i = next_i
+    while i < lines.len() {
+        let t = lines[i].text.trim().clone()
+        if std.text.ascii_lower_str(t) == "end note" {
+            let text = std.text.join(parts, "\n")
+            add_note(mut b, owner, left, text, line)
+            return i + 1
+        }
+        if !t.is_empty() { parts.push(t) }
+        i += 1
+    }
+    fail fail_at(line, "This note has no end note.")
+}
+
+priv fn parse_direction(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let tok = flowchart.first_token(rest)
+    let d = flowchart.parse_dir_token(tok) ?? fail fail_at(line, "\"${tok}\" is not a direction.")
+    if b.frames.is_empty() {
+        b.model.direction = d
+    } else {
+        if b.scope is .Some(c) {
+            b.model.containers[c].parsed_dir = .Some(d)
+        }
+    }
+}
+
+priv fn parse_state_decl(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let r = rest.trim().clone()
+    if r.is_empty() { fail fail_at(line, "Expected a state name after state.") }
+    if r.starts_with("\"") {
+        let close = r.find_from("\"", 1) catch { NotFound => fail fail_at(line, "The state description has no closing quote.") }
+        let desc = r[1..close].trim().clone()
+        let after = r[close + 1..r.len()].trim().clone()
+        if after.is_empty() || !std.text.ascii_lower_str(after).starts_with("as") {
+            fail fail_at(line, "Expected as after the state description.")
+        }
+        let as_rest = after[2..after.len()].trim().clone()
+        if as_rest.is_empty() { fail fail_at(line, "Expected a state id after as.") }
+        let open = as_rest.ends_with("{")
+        let mut_id = if open { as_rest[0..as_rest.len() - 1].trim().clone() } else { as_rest.clone() }
+        if mut_id.is_empty() { fail fail_at(line, "Expected a state id after as.") }
+        // Pele allows a colon inside the id after `as`, splitting off another description line.
+        let colon = mut_id.find(":") catch { NotFound => std.u64.MAX }
+        let id = if colon == std.u64.MAX { mut_id.clone() } else { mut_id[0..colon].trim().clone() }
+        let extra = if colon == std.u64.MAX { "" } else { mut_id[colon + 1..mut_id.len()].trim().clone() }
+        if id.is_empty() || id.contains(" ") || id.contains("\t") {
+            fail fail_at(line, "State name must be a single word.")
+        }
+        let idx = touch_state(mut b, id, line)?
+        if !desc.is_empty() { b.model.states[idx].descr.push(desc) }
+        if !extra.is_empty() { b.model.states[idx].descr.push(extra) }
+        if open { open_composite(mut b, idx, line)? }
+        return
+    }
+    // Stereotypes may appear after the name.
+    let low = std.text.ascii_lower_str(r)
+    let stereo_found = false
+    let mut_pos: u64 = 0
+    let stereo_kind: Kind = .Simple
+    for (marker, kind) in [("<<fork>>", Kind.Fork), ("<<join>>", Kind.Join), ("<<choice>>", Kind.Choice), ("[[fork]]", Kind.Fork), ("[[join]]", Kind.Join), ("[[choice]]", Kind.Choice)] {
+        let at = low.find(marker) catch { NotFound => continue }
+        stereo_found = true
+        mut_pos = low.find(marker) ?? 0
+        stereo_kind = kind
+        let sid = r[0..at].trim().clone()
+        if sid.is_empty() { fail fail_at(line, "Expected a state id before the stereotype.") }
+        if sid.contains(" ") || sid.contains("\t") { fail fail_at(line, "State name must be a single word.") }
+        let idx = touch_state(mut b, sid, line)?
+        b.model.states[idx].kind = stereo_kind
+        let trailing = r[at + marker.len()..r.len()].trim().clone()
+        let _ = trailing
+        return
+    }
+    let _ = stereo_found
+    let _ = mut_pos
+    let _ = stereo_kind
+    let id_r = read_id_expr(r)
+    if id_r.id.is_empty() { fail fail_at(line, "Expected a state name after state.") }
+    let id = id_r.id.clone()
+    if id.contains(" ") { fail fail_at(line, "State name must be a single word.") }
+    let rest_after = id_r.rest.trim().clone()
+    let open = rest_after.ends_with("{")
+    let mut_tail = if open { rest_after[0..rest_after.len() - 1].trim().clone() } else { rest_after.clone() }
+    if open && mut_tail.is_empty() {
+        let idx = touch_state(mut b, id, line)?
+        apply_expr_classes(mut b, idx, id_r.classes)
+        open_composite(mut b, idx, line)?
+        return
+    }
+    let idx = touch_state(mut b, id, line)?
+    apply_expr_classes(mut b, idx, id_r.classes)
+    if rest_after.starts_with(":") {
+        let desc = rest_after[1..rest_after.len()].trim().clone()
+        b.model.states[idx].descr.push(desc)
+        return
+    }
+    if rest_after.starts_with("#") || rest_after.is_empty() { return }
+    fail fail_at(line, "Unexpected text after state ${id}: ${rest_after}")
+}
+
+priv fn add_state_classes_from(mut b: Builder, idx: u64, classes: Vec<str>) {
+    apply_expr_classes(mut b, idx, classes)
+}
+
+priv fn parse_general(mut b: Builder, text: str, line: u64) fails { scene.Error } {
+    let r = read_id_expr(text)
+    if r.id.is_empty() {
+        fail fail_at(line, "Expected a state id, direction, note, class or transition.")
+    }
+    if r.rest.starts_with("-->") {
+        let left_id = r.id.clone()
+        let left_mark = left_id == "[*]"
+        let from = if left_mark {
+            ensure_mark(mut b, true, line)?
+        } else {
+            let li = touch_state(mut b, left_id, line)?
+            add_state_classes_from(mut b, li, r.classes)
+            left_id
+        }
+        let right_raw = r.rest[3..r.rest.len()].trim().clone()
+        if right_raw.is_empty() || right_raw.starts_with("#") {
+            fail fail_at(line, "Expected a state after -->.")
+        }
+        let rr = read_id_expr(right_raw)
+        if rr.id.is_empty() { fail fail_at(line, "Expected a state after -->.") }
+        let to = if rr.id == "[*]" {
+            ensure_mark(mut b, false, line)?
+        } else {
+            let ri = touch_state(mut b, rr.id, line)?
+            add_state_classes_from(mut b, ri, rr.classes)
+            rr.id.clone()
+        }
+        let tail = rr.rest.trim().clone()
+        let label = if tail.starts_with(":") {
+            tail[1..tail.len()].trim().clone()
+        } else if tail.is_empty() || tail.starts_with("#") {
+            ""
+        } else {
+            fail fail_at(line, "Unexpected text after the transition target: ${tail}")
+        }
+        add_edge(mut b, from, to, label, line)?
+        return
+    }
+    let idx = touch_state(mut b, r.id, line)?
+    add_state_classes_from(mut b, idx, r.classes)
+    let rest = r.rest.trim().clone()
+    if rest.is_empty() || rest.starts_with("#") { return }
+    if rest.starts_with(":") {
+        let desc = rest[1..rest.len()].trim().clone()
+        b.model.states[idx].descr.push(desc)
+        return
+    }
+    fail fail_at(line, "Unexpected text after state ${r.id}: ${rest}")
+}
+
+priv fn parse_line(mut b: Builder, text: str, line: u64, lines: [scene.Line], next_i: u64) -> u64 fails { scene.Error } {
+    if kw(text, "state") is .Some(rest) {
+        parse_state_decl(mut b, rest, line)?
+        return next_i
+    }
+    if kw(text, "direction") is .Some(rest) {
+        parse_direction(mut b, rest, line)?
+        return next_i
+    }
+    if kw(text, "click") is .Some(rest) {
+        parse_click_stmt(mut b, rest, line)?
+        return next_i
+    }
+    if kw(text, "classdef") is .Some(rest) {
+        parse_classdef(mut b, rest, line)?
+        return next_i
+    }
+    if kw(text, "class") is .Some(rest) {
+        parse_class_stmt(mut b, rest, line)?
+        return next_i
+    }
+    if kw(text, "style") is .Some(rest) {
+        parse_style_stmt(mut b, rest, line)?
+        return next_i
+    }
+    if kw(text, "note") is .Some(rest) {
+        return parse_note(mut b, rest, line, lines, next_i)?
+    }
+    if kw(text, "acctitle") is .Some(rest) {
+        let body = if rest.starts_with(":") { rest[1..rest.len()].trim().clone() } else { rest.trim().clone() }
+        b.model.acc_title = .Some(body)
+        return next_i
+    }
+    if kw(text, "accdescr") is .Some(rest) {
+        let r = rest.trim().clone()
+        if r.starts_with(":") {
+            b.model.acc_descr = .Some(r[1..r.len()].trim().clone())
+            return next_i
+        }
+        if r.starts_with("{") {
+            let after = r[1..r.len()].trim().clone()
+            let close = after.find("}") catch { NotFound => std.u64.MAX }
+            if close != std.u64.MAX {
+                b.model.acc_descr = .Some(after[0..close].trim().clone())
+                return next_i
+            }
+            let (body, ni) = parse_acc_descr_block(lines, next_i, line)?
+            b.model.acc_descr = .Some(body)
+            return ni
+        }
+        if !r.is_empty() {
+            b.model.acc_descr = .Some(r)
+            return next_i
+        }
+        fail fail_at(line, "accDescr needs text, a colon or a block.")
+    }
+    if kw(text, "title") is .Some(rest) {
+        let body = if rest.starts_with(":") { rest[1..rest.len()].trim().clone() } else { rest.trim().clone() }
+        if !body.is_empty() { b.model.title = .Some(body) }
+        return next_i
+    }
+    if kw(text, "hide") is .Some(rest) {
+        if std.text.ascii_lower_str(rest.trim().clone()) == "empty description" { return next_i }
+        fail fail_at(line, "Unknown hide statement.")
+    }
+    if kw(text, "scale") is .Some(rest) {
+        let tok = flowchart.first_token(rest)
+        let rest2 = flowchart.rest_after_token(rest)
+        let num = std.num.parse_u64(tok) ?? std.u64.MAX
+        if num == std.u64.MAX || std.text.ascii_lower_str(rest2.trim().clone()) != "width" {
+            fail fail_at(line, "Expected scale <number> width.")
+        }
+        return next_i
+    }
+    parse_general(mut b, text, line)?
+    next_i
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let low = std.text.ascii_lower_str(src.header)
+    if low != "statediagram" && low != "statediagram-v2" {
+        fail .Unsupported { header: src.header.clone() }
+    }
+    let node_limit = std.f64.min(options.max_nodes.to_f64(), 4000.0).to_u64()
+    let edge_limit = std.f64.min(options.max_edges.to_f64(), 8000.0).to_u64()
+    let b = Builder {
+        model: new_model(src.title),
+        state_at: Map.new(),
+        start_marks: Map.new(),
+        end_marks: Map.new(),
+        frames: [],
+        scope: .None,
+        pending: [],
+        region_counter: 0,
+        note_counter: 0,
+        node_limit,
+        edge_limit,
+        container_limit: node_limit * 2 + 8,
+    }
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        i += 1
+        let raw = line.text.clone()
+        let stripped = strip_hash(strip_percent(raw))
+        if stripped.is_empty() { continue }
+        if stripped == "}" {
+            close_composite(mut b, line.at)?
+            continue
+        }
+        if stripped == "--" {
+            add_region(mut b, line.at)?
+            continue
+        }
+        if stripped.starts_with("#") { continue }
+        i = parse_line(mut b, stripped, line.at, src.lines, i)?
+    }
+    if !b.frames.is_empty() {
+        let top = b.frames.len() - 1
+        fail fail_at(b.frames[top].line, "This composite state has no closing brace.")
+    }
+    // Classes applied before their state exists catch up now.
+    let pending = std.mem.take(mut b.pending)
+    for pair in pending {
+        if b.state_at.lookup(pair.0) is .Some(i) {
+            add_class_to_state(mut b, i, pair.1)
+        }
+    }
+    // A composite can only carry a title, not extra description lines.
+    for si in 0..b.model.states.len() {
+        let st = b.model.states[si]
+        if st.composite is .Some(_) && st.descr.len() > 1 {
+            fail fail_at(st.line, "A composite state can only have one description.")
+        }
+    }
+    b.model
+}

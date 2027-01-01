@@ -1,0 +1,317 @@
+/// Writes a `Scene` as SVG.
+namespace scene
+
+/// How theme colours are written.
+@derive(Copy, Eq, Show)
+pub enum Colors {
+    /// `var(--pele-*)` with a fallback, so the page can restyle the drawing.
+    Variables
+    /// Plain colours, for tools that do not read CSS variables.
+    Light
+    Dark
+}
+
+priv const SERIES: [u32; 8] = [
+    0x5b7bd5ff, 0xe08a3cff, 0x4fa36cff, 0xc9557aff, 0x8c6bc8ff, 0x3aa0a8ff, 0xb8952fff, 0x7d8896ff,
+]
+
+/// Alias, theme variable, light value and dark value for each named colour.
+priv fn named(p: Paint) -> Option<(str, str, str, str)> {
+    match p {
+        .Background => .Some(("bg", "--pele-bg", "#fff", "#1e1e1e")),
+        .Ink => .Some(("fg", "--pele-fg", "#1f1f1f", "#e6e6e6")),
+        .Muted => .Some(("m", "--pele-muted", "#6e6e6e", "#a0a0a0")),
+        .Line => .Some(("l", "--pele-line", "#1f1f1f", "#c8c8c8")),
+        .Surface => .Some(("s", "--pele-surface", "#f3f3f3", "#2b2b2b")),
+        .SurfaceAlt => .Some(("a", "--pele-surface-alt", "#e6e6e6", "#383838")),
+        .Border => .Some(("b", "--pele-border", "#8a8a8a", "#7c7c7c")),
+        .Accent => .Some(("c", "--pele-accent", "#5b7bd5", "#7d9bec")),
+        .Critical => .Some(("x", "--pele-critical", "#e45756", "#ff7b7a")),
+        .None | .Series(_) | .Tint(_) | .OnSeries(_) | .Fixed(_) => .None,
+    }
+}
+
+priv const NAMED: [Paint; 9] = [
+    .Background, .Ink, .Muted, .Line, .Surface, .SurfaceAlt, .Border, .Accent, .Critical,
+]
+
+/// Writes `x` with at most two decimals and no trailing zeros.
+priv fn num(mut out: std.bytes.Bytes, x: f64) {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, if std.f64.is_finite(x) { x } else { 0.0 }, 2)
+    out.push_str(if s == "-0" { "0" } else { s })
+}
+
+priv fn attr(mut out: std.bytes.Bytes, name: str, x: f64) {
+    out.push_str(" $name=\"")
+    num(mut out, x)
+    out.push_byte('"')
+}
+
+priv fn text_attr(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(" $name=\"")
+    xml.escape_attr(mut out, value)
+    out.push_byte('"')
+}
+
+priv fn hex(rgba: u32) -> str {
+    let s = "#"
+    if rgba & 0xff == 0xff {
+        std.text.push_hex_u64(mut s, (rgba >> 8).to_u64(), 6)
+    } else {
+        std.text.push_hex_u64(mut s, rgba.to_u64(), 8)
+    }
+    s
+}
+
+/// White or near-black, whichever stands out more on `rgba`.
+priv fn ink_on(rgba: u32) -> str {
+    let r = ((rgba >> 24) & 0xff).to_f64()
+    let g = ((rgba >> 16) & 0xff).to_f64()
+    let b = ((rgba >> 8) & 0xff).to_f64()
+    if 0.299 * r + 0.587 * g + 0.114 * b > 140.0 { "#1f1f1f" } else { "#fff" }
+}
+
+priv fn paint(p: Paint, colors: Colors) -> str {
+    if named(p) is .Some(n) {
+        return match colors {
+            .Variables => "var(--_${n.0})",
+            .Light => n.2.clone(),
+            .Dark => n.3.clone(),
+        }
+    }
+    match p {
+        .Series(i) | .Tint(i) => {
+            let k = i % 8
+            let c = hex(SERIES[k.to_u64()])
+            if colors == .Variables { "var(--pele-series-${k + 1},$c)" } else { c }
+        }
+        .OnSeries(i) => ink_on(SERIES[(i % 8).to_u64()]).clone(),
+        .Fixed(rgba) => hex(rgba),
+        _ => "none",
+    }
+}
+
+priv fn point(mut out: std.bytes.Bytes, x: f64, y: f64) {
+    num(mut out, x)
+    out.push_byte(',')
+    num(mut out, y)
+}
+
+priv fn path(mut out: std.bytes.Bytes, segs: Vec<Seg>) {
+    out.push_str("<path d=\"")
+    for seg in segs {
+        match seg {
+            .Move { x, y } => { out.push_byte('M'); point(mut out, x, y) }
+            .Line { x, y } => { out.push_byte('L'); point(mut out, x, y) }
+            .Quad { cx, cy, x, y } => {
+                out.push_byte('Q')
+                point(mut out, cx, cy)
+                out.push_byte(' ')
+                point(mut out, x, y)
+            }
+            .Cubic { ax, ay, bx, by, x, y } => {
+                out.push_byte('C')
+                point(mut out, ax, ay)
+                out.push_byte(' ')
+                point(mut out, bx, by)
+                out.push_byte(' ')
+                point(mut out, x, y)
+            }
+            .Arc { rx, ry, large, sweep, x, y } => {
+                out.push_byte('A')
+                point(mut out, rx, ry)
+                out.push_str(if large { " 0 1 " } else { " 0 0 " })
+                out.push_str(if sweep { "1 " } else { "0 " })
+                point(mut out, x, y)
+            }
+            .Close => out.push_byte('Z'),
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn write_shape(mut out: std.bytes.Bytes, s: Shape, colors: Colors) {
+    match s.geom {
+        .Box { rect, radius } => {
+            out.push_str("<rect")
+            attr(mut out, "x", rect.x)
+            attr(mut out, "y", rect.y)
+            attr(mut out, "width", rect.w)
+            attr(mut out, "height", rect.h)
+            if radius > 0.0 { attr(mut out, "rx", radius) }
+        }
+        .Ellipse { cx, cy, rx, ry } => {
+            out.push_str("<ellipse")
+            attr(mut out, "cx", cx)
+            attr(mut out, "cy", cy)
+            attr(mut out, "rx", rx)
+            attr(mut out, "ry", ry)
+        }
+        .Path { segs } => path(mut out, segs),
+    }
+    text_attr(mut out, "fill", paint(s.fill, colors))
+    if s.fill is .Tint(_) { out.push_str(" fill-opacity=\"0.16\"") }
+    if s.stroke != .None {
+        text_attr(mut out, "stroke", paint(s.stroke, colors))
+        if s.width != 1.0 { attr(mut out, "stroke-width", s.width) }
+        match s.dash {
+            .Solid => {}
+            .Dashed => out.push_str(" stroke-dasharray=\"6 4\""),
+            .Dotted => out.push_str(" stroke-dasharray=\"2 3\""),
+        }
+    }
+    out.push_str("/>")
+}
+
+priv fn tspan_style(mut out: std.bytes.Bytes, r: TextRun, base_font: Font) {
+    if r.font.size != base_font.size { attr(mut out, "font-size", r.font.size) }
+    if r.font.bold != base_font.bold {
+        out.push_str(if r.font.bold { " font-weight=\"bold\"" } else { " font-weight=\"normal\"" })
+    }
+    if r.font.italic != base_font.italic {
+        out.push_str(if r.font.italic { " font-style=\"italic\"" } else { " font-style=\"normal\"" })
+    }
+    if r.font.mono != base_font.mono {
+        out.push_str(if r.font.mono {
+            " font-family=\"var(--pele-font-mono,monospace)\""
+        } else {
+            " font-family=\"var(--pele-font,Helvetica,Arial,sans-serif)\""
+        })
+    }
+    if r.underline || r.strike {
+        out.push_str(" text-decoration=\"")
+        if r.underline && r.strike {
+            out.push_str("underline line-through")
+        } else if r.underline {
+            out.push_str("underline")
+        } else {
+            out.push_str("line-through")
+        }
+        out.push_byte('"')
+    }
+}
+
+priv fn write_text(mut out: std.bytes.Bytes, t: Text, base: f64, colors: Colors) {
+    out.push_str("<text")
+    attr(mut out, "x", t.x)
+    attr(mut out, "y", t.y)
+    match t.anchor {
+        .Start => {}
+        .Middle => out.push_str(" text-anchor=\"middle\""),
+        .End => out.push_str(" text-anchor=\"end\""),
+    }
+    if t.turn != 0.0 {
+        out.push_str(" transform=\"rotate(")
+        num(mut out, t.turn)
+        out.push_byte(' ')
+        num(mut out, t.x)
+        out.push_byte(' ')
+        num(mut out, t.y)
+        out.push_str(")\"")
+    }
+    if !t.runs.is_empty() { out.push_str(" xml:space=\"preserve\"") }
+    if t.font.size != base { attr(mut out, "font-size", t.font.size) }
+    if t.font.bold { out.push_str(" font-weight=\"bold\"") }
+    if t.font.italic { out.push_str(" font-style=\"italic\"") }
+    if t.font.mono { out.push_str(" font-family=\"var(--pele-font-mono,monospace)\"") }
+    if t.paint != .Ink { text_attr(mut out, "fill", paint(t.paint, colors)) }
+    out.push_byte('>')
+    if t.runs.len() == 0 {
+        xml.escape_text(mut out, t.text)
+    } else {
+        // Runs follow one another, so they still join up in a font wider or narrower than the
+        // one measured. `dy` is used because not every viewer draws `baseline-shift`.
+        let raised = 0.0
+        for r in t.runs {
+            let target = match r.shift { .Normal => 0.0, .Sub => t.font.size * 0.2, .Sup => -t.font.size * 0.35 }
+            out.push_str("<tspan")
+            if target != raised { attr(mut out, "dy", target - raised) }
+            raised = target
+            tspan_style(mut out, r, t.font)
+            if r.paint is .Some(p) { text_attr(mut out, "fill", paint(p, colors)) }
+            out.push_byte('>')
+            xml.escape_text(mut out, r.text)
+            out.push_str("</tspan>")
+        }
+    }
+    out.push_str("</text>")
+}
+
+/// Only relative links and these schemes are written. Anything else is dropped.
+pub fn safe_link(href: str) -> bool {
+    let low = std.text.ascii_lower_str(href.trim())
+    for c in low.chars() {
+        let u: u32 = c
+        if u < 32 { return false }
+    }
+    if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:") || low.starts_with("tel:") { return true }
+    let colon = low.find(":") catch { NotFound => return true }
+    // A colon after the first slash, question mark or hash is part of the path, not a scheme.
+    for stop in ["/", "?", "#"] {
+        let at = low.find(stop) ?? std.u64.MAX
+        if at < colon { return true }
+    }
+    false
+}
+
+pub fn to_svg(s: Scene, options: Options = Options {}, colors: Colors = .Variables) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024 + s.items.len() * 120)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"pele pele-${s.kind}\" viewBox=\"0 0 ")
+    num(mut out, s.width)
+    out.push_byte(' ')
+    num(mut out, s.height)
+    out.push_byte('"')
+    attr(mut out, "width", s.width)
+    attr(mut out, "height", s.height)
+    out.push_str(" style=\"max-width:100%;height:auto;")
+    if colors == .Variables {
+        for p in NAMED {
+            if named(p) is .Some(n) { out.push_str("--_${n.0}:var(${n.1},${n.2});") }
+        }
+        out.push_str("font-family:var(--pele-font,Helvetica,Arial,sans-serif)\"")
+    } else {
+        out.push_str("font-family:Helvetica,Arial,sans-serif\"")
+    }
+    attr(mut out, "font-size", options.font_size)
+    text_attr(mut out, "fill", paint(.Ink, colors))
+    text_attr(mut out, "aria-roledescription", s.kind)
+    out.push_str(" role=\"graphics-document document\">")
+    if s.title is .Some(t) {
+        out.push_str("<title>")
+        xml.escape_text(mut out, t)
+        out.push_str("</title>")
+    }
+    if s.descr is .Some(d) {
+        out.push_str("<desc>")
+        xml.escape_text(mut out, d)
+        out.push_str("</desc>")
+    }
+    // Whether each open group also opened a link.
+    let linked: Vec<bool> = []
+    for item in s.items {
+        match item {
+            .Open(g) => {
+                let link = if g.href is .Some(h) { safe_link(h) } else { false }
+                if link && g.href is .Some(h) {
+                    out.push_str("<a")
+                    text_attr(mut out, "href", h.trim())
+                    out.push_str(" rel=\"noopener\">")
+                }
+                linked.push(link)
+                out.push_str("<g")
+                text_attr(mut out, "class", "pele-${g.class}")
+                if !g.id.is_empty() { text_attr(mut out, "data-id", g.id) }
+                out.push_byte('>')
+            }
+            .Close => {
+                out.push_str("</g>")
+                if linked.pop() ?? false { out.push_str("</a>") }
+            }
+            .Shape(shape) => write_shape(mut out, shape, colors),
+            .Text(t) => write_text(mut out, t, options.font_size, colors),
+        }
+    }
+    out.push_str("</svg>\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}

@@ -1,0 +1,424 @@
+/// Kanban boards: columns, cards and metadata.
+namespace kanban
+
+pub struct Card {
+    pub id: str,
+    pub label: str,
+    pub icon: Option<str> = .None,
+    pub assigned: Option<str> = .None,
+    pub ticket: Option<str> = .None,
+    pub priority: Option<str> = .None,
+    pub css_class: str = "",
+    pub line: u64 = 0,
+}
+
+pub struct Section {
+    pub id: str,
+    pub label: str,
+    pub icon: Option<str> = .None,
+    pub css_class: str = "",
+    pub items: Vec<Card> = [],
+    pub line: u64 = 0,
+}
+
+pub struct Kanban {
+    pub title: Option<str> = .None,
+    pub sections: Vec<Section> = [],
+}
+
+priv fn opener_at(text: str, at: u64) -> Option<(str, u64)> {
+    let n = text.len()
+    if at >= n { return .None }
+    let b = text.byte(at)
+    let nb = if at + 1 < n { text.byte(at + 1) } else { 0 }
+    if b == 91 { return .Some(("[", 1)) }
+    if b == 40 {
+        if nb == 40 { return .Some(("((", 2)) }
+        if nb == 45 { return .Some(("(-", 2)) }
+        return .Some(("(", 1))
+    }
+    if b == 41 {
+        if nb == 41 { return .Some(("))", 2)) }
+        return .Some((")", 1))
+    }
+    if b == 123 && nb == 123 { return .Some(("{{", 2)) }
+    if b == 45 && nb == 41 { return .Some(("-)", 2)) }
+    .None
+}
+
+priv fn closer_at(text: str, at: u64) -> Option<(str, u64)> {
+    let n = text.len()
+    if at >= n { return .None }
+    let b = text.byte(at)
+    let nb = if at + 1 < n { text.byte(at + 1) } else { 0 }
+    if b == 41 {
+        if nb == 41 { return .Some(("))", 2)) }
+        return .Some((")", 1))
+    }
+    if b == 40 {
+        if nb == 40 { return .Some(("((", 2)) }
+        if nb == 45 { return .Some(("(-", 2)) }
+        return .Some(("(", 1))
+    }
+    if b == 93 { return .Some(("]", 1)) }
+    if b == 45 && nb == 41 { return .Some(("-)", 2)) }
+    if b == 125 && nb == 125 { return .Some(("}}", 2)) }
+    .None
+}
+
+priv fn shape_type(start: str, end: str) -> u32 {
+    if start == "[" { return 2 }
+    if start == "(" {
+        if end == ")" { return 1 }
+        return 4
+    }
+    if start == "((" { return 3 }
+    if start == ")" { return 4 }
+    if start == "))" { return 5 }
+    if start == "{{" { return 6 }
+    0
+}
+
+priv fn find_md_close(text: str, from: u64) -> Option<u64> {
+    let n = text.len()
+    let at = from
+    while at + 1 < n {
+        if text.byte(at) == 96 && text.byte(at + 1) == 34 { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn find_quote(text: str, from: u64) -> Option<u64> {
+    let n = text.len()
+    let at = from
+    while at < n {
+        if text.byte(at) == 34 { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn opener_pos(text: str) -> Option<u64> {
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        if opener_at(text, at) is .Some(_) { return .Some(at) }
+        if text.byte(at) == 64 && at + 1 < n && text.byte(at + 1) == 123 { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn meta_pos(text: str) -> Option<u64> {
+    let n = text.len()
+    let at: u64 = 0
+    while at + 1 < n {
+        if text.byte(at) == 64 && text.byte(at + 1) == 123 { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// Whether a quoted label or metadata block on this line is still open.
+priv fn needs_more(text: str) -> bool {
+    let op = opener_pos(text)
+    let scan = 0
+    if op is .Some(o) {
+        let (tok, len) = opener_at(text, o) ?? ("", 0)
+        if tok == "" {
+            // A metadata marker, not a shape.
+        } else {
+            let pos = o + len
+            if pos < text.len() && text.byte(pos) == 34 {
+                if pos + 1 < text.len() && text.byte(pos + 1) == 96 {
+                    if find_md_close(text, pos + 2) is .None { return true }
+                    scan = find_md_close(text, pos + 2).unwrap_or(0) + 2
+                } else {
+                    let close = find_quote(text, pos + 1)
+                    if close is .None { return true }
+                    scan = close.unwrap_or(0) + 1
+                }
+            } else {
+                let pos2 = pos
+                while pos2 < text.len() {
+                    if closer_at(text, pos2) is .Some((tok2, len2)) {
+                        scan = pos2 + len2
+                        let _ = tok2
+                        break
+                    }
+                    pos2 += 1
+                    scan = pos2
+                }
+            }
+        }
+    }
+    let n = text.len()
+    if scan < n {
+        let rest = text[scan..n].clone()
+        let mpos = meta_pos(rest)
+        if mpos is .Some(m) {
+            let brace = scan + m + 1
+            let i = brace + 1
+            let in_quote: u8 = 0
+            let closed = false
+            while i < n {
+                let b = text.byte(i)
+                if in_quote != 0 {
+                    if b == in_quote { in_quote = 0 }
+                } else if b == 34 || b == 39 {
+                    in_quote = b
+                } else if b == 125 {
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed { return true }
+        }
+    }
+    false
+}
+
+struct ParsedNode {
+    node_id: str,
+    label: str,
+    shape: u32,
+    meta: Option<str>,
+}
+
+priv fn parse_node_text(text: str, line_at: u64) -> ParsedNode fails { scene.Error } {
+    let n = text.len()
+    if n == 0 { fail .Syntax { line: line_at, message: "Expected a node." } }
+    let op = opener_pos(text)
+    if op is .None {
+        return ParsedNode { node_id: text.clone(), label: text.clone(), shape: 0, meta: .None }
+    }
+    let at = op.unwrap_or(0)
+    let start_opt = opener_at(text, at)
+    if start_opt is .None {
+        // Metadata directly after a plain label.
+        if at == 0 { fail .Syntax { line: line_at, message: "Expected a node before its metadata." } }
+        let node = text[0..at].trim().clone()
+        let close_opt = find_meta_close(text, at)
+        if close_opt is .None { fail .Syntax { line: line_at, message: "Metadata has no closing brace." } }
+        let close = close_opt.unwrap_or(0)
+        let inner = text[at + 2..close].clone()
+        if !text[close + 1..n].trim().is_empty() {
+            fail .Syntax { line: line_at, message: "Unexpected text after metadata." }
+        }
+        return ParsedNode { node_id: node.clone(), label: node, shape: 0, meta: .Some(inner) }
+    }
+    let (start_tok, oplen_tok) = start_opt.unwrap_or(("", 0))
+    let id = text[0..at].trim().clone()
+    let pos = at + oplen_tok
+    let label = ""
+    let end_pos: u64 = 0
+    if pos < n && text.byte(pos) == 34 {
+        if pos + 1 < n && text.byte(pos + 1) == 96 {
+            let close_opt = find_md_close(text, pos + 2)
+            if close_opt is .None { fail .Syntax { line: line_at, message: "A quoted label has no closing quote." } }
+            let close = close_opt.unwrap_or(0)
+            label = text[pos + 2..close].clone()
+            end_pos = close + 2
+        } else {
+            let close = text.find_from("\"", pos + 1) catch {
+                NotFound => fail .Syntax { line: line_at, message: "A quoted label has no closing quote." }
+            }
+            label = text[pos + 1..close].clone()
+            end_pos = close + 1
+        }
+    } else {
+        let start_label = pos
+        let scanning = true
+        while scanning && pos < n {
+            if closer_at(text, pos) is .Some(_) { break }
+            pos += 1
+        }
+        if pos == start_label { fail .Syntax { line: line_at, message: "Expected a label inside the shape." } }
+        label = text[start_label..pos].clone()
+        end_pos = pos
+    }
+    let close_opt = closer_at(text, end_pos)
+    if close_opt is .None { fail .Syntax { line: line_at, message: "Expected the closing delimiter for the shape." } }
+    let (end, end_len) = close_opt.unwrap_or(("", 0))
+    let shape = shape_type(start_tok, end)
+    let node_id = if id.is_empty() { label.clone() } else { id }
+    let after = end_pos + end_len
+    let rest = text[after..n].trim().clone()
+    if rest.is_empty() {
+        return ParsedNode { node_id, label, shape, meta: .None }
+    }
+    if !rest.starts_with("@{") {
+        fail .Syntax { line: line_at, message: "Unexpected text after the node: $rest" }
+    }
+    let mpos = meta_pos(text[after..n].clone())
+    let mp = mpos.unwrap_or(0) + after
+    while mp < n && (text.byte(mp) == 32 || text.byte(mp) == 9) { mp += 1 }
+    let close_opt = find_meta_close(text, mp)
+    if close_opt is .None { fail .Syntax { line: line_at, message: "Metadata has no closing brace." } }
+    let close = close_opt.unwrap_or(0)
+    let inner = text[mp + 2..close].clone()
+    if !text[close + 1..n].trim().is_empty() {
+        fail .Syntax { line: line_at, message: "Unexpected text after metadata." }
+    }
+    ParsedNode { node_id, label, shape, meta: .Some(inner) }
+}
+
+priv fn find_meta_close(text: str, at: u64) -> Option<u64> {
+    let n = text.len()
+    let i = at + 2
+    let quote: u8 = 0
+    while i < n {
+        let b = text.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == 34 || b == 39 {
+            quote = b
+        } else if b == 125 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+struct Meta {
+    label: Option<str>,
+    icon: Option<str>,
+    assigned: Option<str>,
+    ticket: Option<str>,
+    priority: Option<str>,
+}
+
+priv fn parse_meta(inner: str, id: str, line_at: u64) -> Meta fails { scene.Error } {
+    let out = Meta { label: .None, icon: .None, assigned: .None, ticket: .None, priority: .None }
+    let body = inner.trim().clone()
+    if body.is_empty() { return out }
+    let yaml_text = "{\n$body\n}"
+    let doc = yaml.Doc.parse_with(yaml_text, yaml.Options { max_depth: 32, max_nodes: 10_000 }) catch {
+        yaml.Error { .. } => fail .Syntax { line: line_at, message: "Metadata of \"$id\" is not valid YAML." }
+    }
+    let root_opt = doc.root_id()
+    if root_opt is .None { return out }
+    let root = match root_opt {
+        .Some(r) => r,
+        .None => return out,
+    }
+    if doc.kind(root) is .Map {
+    } else { return out }
+    let cur = doc.first_child(root)
+    while cur is .Some(key) {
+        let .Some(value) = doc.next_child(root, key) else { break }
+        if doc.as_str(key) is .Some(name) {
+            let val_opt = doc.as_str(value)
+            if val_opt is .Some(val) {
+                if val.len() > 0 {
+                    if name == "label" { out.label = .Some(val.clone()) }
+                    else if name == "icon" { out.icon = .Some(val.clone()) }
+                    else if name == "assigned" { out.assigned = .Some(val.clone()) }
+                    else if name == "ticket" { out.ticket = .Some(val.clone()) }
+                    else if name == "priority" { out.priority = .Some(val.clone()) }
+                    else if name == "shape" {
+                        let low = std.text.ascii_lower_str(val)
+                        if val != low || val.contains("_") {
+                            fail .Syntax { line: line_at, message: "No such shape: $val. Shape names should be lowercase." }
+                        }
+                    }
+                }
+            }
+        }
+        cur = doc.next_child(root, value)
+    }
+    out
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Kanban fails { scene.Error } {
+    let m = Kanban { title: src.title.clone() }
+    let section_level: Option<u64> = .None
+    let last_section: i64 = -1
+    let last_card: i64 = -1
+    let misplaced: Option<str> = .None
+    let total: u64 = 0
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        i += 1
+        let text = line.text.clone()
+        let low = std.text.ascii_lower_str(text)
+        if low.starts_with("::icon(") {
+            let close = text.find_from(")", 7) catch {
+                NotFound => fail .Syntax { line: line.at, message: "icon( has no closing parenthesis." }
+            }
+            if !text[close + 1..text.len()].trim().is_empty() {
+                fail .Syntax { line: line.at, message: "Unexpected text after ::icon(...)." }
+            }
+            let inner = text[7..close].trim().clone()
+            if last_card >= 0 {
+                m.sections[last_section.to_u64()].items[last_card.to_u64()].icon = .Some(inner)
+            } else if last_section >= 0 {
+                m.sections[last_section.to_u64()].icon = .Some(inner)
+            }
+            continue
+        }
+        if text.starts_with(":::") {
+            let klass = text[3..text.len()].trim().clone()
+            if last_card >= 0 {
+                m.sections[last_section.to_u64()].items[last_card.to_u64()].css_class = klass
+            } else if last_section >= 0 {
+                m.sections[last_section.to_u64()].css_class = klass
+            }
+            continue
+        }
+        if misplaced is .Some(label) {
+            fail .Syntax { line: line.at, message: "Items without section detected, found section (\"$label\")" }
+        }
+        let full = text.clone()
+        while needs_more(full) {
+            if i >= src.lines.len() {
+                fail .Syntax { line: line.at, message: "A quoted label or metadata block has no closing delimiter." }
+            }
+            let next = src.lines[i]
+            i += 1
+            full.push("\n")
+            full.push(next.text)
+        }
+        let parsed = parse_node_text(full, line.at)?
+        let meta = if parsed.meta is .Some(inner) {
+            parse_meta(inner, parsed.node_id, line.at)?
+        } else {
+            Meta { label: .None, icon: .None, assigned: .None, ticket: .None, priority: .None }
+        }
+        let label = if meta.label is .Some(v) { v } else { parsed.label.clone() }
+        let level = line.indent
+        if section_level is .None { section_level = .Some(level) }
+        let sl = section_level ?? level
+        if level == sl {
+            let sid = m.sections.len()
+            m.sections.push(Section {
+                id: parsed.node_id.clone(), label, icon: meta.icon.clone(),
+                css_class: "", line: line.at,
+            })
+            last_section = sid.to_i64()
+            last_card = -1
+        } else {
+            if last_section < 0 {
+                fail .Syntax { line: line.at, message: "Items without section detected." }
+            }
+            let sec_idx = last_section.to_u64()
+            let cidx = m.sections[sec_idx].items.len()
+            m.sections[sec_idx].items.push(Card {
+                id: parsed.node_id.clone(), label, icon: meta.icon.clone(),
+                assigned: meta.assigned.clone(), ticket: meta.ticket.clone(),
+                priority: meta.priority.clone(), css_class: "", line: line.at,
+            })
+            last_card = cidx.to_i64()
+            if level < sl { misplaced = .Some(parsed.node_id.clone()) }
+        }
+        total += 1
+        if total > options.max_nodes {
+            fail .Limit { what: "kanban nodes", max: options.max_nodes }
+        }
+    }
+    m
+}

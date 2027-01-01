@@ -1,0 +1,594 @@
+/// Requirement diagrams: model and parser.
+namespace requirement
+
+@derive(Copy, Eq, Show)
+pub enum Dir { Tb, Bt, Lr, Rl }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Requirement, Functional, Interface, Performance, Physical, DesignConstraint }
+
+@derive(Copy, Eq, Show)
+pub enum RelKind { Contains, Copies, Derives, Satisfies, Verifies, Refines, Traces }
+
+pub struct Requirement {
+    pub name: str,
+    pub kind: Kind,
+    pub req_id: str = "",
+    pub text: str = "",
+    pub risk: str = "",
+    pub verify: str = "",
+    pub classes: Vec<str>,
+    pub line: u64,
+}
+
+pub struct Element {
+    pub name: str,
+    pub type_name: str = "",
+    pub doc_ref: str = "",
+    pub classes: Vec<str>,
+    pub line: u64,
+}
+
+pub struct Relation {
+    pub kind: RelKind,
+    pub src: str,
+    pub dst: str,
+    pub line: u64,
+}
+
+pub struct Model {
+    pub title: Option<str> = .None,
+    pub acc_title: Option<str> = .None,
+    pub acc_descr: Option<str> = .None,
+    pub direction: Dir = .Tb,
+    pub requirements: Vec<Requirement> = [],
+    pub elements: Vec<Element> = [],
+    pub relations: Vec<Relation> = [],
+    pub class_defs: Map<str, flowchart.Style>,
+    pub styles: Map<str, flowchart.Style>,
+    pub class_assign: Vec<(str, str)> = [],
+}
+
+pub struct Builder {
+    pub model: Model,
+    pub in_block: bool,
+    pub block_kind: str,
+    pub block_index: u64,
+    pub style_decls: u64,
+    pub style_copies: u64,
+}
+
+priv fn make_builder(title: Option<str>) -> Builder {
+    Builder {
+        model: Model {
+            title: title.clone(),
+            class_defs: Map.new(),
+            styles: Map.new(),
+        },
+        in_block: false,
+        block_kind: "",
+        block_index: 0,
+        style_decls: 0,
+        style_copies: 0,
+    }
+}
+
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s.trim()) }
+
+priv fn first_token(s: str) -> str {
+    let t = s.trim().clone()
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == 32 || b == 9 || b == 10 { break }
+        i += 1
+    }
+    t[0..i].clone()
+}
+
+priv fn rest_after_token(s: str) -> str {
+    let t = s.trim().clone()
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == 32 || b == 9 || b == 10 { break }
+        i += 1
+    }
+    t[i..t.len()].trim().clone()
+}
+
+priv fn unquote(raw: str) -> str {
+    let t = raw.trim().clone()
+    let n = t.len()
+    if n >= 2 {
+        let a = t.byte(0)
+        let b = t.byte(n - 1)
+        if (a == 34 && b == 34) || (a == 39 && b == 39) {
+            let inner = t[1..n - 1].clone()
+            let out = ""
+            let i: u64 = 0
+            while i < inner.len() {
+                let c = inner.byte(i)
+                if c == 92 && i + 1 < inner.len() {
+                    let d = inner.byte(i + 1)
+                    if d == 34 || d == 39 || d == 92 {
+                        out.push(inner[i + 1..i + 2].clone())
+                        i += 2
+                        continue
+                    }
+                }
+                let cl = std.text.cluster_at(inner, i)
+                let end = std.num.max(cl.end, i + 1)
+                out.push(inner[i..end].clone())
+                i = end
+            }
+            return out
+        }
+    }
+    t
+}
+
+/// Finds `needle` outside single and double quotes, from byte 0.
+priv fn find_outside(s: str, needle: str) -> Option<u64> {
+    let q: u8 = 0
+    let i: u64 = 0
+    let n = s.len()
+    let m = needle.len()
+    while i < n {
+        let b = s.byte(i)
+        if q != 0 {
+            if b == 92 && i + 1 < n { i += 2; continue }
+            if b == q { q = 0 }
+            i += 1
+            continue
+        }
+        if b == 34 || b == 39 { q = b; i += 1; continue }
+        if i + m <= n {
+            let mut_ok = true
+            for k in 0..m { if s.byte(i + k) != needle.byte(k) { mut_ok = false } }
+            if mut_ok { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Finds the last `needle` outside quotes.
+priv fn rfind_outside(s: str, needle: str) -> Option<u64> {
+    let q: u8 = 0
+    let i: u64 = 0
+    let n = s.len()
+    let m = needle.len()
+    let found: Option<u64> = .None
+    while i < n {
+        let b = s.byte(i)
+        if q != 0 {
+            if b == 92 && i + 1 < n { i += 2; continue }
+            if b == q { q = 0 }
+            i += 1
+            continue
+        }
+        if b == 34 || b == 39 { q = b; i += 1; continue }
+        if i + m <= n {
+            let mut_ok = true
+            for k in 0..m { if s.byte(i + k) != needle.byte(k) { mut_ok = false } }
+            if mut_ok { found = .Some(i) }
+        }
+        i += 1
+    }
+    found
+}
+
+/// Splits `a,b,c` outside quotes, trimming and unquoting every part.
+priv fn split_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    let q: u8 = 0
+    while i <= n {
+        if i < n {
+            let b = raw.byte(i)
+            if q != 0 {
+                if b == 92 && i + 1 < n { i += 2; continue }
+                if b == q { q = 0 }
+                i += 1
+                continue
+            }
+            if b == 34 || b == 39 { q = b; i += 1; continue }
+        }
+        let at_end = i == n
+        if at_end || raw.byte(i) == 44 {
+            let part = unquote(raw[start..i].clone())
+            if !part.is_empty() { out.push(move part) }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Splits class names on commas and spaces outside quotes.
+priv fn split_classes(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    let q: u8 = 0
+    while i <= n {
+        if i < n {
+            let b = raw.byte(i)
+            if q != 0 {
+                if b == 92 && i + 1 < n { i += 2; continue }
+                if b == q { q = 0 }
+                i += 1
+                continue
+            }
+            if b == 34 || b == 39 { q = b; i += 1; continue }
+        }
+        let at_end = i == n
+        let sep = at_end || raw.byte(i) == 44 || raw.byte(i) == 32 || raw.byte(i) == 9
+        if sep {
+            let part = unquote(raw[start..i].clone())
+            if !part.is_empty() { out.push(move part) }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Splits `<name> [:::class,class]` at the first `:::` outside quotes.
+priv fn split_style_sep(raw: str) -> (str, Vec<str>) {
+    if find_outside(raw, ":::") is .Some(at) {
+        let name = unquote(raw[0..at].clone())
+        let classes = split_list(raw[at + 3..raw.len()].clone())
+        return (name, classes)
+    }
+    (unquote(raw), [])
+}
+
+priv fn count_decls(raw: str) -> u64 {
+    let n: u64 = 1
+    for c in raw.chars() {
+        let u: u32 = c
+        if u == 44 || u == 59 { n += 1 }
+    }
+    n
+}
+
+priv fn add_decls(mut b: Builder, raw: str, line: u64) fails { scene.Error } {
+    let c = count_decls(raw)
+    b.style_decls += c
+    if b.style_decls > 4096 { fail .Limit { what: "style declarations", max: 4096 } }
+    let _ = line
+}
+
+priv fn parse_style_stmt(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let target = first_token(rest)
+    let decls = rest_after_token(rest)
+    if target.is_empty() || decls.is_empty() { fail .Syntax { line, message: "style needs a name and declarations." } }
+    add_decls(mut b, decls, line)?
+    let st = flowchart.parse_decls(decls)
+    for id in split_list(target) {
+        let base = b.model.styles.lookup(id.clone()) ?? flowchart.Style {}
+        let merged = flowchart.merge_style(base, st)
+        b.model.styles.insert(id.clone(), merged)
+    }
+}
+
+priv fn parse_classdef_stmt(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let names_raw = first_token(rest)
+    let decls = rest_after_token(rest)
+    if names_raw.is_empty() || decls.is_empty() { fail .Syntax { line, message: "classDef needs a name and declarations." } }
+    add_decls(mut b, decls, line)?
+    let st = flowchart.parse_decls(decls)
+    for name in split_list(names_raw) {
+        let base = b.model.class_defs.lookup(name.clone()) ?? flowchart.Style {}
+        let merged = flowchart.merge_style(base, st)
+        b.model.class_defs.insert(name.clone(), merged)
+    }
+}
+
+priv fn parse_class_stmt(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let text = rest.trim().clone()
+    let n = text.len()
+    let mut_i: u64 = 0
+    let ids: Vec<str> = Vec.new()
+    let classes_raw = ""
+    while mut_i < n {
+        while mut_i < n && (text.byte(mut_i) == 32 || text.byte(mut_i) == 9) { mut_i += 1 }
+        if mut_i >= n { break }
+        let tok = ""
+        if text.byte(mut_i) == 34 || text.byte(mut_i) == 39 {
+            let q = text.byte(mut_i)
+            mut_i += 1
+            let st = mut_i
+            while mut_i < n && text.byte(mut_i) != q { mut_i += 1 }
+            tok = unquote(text[st..mut_i].clone())
+            if mut_i < n { mut_i += 1 }
+        } else {
+            let st = mut_i
+            while mut_i < n {
+                let c = text.byte(mut_i)
+                if c == 32 || c == 9 || c == 44 { break }
+                mut_i += 1
+            }
+            tok = text[st..mut_i].clone()
+        }
+        while mut_i < n && (text.byte(mut_i) == 32 || text.byte(mut_i) == 9) { mut_i += 1 }
+        if mut_i < n && text.byte(mut_i) == 44 {
+            if !tok.is_empty() { ids.push(tok) }
+            mut_i += 1
+            continue
+        }
+        if !tok.is_empty() { ids.push(tok) }
+        classes_raw = text[mut_i..n].trim().clone()
+        break
+    }
+    if ids.len() == 0 || classes_raw.is_empty() { fail .Syntax { line, message: "class needs a node and a class name." } }
+    let classes = split_classes(classes_raw)
+    for id in ids {
+        for cl in classes {
+            b.style_copies += 1
+            if b.style_copies > 8192 { fail .Limit { what: "style copies", max: 8192 } }
+            b.model.class_assign.push((id.clone(), cl.clone()))
+        }
+    }
+}
+
+priv fn strip_quoted_value(raw: str) -> str {
+    unquote(raw.trim().clone())
+}
+
+priv fn parse_kind(word: str) -> Option<Kind> {
+    match lower(word) {
+        "requirement" => .Some(.Requirement),
+        "functionalrequirement" => .Some(.Functional),
+        "interfacerequirement" => .Some(.Interface),
+        "performancerequirement" => .Some(.Performance),
+        "physicalrequirement" => .Some(.Physical),
+        "designconstraint" => .Some(.DesignConstraint),
+        _ => .None,
+    }
+}
+
+priv fn parse_header_decl(text: str, keyword: str, line: u64) -> (str, Vec<str>) fails { scene.Error } {
+    let rest = text[keyword.len()..text.len()].trim().clone()
+    let brace = find_outside(rest, "{") ?? fail .Syntax { line, message: "Expected { after the name." }
+    let before = rest[0..brace].trim().clone()
+    let after = rest[brace + 1..rest.len()].trim().clone()
+    if !after.is_empty() { fail .Syntax { line, message: "Unexpected text after {." } }
+    let parsed = split_style_sep(before)
+    if parsed.0.is_empty() { fail .Syntax { line, message: "This declaration has no name." } }
+    parsed
+}
+
+priv fn word_at_start(text: str, word: str) -> Option<str> {
+    if text.len() < word.len() { return .None }
+    if !text.is_char_boundary(word.len()) { return .None }
+    if !scene.matches_at_any_case(text, 0, word) { return .None }
+    if text.len() == word.len() { return .Some("") }
+    let b = text.byte(word.len())
+    if b == 32 || b == 9 || b == 58 || b == 123 { return .Some(text[word.len()..text.len()].trim().clone()) }
+    .None
+}
+
+priv fn parse_relation(text: str, line: u64) -> Relation fails { scene.Error } {
+    let bad = "Expected a relationship such as a - satisfies -> b."
+    let right_arrow = find_outside(text, "->")
+    let left_arrow = find_outside(text, "<-")
+    let forward = false
+    let arrow: u64 = 0
+    if right_arrow is .Some(p) && left_arrow is .Some(q) {
+        if p < q { forward = true; arrow = p } else { forward = false; arrow = q }
+    } else if right_arrow is .Some(p) { forward = true; arrow = p }
+    else if left_arrow is .Some(q) { forward = false; arrow = q }
+    else { fail .Syntax { line, message: bad } }
+    if forward {
+        let before = text[0..arrow].trim().clone()
+        let after = text[arrow + 2..text.len()].trim().clone()
+        let dash = rfind_outside(before, "-") ?? fail .Syntax { line, message: bad }
+        let left = unquote(before[0..dash].clone())
+        let kind_raw = before[dash + 1..before.len()].trim().clone()
+        let right = unquote(after)
+        let kind = parse_rel_kind(kind_raw) ?? fail .Syntax { line, message: "Unknown relationship kind: $kind_raw" }
+        if left.is_empty() || right.is_empty() { fail .Syntax { line, message: bad } }
+        return Relation { kind, src: left, dst: right, line }
+    }
+    let before = text[0..arrow].trim().clone()
+    let after = text[arrow + 2..text.len()].trim().clone()
+    let dash = find_outside(after, "-") ?? fail .Syntax { line, message: bad }
+    let kind_raw = after[0..dash].trim().clone()
+    let right = unquote(after[dash + 1..after.len()].clone())
+    let left = unquote(before)
+    let kind = parse_rel_kind(kind_raw) ?? fail .Syntax { line, message: "Unknown relationship kind: $kind_raw" }
+    if left.is_empty() || right.is_empty() { fail .Syntax { line, message: bad } }
+    // `a <- satisfies - b` reads as b satisfying a.
+    Relation { kind, src: right, dst: left, line }
+}
+
+priv fn parse_rel_kind(raw: str) -> Option<RelKind> {
+    match lower(raw) {
+        "contains" => .Some(.Contains),
+        "copies" => .Some(.Copies),
+        "derives" => .Some(.Derives),
+        "satisfies" => .Some(.Satisfies),
+        "verifies" => .Some(.Verifies),
+        "refines" => .Some(.Refines),
+        "traces" => .Some(.Traces),
+        _ => .None,
+    }
+}
+
+priv fn parse_field(mut b: Builder, text: str, line: u64) fails { scene.Error } {
+    let colon = find_outside(text, ":") ?? fail .Syntax { line, message: "Expected a field such as id: 1." }
+    let key = lower(text[0..colon].clone())
+    let value = strip_quoted_value(text[colon + 1..text.len()].clone())
+    if b.block_kind == "requirement" {
+        let idx = b.block_index
+        if idx >= b.model.requirements.len() { fail .Syntax { line, message: "This field has no requirement." } }
+        match key {
+            "id" => if b.model.requirements[idx].req_id.is_empty() { b.model.requirements[idx].req_id = value },
+            "text" => if b.model.requirements[idx].text.is_empty() { b.model.requirements[idx].text = value },
+            "risk" => {
+                if b.model.requirements[idx].risk.is_empty() {
+                    let v = lower(value)
+                    if v != "low" && v != "medium" && v != "high" { fail .Syntax { line, message: "Risk must be low, medium or high." } }
+                    b.model.requirements[idx].risk = match v { "low" => "Low", "medium" => "Medium", _ => "High" }
+                }
+            }
+            "verifymethod" => {
+                if b.model.requirements[idx].verify.is_empty() {
+                    let v = lower(value)
+                    if v != "analysis" && v != "demonstration" && v != "inspection" && v != "test" {
+                        fail .Syntax { line, message: "Verification must be analysis, demonstration, inspection or test." }
+                    }
+                    b.model.requirements[idx].verify = match v {
+                        "analysis" => "Analysis", "demonstration" => "Demonstration",
+                        "inspection" => "Inspection", _ => "Test",
+                    }
+                }
+            }
+            _ => fail .Syntax { line, message: "Unknown requirement field: $key" },
+        }
+        return
+    }
+    if b.block_kind == "element" {
+        let idx = b.block_index
+        if idx >= b.model.elements.len() { fail .Syntax { line, message: "This field has no element." } }
+        match key {
+            "type" => if b.model.elements[idx].type_name.is_empty() { b.model.elements[idx].type_name = value },
+            "docref" => if b.model.elements[idx].doc_ref.is_empty() { b.model.elements[idx].doc_ref = value },
+            _ => fail .Syntax { line, message: "Unknown element field: $key" },
+        }
+        return
+    }
+    fail .Syntax { line, message: "A field appears outside a requirement or element block." }
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let low = lower(src.header)
+    if low != "requirementdiagram" && low != "requirement" { fail .Unsupported { header: src.header.clone() } }
+    let b = make_builder(src.title)
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        i += 1
+        let text = line.text.clone()
+        if text.is_empty() { continue }
+        if text.starts_with("#") { continue }
+        if text == "}" {
+            if !b.in_block { fail .Syntax { line: line.at, message: "This } has no block to close." } }
+            b.in_block = false
+            b.block_kind = ""
+            continue
+        }
+        if b.in_block {
+            parse_field(mut b, text, line.at)?
+            continue
+        }
+        if word_at_start(text, "acctitle") is .Some(rest) {
+            let v = strip_quoted_value(rest)
+            if v.starts_with(":") { b.model.acc_title = .Some(v[1..v.len()].trim().clone()) }
+            else if !v.is_empty() { b.model.acc_title = .Some(v) }
+            continue
+        }
+        if word_at_start(text, "accdescr") is .Some(rest) {
+            let body = rest.trim().clone()
+            if body.starts_with("{") {
+                let parts: Vec<str> = []
+                let inline = body[1..body.len()].trim().clone()
+                if inline.ends_with("}") {
+                    let inner = inline[0..inline.len() - 1].trim().clone()
+                    if !inner.is_empty() { parts.push(inner) }
+                } else {
+                    if !inline.is_empty() { parts.push(inline) }
+                    let closed = false
+                    while i < src.lines.len() {
+                        let l = src.lines[i]
+                        i += 1
+                        let t = l.text.clone()
+                        if t == "}" || t.ends_with("}") {
+                            if t != "}" {
+                                let piece = t[0..t.len() - 1].trim().clone()
+                                if !piece.is_empty() { parts.push(piece) }
+                            }
+                            closed = true
+                            break
+                        }
+                        if !t.is_empty() { parts.push(t) }
+                    }
+                    if !closed { fail .Syntax { line: line.at, message: "accDescr has no closing brace." } }
+                }
+                b.model.acc_descr = .Some(std.text.join(parts, "\n"))
+            } else {
+                let v = if body.starts_with(":") { body[1..body.len()].trim().clone() } else { body }
+                let v = strip_quoted_value(v)
+                if !v.is_empty() { b.model.acc_descr = .Some(v) }
+            }
+            continue
+        }
+        if word_at_start(text, "direction") is .Some(rest) {
+            let d = lower(rest)
+            b.model.direction = match d {
+                "tb" | "td" => .Tb,
+                "bt" => .Bt,
+                "lr" => .Lr,
+                "rl" => .Rl,
+                _ => fail .Syntax { line: line.at, message: "\"${rest}\" is not a direction." },
+            }
+            continue
+        }
+        if word_at_start(text, "style") is .Some(rest) { parse_style_stmt(mut b, rest, line.at)?; continue }
+        if word_at_start(text, "classdef") is .Some(rest) { parse_classdef_stmt(mut b, rest, line.at)?; continue }
+        if word_at_start(text, "class") is .Some(rest) { parse_class_stmt(mut b, rest, line.at)?; continue }
+        let handled = false
+        for kw in ["functionalrequirement", "interfacerequirement", "performancerequirement",
+            "physicalrequirement", "designconstraint", "requirement", "element"] {
+            if word_at_start(text, kw) is .Some(_) {
+                handled = true
+                let parsed = parse_header_decl(text, kw, line.at)?
+                let name = parsed.0
+                let classes = parsed.1
+                if kw == "element" {
+                    let idx = b.model.elements.len()
+                    b.model.elements.push(Element { name, classes, line: line.at })
+                    b.block_kind = "element"
+                    b.block_index = idx
+                } else {
+                    let kind = parse_kind(kw) ?? .Requirement
+                    let idx = b.model.requirements.len()
+                    b.model.requirements.push(Requirement { name, kind, classes, line: line.at })
+                    b.block_kind = "requirement"
+                    b.block_index = idx
+                }
+                b.in_block = true
+                if b.model.requirements.len() + b.model.elements.len() > options.max_nodes {
+                    fail .Limit { what: "nodes", max: options.max_nodes }
+                }
+                break
+            }
+        }
+        if handled { continue }
+        if find_outside(text, ":::") is .Some(at) {
+            if at > 0 {
+                let target = unquote(text[0..at].clone())
+                let classes = split_list(text[at + 3..text.len()].clone())
+                if !target.is_empty() && !classes.is_empty() {
+                    for cl in classes {
+                        b.style_copies += 1
+                        if b.style_copies > 8192 { fail .Limit { what: "style copies", max: 8192 } }
+                        b.model.class_assign.push((target.clone(), cl.clone()))
+                    }
+                    continue
+                }
+            }
+        }
+        let rel = parse_relation(text, line.at)?
+        b.model.relations.push(rel)
+        if b.model.relations.len() > options.max_edges { fail .Limit { what: "edges", max: options.max_edges } }
+    }
+    if b.in_block { fail .Syntax { line: src.lines[src.lines.len() - 1].at, message: "A block is missing its }." } }
+    b.model
+}

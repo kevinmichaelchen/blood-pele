@@ -1,0 +1,808 @@
+/// Flowchart shape names, sizes, outlines and drawing.
+namespace flowchart
+
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    Rect, Rounded, Stadium, Subproc, Cyl, Datastore, Folder, Bucket, Console, Browser, Person,
+    Circle, Ellipse, Bang, Cloud, Diamond, Hexagon, LeanR, LeanL, TrapB, TrapT, DoubleCircle,
+    Text, NotchRect, LinRect, SmallCircle, FramedCircle, Fork, Hourglass, Brace, BraceR, Braces,
+    Bolt, Doc, Delay, HCyl, LinCyl, CurvTrap, DivRect, Tri, WinPane, FCircle, NotchPent, FlipTri,
+    SlRect, Docs, StRect, BowRect, CrossCirc, TagDoc, TagRect, Flag, Odd, LinDoc,
+}
+
+@derive(Copy, Show)
+pub struct P { pub x: f64, pub y: f64 }
+
+@derive(Copy, Show)
+pub struct ShapeSize { pub w: f64, pub h: f64, pub dy: f64 }
+
+pub fn outline_name(name: str) -> Option<Shape> {
+    let low = std.text.ascii_lower_str(name.trim())
+    match low {
+        "rect" | "proc" | "process" | "rectangle" | "squarerect" | "square" => .Some(.Rect),
+        "rounded" | "event" | "roundedrect" | "round" => .Some(.Rounded),
+        "stadium" | "terminal" | "pill" => .Some(.Stadium),
+        "fr-rect" | "subprocess" | "subproc" | "framed-rectangle" | "subroutine" => .Some(.Subproc),
+        "cyl" | "db" | "database" | "cylinder" => .Some(.Cyl),
+        "datastore" | "data-store" => .Some(.Datastore),
+        "folder" | "directory" => .Some(.Folder),
+        "bucket" => .Some(.Bucket),
+        "console" => .Some(.Console),
+        "browser" => .Some(.Browser),
+        "person" => .Some(.Person),
+        "circle" | "circ" => .Some(.Circle),
+        "ellipse" => .Some(.Ellipse),
+        "bang" => .Some(.Bang),
+        "cloud" => .Some(.Cloud),
+        "diam" | "decision" | "diamond" | "rhombus" | "question" => .Some(.Diamond),
+        "hex" | "hexagon" | "prepare" => .Some(.Hexagon),
+        "lean-r" | "lean-right" | "in-out" | "lean_right" => .Some(.LeanR),
+        "lean-l" | "lean-left" | "out-in" | "lean_left" => .Some(.LeanL),
+        "trap-b" | "priority" | "trapezoid-bottom" | "trapezoid" => .Some(.TrapB),
+        "trap-t" | "manual" | "trapezoid-top" | "inv-trapezoid" | "inv_trapezoid" => .Some(.TrapT),
+        "dbl-circ" | "double-circle" | "doublecircle" => .Some(.DoubleCircle),
+        "text" => .Some(.Text),
+        "notch-rect" | "card" | "notched-rectangle" => .Some(.NotchRect),
+        "lin-rect" | "lined-rectangle" | "lined-process" | "lin-proc" | "shaded-process" => .Some(.LinRect),
+        "sm-circ" | "start" | "small-circle" | "statestart" => .Some(.SmallCircle),
+        "fr-circ" | "stop" | "framed-circle" | "stateend" => .Some(.FramedCircle),
+        "fork" | "join" | "forkjoin" => .Some(.Fork),
+        "hourglass" | "collate" => .Some(.Hourglass),
+        "brace" | "comment" | "brace-l" => .Some(.Brace),
+        "brace-r" => .Some(.BraceR),
+        "braces" => .Some(.Braces),
+        "bolt" | "com-link" | "lightning-bolt" => .Some(.Bolt),
+        "doc" | "document" => .Some(.Doc),
+        "delay" | "half-rounded-rectangle" => .Some(.Delay),
+        "h-cyl" | "das" | "horizontal-cylinder" => .Some(.HCyl),
+        "lin-cyl" | "disk" | "lined-cylinder" => .Some(.LinCyl),
+        "curv-trap" | "curved-trapezoid" | "display" => .Some(.CurvTrap),
+        "div-rect" | "div-proc" | "divided-rectangle" | "divided-process" => .Some(.DivRect),
+        "tri" | "extract" | "triangle" => .Some(.Tri),
+        "win-pane" | "internal-storage" | "window-pane" => .Some(.WinPane),
+        "f-circ" | "junction" | "filled-circle" => .Some(.FCircle),
+        "notch-pent" | "loop-limit" | "notched-pentagon" => .Some(.NotchPent),
+        "flip-tri" | "manual-file" | "flipped-triangle" => .Some(.FlipTri),
+        "sl-rect" | "manual-input" | "sloped-rectangle" => .Some(.SlRect),
+        "docs" | "documents" | "st-doc" | "stacked-document" => .Some(.Docs),
+        "st-rect" | "procs" | "processes" | "stacked-rectangle" => .Some(.StRect),
+        "bow-rect" | "stored-data" | "bow-tie-rectangle" => .Some(.BowRect),
+        "cross-circ" | "summary" | "crossed-circle" => .Some(.CrossCirc),
+        "tag-doc" | "tagged-document" => .Some(.TagDoc),
+        "tag-rect" | "tagged-rectangle" | "tag-proc" | "tagged-process" => .Some(.TagRect),
+        "flag" | "paper-tape" => .Some(.Flag),
+        "odd" | "rect_left_inv_arrow" => .Some(.Odd),
+        "lin-doc" | "lined-document" => .Some(.LinDoc),
+        _ => .None,
+    }
+}
+
+pub fn shape_has_label(shape: Shape) -> bool {
+    match shape {
+        .SmallCircle | .FramedCircle | .Fork | .Hourglass | .Bolt | .FCircle | .CrossCirc => false,
+        _ => true,
+    }
+}
+
+pub fn shape_filled(shape: Shape) -> bool {
+    match shape {
+        .Text | .Brace | .BraceR | .Braces => false,
+        _ => true,
+    }
+}
+
+fn maxf(a: f64, b: f64) -> f64 { std.f64.max(a, b) }
+fn minf(a: f64, b: f64) -> f64 { std.f64.min(a, b) }
+
+/// Default node box for a label of size `tw` by `th` (from Mermaid's shape padding).
+pub fn shape_size(shape: Shape, tw: f64, th: f64) -> ShapeSize {
+    let px = 18.0
+    let py = 12.0
+    let h = th + 2.0 * py
+    match shape {
+        .Rect | .Rounded | .Datastore | .NotchRect | .TagRect => ShapeSize { w: maxf(tw + 2.0 * px, 2.0 * px + 12.0), h, dy: 0.0 },
+        .Stadium => ShapeSize { w: tw + h * 0.5 + 2.0 * px - 8.0, h, dy: 0.0 },
+        .Subproc => ShapeSize { w: tw + 2.0 * px + 16.0, h, dy: 0.0 },
+        .Cyl => {
+            let w = maxf(tw + 2.0 * px, 56.0)
+            let ry = cyl_cap(w)
+            ShapeSize { w, h: th + 2.0 * py + 2.0 * ry, dy: ry / 2.0 }
+        }
+        .Circle => {
+            let d = maxf(std.f64.sqrt(tw * tw + th * th) + 16.0, 44.0)
+            ShapeSize { w: d, h: d, dy: 0.0 }
+        }
+        .DoubleCircle => {
+            let d = maxf(std.f64.sqrt(tw * tw + th * th) + 26.0, 54.0)
+            ShapeSize { w: d, h: d, dy: 0.0 }
+        }
+        .Ellipse => ShapeSize { w: tw * 1.3 + 2.0 * px, h: th * 1.2 + 2.0 * py, dy: 0.0 },
+        .Diamond => {
+            let a = tw + 16.0
+            let b = th + 8.0
+            ShapeSize { w: a + 1.6 * b, h: a / 1.6 + b, dy: 0.0 }
+        }
+        .Hexagon => ShapeSize { w: tw + 2.0 * px + h / 2.0, h, dy: 0.0 },
+        .LeanR | .LeanL | .TrapB | .TrapT => ShapeSize { w: tw + 2.0 * px + h / 2.0, h, dy: 0.0 },
+        .Odd => ShapeSize { w: tw + 2.0 * px + h / 4.0, h, dy: 0.0 },
+        .Folder => ShapeSize { w: maxf(tw + 2.0 * px, 64.0), h: h + 8.0, dy: 4.0 },
+        .Bucket => ShapeSize { w: tw + 2.0 * px + 20.0, h: h + 10.0, dy: 3.0 },
+        .Console | .Browser => ShapeSize { w: maxf(tw + 2.0 * px, 72.0), h: h + 12.0, dy: 6.0 },
+        .Person => ShapeSize { w: maxf(tw + 2.0 * px, 56.0), h: h + 26.0, dy: 13.0 },
+        .Bang => ShapeSize { w: tw + 2.0 * px + 28.0, h: h + 24.0, dy: 0.0 },
+        .Cloud => ShapeSize { w: tw + 2.0 * px + 32.0, h: h + 24.0, dy: 0.0 },
+        .Text => ShapeSize { w: tw + 8.0, h: th + 8.0, dy: 0.0 },
+        .LinRect => ShapeSize { w: tw + 2.0 * px + 8.0, h, dy: 0.0 },
+        .DivRect | .WinPane => ShapeSize { w: tw + 2.0 * px + 8.0, h: h + 8.0, dy: 4.0 },
+        .Tri | .FlipTri => tri_size(tw, th, shape == .FlipTri),
+        .SlRect => ShapeSize { w: tw + 2.0 * px, h: h + 10.0, dy: 5.0 },
+        .NotchPent => ShapeSize { w: tw + 2.0 * px, h, dy: 0.0 },
+        .Delay => ShapeSize { w: tw + 2.0 * px + h / 4.0, h, dy: 0.0 },
+        .HCyl => {
+            let rx = minf(12.0, h / 4.0)
+            ShapeSize { w: tw + 2.0 * px + 2.0 * rx, h, dy: 0.0 }
+        }
+        .LinCyl => {
+            let w = maxf(tw + 2.0 * px, 56.0)
+            let ry = cyl_cap(w)
+            ShapeSize { w, h: th + 2.0 * py + 2.0 * ry + 8.0, dy: ry / 2.0 + 4.0 }
+        }
+        .CurvTrap => ShapeSize { w: tw + 2.0 * px + h * 0.6, h, dy: 0.0 },
+        .Docs => ShapeSize { w: tw + 2.0 * px + 8.0, h: th + 2.0 * py + 18.0, dy: -1.0 },
+        .StRect => ShapeSize { w: tw + 2.0 * px + 8.0, h: th + 2.0 * py + 8.0, dy: 4.0 },
+        .BowRect => ShapeSize { w: tw + 2.0 * px + h * 0.4, h, dy: 0.0 },
+        .Doc | .TagDoc => ShapeSize { w: tw + 2.0 * px, h: th + 2.0 * py + 10.0, dy: -5.0 },
+        .LinDoc => ShapeSize { w: tw + 2.0 * px + 8.0, h: th + 2.0 * py + 10.0, dy: -5.0 },
+        .Flag => ShapeSize { w: tw + 2.0 * px, h: th + 2.0 * py + 16.0, dy: 0.0 },
+        .Brace => ShapeSize { w: tw + 2.0 * px + 12.0, h, dy: 0.0 },
+        .BraceR => ShapeSize { w: tw + 2.0 * px + 12.0, h, dy: 0.0 },
+        .Braces => ShapeSize { w: tw + 2.0 * px + 24.0, h, dy: 0.0 },
+        .SmallCircle => ShapeSize { w: 14.0, h: 14.0, dy: 0.0 },
+        .FCircle => ShapeSize { w: 14.0, h: 14.0, dy: 0.0 },
+        .FramedCircle => ShapeSize { w: 18.0, h: 18.0, dy: 0.0 },
+        .Fork => ShapeSize { w: 72.0, h: 8.0, dy: 0.0 },
+        .CrossCirc => ShapeSize { w: 44.0, h: 44.0, dy: 0.0 },
+        .Hourglass => ShapeSize { w: 32.0, h: 40.0, dy: 0.0 },
+        .Bolt => ShapeSize { w: 36.0, h: 56.0, dy: 0.0 },
+    }
+}
+
+priv fn tri_size(tw: f64, th: f64, flip: bool) -> ShapeSize {
+    let w = maxf(1.6 * tw + 40.0, 80.0)
+    let h = (th + 10.0) / (1.0 - (tw + 8.0) / w)
+    let dy = h / 2.0 - 10.0 - th / 2.0
+    ShapeSize { w, h, dy: if flip { -dy } else { dy } }
+}
+
+priv fn pt(x: f64, y: f64) -> P { P { x, y } }
+
+priv fn points(rect: scene.Rect, rel: Vec<P>) -> Vec<P> {
+    let out: Vec<P> = []
+    for p in rel {
+        out.push(pt(rect.x + p.x * rect.w, rect.y + p.y * rect.h))
+    }
+    out
+}
+
+priv fn ellipse_points(cx: f64, cy: f64, rx: f64, ry: f64, n: u64) -> Vec<P> {
+    let out: Vec<P> = []
+    let steps = maxf(n.to_f64(), 8.0).to_u64()
+    for i in 0..steps {
+        let (sn, cs) = std.f64.sin_cos(i.to_f64() / steps.to_f64() * std.f64.TAU)
+        out.push(pt(cx + cs * rx, cy + sn * ry))
+    }
+    out
+}
+
+priv fn rounded_points(r: scene.Rect, rad: f64) -> Vec<P> {
+    let rr = minf(rad, minf(r.w, r.h) / 2.0)
+    if rr <= 0.001 {
+        return [pt(r.x, r.y), pt(r.x + r.w, r.y), pt(r.x + r.w, r.y + r.h), pt(r.x, r.y + r.h)]
+    }
+    // Four quarter circles, from top-right clockwise.
+    let centers = [(r.x + r.w - rr, r.y + rr, -std.f64.PI / 2.0), (r.x + r.w - rr, r.y + r.h - rr, 0.0),
+        (r.x + rr, r.y + r.h - rr, std.f64.PI / 2.0), (r.x + rr, r.y + rr, std.f64.PI)]
+    let out: Vec<P> = []
+    for c in centers {
+        for k in 0..=4 {
+            let a = c.2 + k.to_f64() * std.f64.PI / 8.0
+            let (sn, cs) = std.f64.sin_cos(a)
+            out.push(pt(c.0 + cs * rr, c.1 + sn * rr))
+        }
+    }
+    out
+}
+
+/// How far a document's wavy edge rises and falls.
+priv const WAVE: f64 = 5.0
+
+fn wave_poly(r: scene.Rect) -> Vec<P> {
+    let base = r.y + r.h - WAVE
+    let out: Vec<P> = [pt(r.x, r.y), pt(r.x + r.w, r.y)]
+    for k in 0..=16 {
+        let t = k.to_f64() / 16.0
+        out.push(pt(r.x + r.w * (1.0 - t), base - WAVE * std.f64.sin(t * std.f64.TAU)))
+    }
+    out
+}
+
+priv fn outline_simple(shape: Shape, r: scene.Rect) -> Vec<P> {
+    let x = r.x
+    let y = r.y
+    let w = r.w
+    let h = r.h
+    match shape {
+        .Rect | .Rounded | .Stadium => {
+            let rad = match shape {
+                .Rect => 4.0,
+                .Rounded => minf(12.0, h / 2.0),
+                _ => h / 2.0,
+            }
+            rounded_points(r, rad)
+        }
+        .Circle | .DoubleCircle => ellipse_points(x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0, 36),
+        .Ellipse | .SmallCircle | .FCircle | .FramedCircle | .CrossCirc => ellipse_points(x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0, 36),
+        .Bang => {
+            let out: Vec<P> = []
+            for i in 0..28 {
+                let (sn, cs) = std.f64.sin_cos(i.to_f64() / 28.0 * std.f64.TAU - std.f64.PI / 2.0)
+                let k = if i % 2 == 0 { 1.0 } else { 0.82 }
+                out.push(pt(x + w / 2.0 + cs * (w / 2.0) * k, y + h / 2.0 + sn * (h / 2.0) * k))
+            }
+            out
+        }
+        .Cloud => cloud_outline(r),
+        .Fork => rounded_points(r, 2.0),
+        .Datastore | .TagRect => rounded_points(r, 4.0),
+        .Text => [pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h)],
+        .Subproc | .LinRect => rounded_points(r, 4.0),
+        .Folder => folder_outline(r),
+        .Bucket => bucket_outline(r),
+        .Console | .Browser => rounded_points(r, 4.0),
+        .Person => rounded_points(r, 4.0),
+        .Cyl => cyl_outline(r),
+        .LinCyl => cyl_outline(r),
+        .HCyl => hcyl_outline(r),
+        .Delay => delay_outline(r),
+        .Doc | .TagDoc | .LinDoc => wave_poly(r),
+        .Flag => flag_outline(r),
+        .Docs | .StRect => [
+            pt(x, y + 8.0), pt(x + 4.0, y + 8.0), pt(x + 4.0, y + 4.0), pt(x + 8.0, y + 4.0), pt(x + 8.0, y),
+            pt(x + w, y), pt(x + w, y + h - 8.0), pt(x + w - 4.0, y + h - 8.0), pt(x + w - 4.0, y + h - 4.0),
+            pt(x + w - 8.0, y + h - 4.0), pt(x + w - 8.0, y + h), pt(x, y + h),
+        ],
+        .NotchRect => points(r, [
+            pt(10.0 / w, 0.0), pt(1.0, 0.0), pt(1.0, 1.0), pt(0.0, 1.0), pt(0.0, 10.0 / h),
+        ]),
+        .NotchPent => {
+            let c = 10.0
+            points(r, [pt(c / w, 0.0), pt(1.0 - c / w, 0.0), pt(1.0, c / h), pt(1.0, 1.0), pt(0.0, 1.0), pt(0.0, c / h)])
+        }
+        .DivRect | .WinPane => rounded_points(r, 4.0),
+        .SlRect => points(r, [pt(0.0, 10.0 / h), pt(1.0, 0.0), pt(1.0, 1.0), pt(0.0, 1.0)]),
+        .Brace | .BraceR | .Braces => [pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h)],
+        _ => [pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h)],
+    }
+}
+
+priv fn folder_outline(r: scene.Rect) -> Vec<P> {
+    let tab = minf(r.w * 0.4, 48.0)
+    let m = 8.0
+    [pt(r.x, r.y), pt(r.x + tab, r.y), pt(r.x + tab + m, r.y + m), pt(r.x + r.w, r.y + m),
+     pt(r.x + r.w, r.y + r.h), pt(r.x, r.y + r.h)]
+}
+
+priv fn cyl_outline(r: scene.Rect) -> Vec<P> {
+    let ry = cyl_cap(r.w)
+    let out: Vec<P> = []
+    for k in 0..=12 {
+        let (sn, cs) = std.f64.sin_cos(std.f64.PI * k.to_f64() / 12.0)
+        out.push(pt(r.x + r.w / 2.0 * (1.0 + cs), r.y + ry - sn * ry))
+    }
+    for k in 0..=12 {
+        let (sn, cs) = std.f64.sin_cos(std.f64.PI * k.to_f64() / 12.0)
+        out.push(pt(r.x + r.w / 2.0 * (1.0 - cs), r.y + r.h - ry + sn * ry))
+    }
+    out
+}
+
+/// Half the height of a cylinder's rim.
+priv fn cyl_cap(w: f64) -> f64 { minf(12.0, maxf(6.0, w / 14.0)) }
+
+priv fn hcyl_outline(r: scene.Rect) -> Vec<P> {
+    let rx = minf(12.0, r.h / 4.0)
+    let cy = r.y + r.h / 2.0
+    let out: Vec<P> = []
+    // Right cap, then bottom edge, left cap, top edge.
+    for k in 0..=6 {
+        let a = -std.f64.PI / 2.0 + k.to_f64() / 6.0 * std.f64.PI
+        let (sn, cs) = std.f64.sin_cos(a)
+        out.push(pt(r.x + r.w - rx + cs * rx, cy + sn * (r.h / 2.0)))
+    }
+    for k in 0..=6 {
+        let a = std.f64.PI / 2.0 + k.to_f64() / 6.0 * std.f64.PI
+        let (sn, cs) = std.f64.sin_cos(a)
+        out.push(pt(r.x + rx + cs * rx, cy + sn * (r.h / 2.0)))
+    }
+    out
+}
+
+priv fn delay_outline(r: scene.Rect) -> Vec<P> {
+    let rad = r.h / 2.0
+    let cx = r.x + r.w - rad
+    let cy = r.y + r.h / 2.0
+    let out: Vec<P> = []
+    out.push(pt(r.x, r.y))
+    out.push(pt(r.x + r.w - rad, r.y))
+    for k in 1..=8 {
+        let a = -std.f64.PI / 2.0 + k.to_f64() / 8.0 * std.f64.PI
+        let (sn, cs) = std.f64.sin_cos(a)
+        out.push(pt(cx + cs * rad, cy + sn * rad))
+    }
+    out.push(pt(r.x, r.y + r.h))
+    out
+}
+
+priv fn flag_outline(r: scene.Rect) -> Vec<P> {
+    let out: Vec<P> = []
+    let y0 = r.y + 8.0
+    let y1 = r.y + r.h - 8.0
+    let q = r.w / 4.0
+    for k in 0..=8 {
+        let t = k.to_f64() / 8.0
+        out.push(pt(r.x + r.w * t, y0 + 8.0 * std.f64.sin(t * std.f64.PI * 2.0)))
+    }
+    for k in 0..=8 {
+        let t = k.to_f64() / 8.0
+        out.push(pt(r.x + r.w - r.w * t, y1 + 8.0 * std.f64.sin(t * std.f64.PI * 2.0)))
+    }
+    let _ = q
+    out
+}
+
+priv fn bucket_outline(r: scene.Rect) -> Vec<P> {
+    let ry = 5.0
+    let taper = r.h / 6.0
+    let cx = r.x + r.w / 2.0
+    let top = r.y + ry
+    let bot = r.y + r.h - ry
+    let out: Vec<P> = []
+    for k in 0..=10 {
+        let a = k.to_f64() / 10.0 * std.f64.PI
+        let (sn, cs) = std.f64.sin_cos(a)
+        out.push(pt(cx - cs * (r.w / 2.0), top - sn * ry))
+    }
+    out.push(pt(r.x + r.w - taper, bot))
+    for k in 0..=10 {
+        let a = k.to_f64() / 10.0 * std.f64.PI
+        let (sn, cs) = std.f64.sin_cos(a)
+        out.push(pt(cx + cs * (r.w / 2.0 - taper), bot + sn * ry))
+    }
+    out
+}
+
+priv fn cloud_outline(r: scene.Rect) -> Vec<P> {
+    let x = r.x
+    let y = r.y
+    let w = r.w
+    let h = r.h
+    let out: Vec<P> = []
+    out.push(pt(x, y + h * 0.7))
+    for k in 0..=6 {
+        let a = std.f64.PI * 0.5 + k.to_f64() / 6.0 * std.f64.PI * 0.75
+        let (sn, cs) = std.f64.sin_cos(a)
+        out.push(pt(x + w * 0.14 + cs * w * 0.14, y + h * 0.68 + sn * h * 0.3))
+    }
+    for k in 0..=6 {
+        let a = std.f64.PI * 1.05 + k.to_f64() / 6.0 * std.f64.PI * 0.6
+        let (sn, cs) = std.f64.sin_cos(a)
+        out.push(pt(x + w * 0.32 + cs * w * 0.2, y + h * 0.38 + sn * h * 0.36))
+    }
+    for k in 0..=6 {
+        let a = std.f64.PI * 1.55 + k.to_f64() / 6.0 * std.f64.PI * 0.6
+        let (sn, cs) = std.f64.sin_cos(a)
+        out.push(pt(x + w * 0.63 + cs * w * 0.2, y + h * 0.38 + sn * h * 0.36))
+    }
+    for k in 0..=6 {
+        let a = -std.f64.PI * 0.25 + k.to_f64() / 6.0 * std.f64.PI * 0.65
+        let (sn, cs) = std.f64.sin_cos(a)
+        out.push(pt(x + w * 0.84 + cs * w * 0.15, y + h * 0.68 + sn * h * 0.3))
+    }
+    out
+}
+
+priv fn outline_slant(shape: Shape, r: scene.Rect) -> Vec<P> {
+    let x = r.x
+    let y = r.y
+    let w = r.w
+    let h = r.h
+    match shape {
+        .Diamond => [pt(x + w / 2.0, y), pt(x + w, y + h / 2.0), pt(x + w / 2.0, y + h), pt(x, y + h / 2.0)],
+        .Hexagon => {
+            let m = h / 4.0
+            [pt(x + m, y), pt(x + w - m, y), pt(x + w, y + h / 2.0), pt(x + w - m, y + h), pt(x + m, y + h), pt(x, y + h / 2.0)]
+        }
+        .Odd => {
+            let n = h / 4.0
+            [pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h), pt(x + n, y + h / 2.0)]
+        }
+        .LeanR => {
+            let s = h / 4.0
+            [pt(x + s, y), pt(x + w, y), pt(x + w - s, y + h), pt(x, y + h)]
+        }
+        .LeanL => {
+            let s = h / 4.0
+            [pt(x, y), pt(x + w - s, y), pt(x + w, y + h), pt(x + s, y + h)]
+        }
+        .TrapB => {
+            let s = h / 4.0
+            [pt(x + s, y), pt(x + w - s, y), pt(x + w, y + h), pt(x, y + h)]
+        }
+        .TrapT => {
+            let s = h / 4.0
+            [pt(x, y), pt(x + w, y), pt(x + w - s, y + h), pt(x + s, y + h)]
+        }
+        .CurvTrap => {
+            let k = h * 0.3
+            let out: Vec<P> = []
+            out.push(pt(x + k, y))
+            out.push(pt(x + w - k, y))
+            let cx = x + w - k
+            let cy = y + h / 2.0
+            for i in 1..=8 {
+                let a = -std.f64.PI / 2.0 + i.to_f64() / 8.0 * std.f64.PI
+                let (sn, cs) = std.f64.sin_cos(a)
+                out.push(pt(cx + cs * k, cy + sn * (h / 2.0)))
+            }
+            out.push(pt(x + k, y + h))
+            out.push(pt(x, y + h / 2.0))
+            out
+        }
+        .Tri => [pt(x + w / 2.0, y), pt(x + w, y + h), pt(x, y + h)],
+        .FlipTri => [pt(x, y), pt(x + w, y), pt(x + w / 2.0, y + h)],
+        .Hourglass => [pt(x, y), pt(x + w, y), pt(x, y + h), pt(x + w, y + h)],
+        .Bolt => {
+            [pt(x + 0.65 * w, y), pt(x, y + 0.54 * h), pt(x + 0.45 * w, y + 0.54 * h),
+             pt(x + 0.35 * w, y + h), pt(x + w, y + 0.42 * h), pt(x + 0.55 * w, y + 0.42 * h)]
+        }
+        .BowRect => {
+            let k = h * 0.2
+            let cy = y + h / 2.0
+            let out: Vec<P> = [pt(x + k, y)]
+            for i in 0..=8 {
+                let (sn, cs) = std.f64.sin_cos(i.to_f64() / 8.0 * std.f64.PI)
+                out.push(pt(x + w - sn * k, cy - cs * (h / 2.0)))
+            }
+            out.push(pt(x + k, y + h))
+            let cx2 = x + k
+            for i in 1..=8 {
+                let a = std.f64.PI / 2.0 + i.to_f64() / 8.0 * std.f64.PI
+                let (sn, cs) = std.f64.sin_cos(a)
+                out.push(pt(cx2 + cs * k, cy + sn * (h / 2.0)))
+            }
+            out
+        }
+        _ => [pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h)],
+    }
+}
+
+/// The polygon boundary of a shape in a box, used to place arrowheads on the drawn outline.
+pub fn shape_outline(shape: Shape, r: scene.Rect) -> Vec<P> {
+    match shape {
+        .Diamond | .Hexagon | .Odd | .LeanR | .LeanL | .TrapB | .TrapT | .CurvTrap | .Tri | .FlipTri | .Hourglass | .Bolt | .BowRect => outline_slant(shape, r),
+        _ => outline_simple(shape, r),
+    }
+}
+
+priv fn path_geom(pts: Vec<P>) -> scene.Geom {
+    let segs: Vec<scene.Seg> = []
+    for i in 0..pts.len() {
+        if i == 0 {
+            segs.push(.Move { x: pts[i].x, y: pts[i].y })
+        } else {
+            segs.push(.Line { x: pts[i].x, y: pts[i].y })
+        }
+    }
+    segs.push(.Close)
+    .Path { segs }
+}
+
+priv fn line_path(pts: Vec<P>) -> scene.Geom {
+    let segs: Vec<scene.Seg> = []
+    for i in 0..pts.len() {
+        if i == 0 { segs.push(.Move { x: pts[i].x, y: pts[i].y }) }
+        else { segs.push(.Line { x: pts[i].x, y: pts[i].y }) }
+    }
+    .Path { segs }
+}
+
+priv fn push_shape(mut s: scene.Scene, move geom: scene.Geom, fill: scene.Paint, stroke: scene.Paint, width: f64, dash: scene.Dash) {
+    s.shape(scene.Shape { geom, fill, stroke, width, dash })
+}
+
+priv fn brace_path(r: scene.Rect, side: f64) -> scene.Geom {
+    // side -1 for a brace opening left, +1 for right.
+    let x = if side < 0.0 { r.x + 12.0 } else { r.x + r.w - 12.0 }
+    let k = 6.0 * side
+    let y0 = r.y
+    let y1 = r.y + r.h
+    let ym = r.y + r.h / 2.0 - 6.0
+    let segs: Vec<scene.Seg> = [
+        .Move { x, y: y0 },
+        .Quad { cx: x + k, cy: y0, x: x + k, y: y0 + 6.0 },
+        .Line { x: x + k, y: ym - 6.0 },
+        .Quad { cx: x + k, cy: y0 + r.h / 2.0, x: x + 2.0 * k, y: y0 + r.h / 2.0 },
+        .Quad { cx: x + k, cy: y0 + r.h / 2.0, x: x + k, y: ym + 18.0 },
+        .Line { x: x + k, y: y1 - 6.0 },
+        .Quad { cx: x + k, cy: y1, x, y: y1 },
+    ]
+    .Path { segs }
+}
+
+/// A document outline: the bottom edge is one smooth wave.
+priv fn wave_path(r: scene.Rect) -> scene.Geom {
+    let base = r.y + r.h - WAVE
+    let mid = r.x + r.w / 2.0
+    // A cubic with both controls at 4/3 of the height peaks exactly at that height.
+    let k = WAVE * 4.0 / 3.0
+    let q = r.w / 6.0
+    let segs: Vec<scene.Seg> = [
+        .Move { x: r.x, y: r.y },
+        .Line { x: r.x + r.w, y: r.y },
+        .Line { x: r.x + r.w, y: base },
+        .Cubic { ax: r.x + r.w - q, ay: base - k, bx: mid + q, by: base - k, x: mid, y: base },
+        .Cubic { ax: mid - q, ay: base + k, bx: r.x + q, by: base + k, x: r.x, y: base },
+        .Close,
+    ]
+    .Path { segs }
+}
+
+/// Real arcs for shapes whose outline polygon is only an approximation.
+priv fn round_path(shape: Shape, r: scene.Rect) -> Option<scene.Geom> {
+    let right = r.x + r.w
+    let bottom = r.y + r.h
+    let half = r.h / 2.0
+    let segs: Vec<scene.Seg> = []
+    match shape {
+        .Doc | .TagDoc | .LinDoc => return .Some(wave_path(r)),
+        .Cyl | .LinCyl => {
+            let ry = cyl_cap(r.w)
+            segs = [
+                .Move { x: r.x, y: r.y + ry },
+                .Arc { rx: r.w / 2.0, ry, large: false, sweep: true, x: right, y: r.y + ry },
+                .Line { x: right, y: bottom - ry },
+                .Arc { rx: r.w / 2.0, ry, large: false, sweep: true, x: r.x, y: bottom - ry },
+                .Close,
+            ]
+        }
+        .HCyl => {
+            let rx = minf(12.0, r.h / 4.0)
+            segs = [
+                .Move { x: r.x + rx, y: r.y },
+                .Line { x: right - rx, y: r.y },
+                .Arc { rx, ry: half, large: false, sweep: true, x: right - rx, y: bottom },
+                .Line { x: r.x + rx, y: bottom },
+                .Arc { rx, ry: half, large: false, sweep: true, x: r.x + rx, y: r.y },
+                .Close,
+            ]
+        }
+        .Delay => segs = [
+            .Move { x: r.x, y: r.y },
+            .Line { x: right - half, y: r.y },
+            .Arc { rx: half, ry: half, large: false, sweep: true, x: right - half, y: bottom },
+            .Line { x: r.x, y: bottom },
+            .Close,
+        ],
+        .CurvTrap => {
+            let k = r.h * 0.3
+            segs = [
+                .Move { x: r.x + k, y: r.y },
+                .Line { x: right - k, y: r.y },
+                .Arc { rx: k, ry: half, large: false, sweep: true, x: right - k, y: bottom },
+                .Line { x: r.x + k, y: bottom },
+                .Line { x: r.x, y: r.y + half },
+                .Close,
+            ]
+        }
+        .BowRect => {
+            let k = r.h * 0.2
+            segs = [
+                .Move { x: r.x + k, y: r.y },
+                .Line { x: right, y: r.y },
+                .Arc { rx: k, ry: half, large: false, sweep: false, x: right, y: bottom },
+                .Line { x: r.x + k, y: bottom },
+                .Arc { rx: k, ry: half, large: false, sweep: true, x: r.x + k, y: r.y },
+                .Close,
+            ]
+        }
+        _ => return .None,
+    }
+    .Some(.Path { segs })
+}
+
+pub fn draw_shape(mut s: scene.Scene, shape: Shape, r: scene.Rect, fill: scene.Paint, stroke: scene.Paint, width: f64, dash: scene.Dash) {
+    let x = r.x
+    let y = r.y
+    let w = r.w
+    let h = r.h
+    match shape {
+        .Text => return,
+        .Datastore => {
+            push_shape(mut s, .Box { rect: r, radius: 0.0 }, fill, .None, width, dash)
+            draw_shape_details(mut s, shape, r, stroke, width, dash)
+            return
+        }
+        .Docs => {
+            for i in 0..3 {
+                let dx = (1.0 - i.to_f64()) * 4.0
+                let dy = (i.to_f64() - 1.0) * 4.0
+                let sub = scene.Rect { x: x + 4.0 + dx, y: y + 4.0 + dy, w: w - 8.0, h: h - 8.0 }
+                push_shape(mut s, wave_path(sub), fill, stroke, width, dash)
+            }
+            return
+        }
+        .StRect => {
+            for i in 0..3 {
+                let dx = (2.0 - i.to_f64()) * 4.0
+                let dy = i.to_f64() * 4.0
+                let sub = scene.Rect { x: x + dx, y: y + dy, w: w - 8.0, h: h - 8.0 }
+                push_shape(mut s, .Box { rect: sub, radius: 4.0 }, fill, stroke, width, dash)
+            }
+            return
+        }
+        .Person => {
+            let body = scene.Rect { x, y: y + 26.0, w, h: h - 26.0 }
+            push_shape(mut s, .Box { rect: body, radius: 12.0 }, fill, stroke, width, dash)
+            push_shape(mut s, .Ellipse { cx: x + w / 2.0, cy: y + 13.0, rx: 13.0, ry: 13.0 }, fill, stroke, width, dash)
+            return
+        }
+        .Circle | .DoubleCircle | .Ellipse | .SmallCircle | .FramedCircle | .FCircle | .CrossCirc => {
+            let cx = x + w / 2.0
+            let cy = y + h / 2.0
+            let main_fill: scene.Paint = if shape == .FCircle { .Line } else { fill };
+            push_shape(mut s, .Ellipse { cx, cy, rx: w / 2.0, ry: h / 2.0 }, main_fill, stroke, width, dash)
+            if shape == .DoubleCircle {
+                push_shape(mut s, .Ellipse { cx, cy, rx: w / 2.0 - 5.0, ry: h / 2.0 - 5.0 }, .None, stroke, width, dash)
+            }
+            if shape == .FramedCircle {
+                push_shape(mut s, .Ellipse { cx, cy, rx: 5.0, ry: 5.0 }, .Line, .None, width, dash)
+            }
+            if shape == .CrossCirc {
+                let k = (w / 2.0) * std.f64.sqrt(0.5)
+                let p1 = line_path([pt(cx - k, cy - k), pt(cx + k, cy + k)])
+                let p2 = line_path([pt(cx + k, cy - k), pt(cx - k, cy + k)])
+                push_shape(mut s, p1, .None, stroke, width, dash)
+                push_shape(mut s, p2, .None, stroke, width, dash)
+            }
+            return
+        }
+        .Fork => {
+            push_shape(mut s, .Box { rect: r, radius: 2.0 }, .Line, stroke, width, dash)
+            return
+        }
+        .Brace | .BraceR | .Braces => {
+            if shape == .Brace || shape == .Braces {
+                push_shape(mut s, brace_path(r, -1.0), .None, stroke, width, dash)
+            }
+            if shape == .BraceR || shape == .Braces {
+                push_shape(mut s, brace_path(r, 1.0), .None, stroke, width, dash)
+            }
+            return
+        }
+        .Rect | .Rounded | .Stadium => {
+            let rad = match shape {
+                .Rect => 4.0,
+                .Rounded => minf(12.0, h / 2.0),
+                _ => h / 2.0,
+            }
+            push_shape(mut s, .Box { rect: r, radius: rad }, fill, stroke, width, dash)
+            return
+        }
+        _ => {}
+    }
+    push_shape(mut s, round_path(shape, r) ?? path_geom(shape_outline(shape, r)), fill, stroke, width, dash)
+    draw_shape_details(mut s, shape, r, stroke, width, dash);
+}
+
+priv fn draw_shape_details(mut s: scene.Scene, shape: Shape, r: scene.Rect, stroke: scene.Paint, width: f64, dash: scene.Dash) {
+    let x = r.x
+    let y = r.y
+    let w = r.w
+    let h = r.h
+    // Inner detail lines share the outline's rect but are drawn without fill.
+    match shape {
+        .Subproc => {
+            let p1 = line_path([pt(x + 8.0, y), pt(x + 8.0, y + h)])
+            let p2 = line_path([pt(x + w - 8.0, y), pt(x + w - 8.0, y + h)])
+            push_shape(mut s, p1, .None, stroke, width, dash)
+            push_shape(mut s, p2, .None, stroke, width, dash)
+        }
+        .Cyl => {
+            let ry = cyl_cap(w)
+            let pts2: Vec<P> = []
+            for k in 0..=10 {
+                let a = std.f64.PI * k.to_f64() / 10.0
+                let (sn, cs) = std.f64.sin_cos(a)
+                pts2.push(pt(x + w / 2.0 + cs * (w / 2.0), y + ry + sn * ry))
+            }
+            push_shape(mut s, line_path(pts2), .None, stroke, width, dash)
+        }
+        .LinCyl => {
+            let ry = cyl_cap(w)
+            for off in [0.0f64, 8.0f64] {
+                let pts2: Vec<P> = []
+                for k in 0..=10 {
+                    let a = std.f64.PI * k.to_f64() / 10.0
+                    let (sn, cs) = std.f64.sin_cos(a)
+                    pts2.push(pt(x + w / 2.0 + cs * (w / 2.0), y + ry + off + sn * ry))
+                }
+                push_shape(mut s, line_path(pts2), .None, stroke, width, dash)
+            }
+        }
+        .Datastore => {
+            let top = line_path([pt(x, y), pt(x + w, y)])
+            let bot = line_path([pt(x, y + h), pt(x + w, y + h)])
+            push_shape(mut s, top, .None, stroke, width, dash)
+            push_shape(mut s, bot, .None, stroke, width, dash)
+        }
+        .Folder => {
+            let tab = minf(w * 0.4, 48.0)
+            push_shape(mut s, line_path([pt(x, y + 8.0), pt(x + tab + 8.0, y + 8.0)]), .None, stroke, width, dash)
+        }
+        .Bucket => {
+            let ry = 5.0
+            let pts2: Vec<P> = []
+            for k in 0..=10 {
+                let a = std.f64.PI * k.to_f64() / 10.0
+                let (sn, cs) = std.f64.sin_cos(a)
+                pts2.push(pt(x + w / 2.0 + cs * (w / 2.0), y + ry + sn * ry))
+            }
+            push_shape(mut s, line_path(pts2), .None, stroke, width, dash)
+        }
+        .Console => {
+            let ly = y + 12.0
+            push_shape(mut s, line_path([pt(x, ly), pt(x + w, ly)]), .None, stroke, width, dash)
+            push_shape(mut s, line_path([pt(x + 7.0, y + 4.0), pt(x + 10.0, y + 6.5), pt(x + 7.0, y + 9.0)]), .None, stroke, width, dash)
+            push_shape(mut s, line_path([pt(x + 13.0, y + 9.0), pt(x + 17.0, y + 9.0)]), .None, stroke, width, dash)
+        }
+        .Browser => {
+            let ly = y + 12.0
+            push_shape(mut s, line_path([pt(x, ly), pt(x + w, ly)]), .None, stroke, width, dash)
+            for i in 0..3 {
+                push_shape(mut s, .Ellipse { cx: x + 8.0 + i.to_f64() * 7.0, cy: y + 6.0, rx: 1.5, ry: 1.5 }, .None, stroke, width, dash)
+            }
+        }
+        .LinDoc => {
+            let base = y + h - WAVE + WAVE * std.f64.sin(8.0 / w * std.f64.TAU)
+            push_shape(mut s, line_path([pt(x + 8.0, y), pt(x + 8.0, base)]), .None, stroke, width, dash)
+        }
+        .LinRect => {
+            push_shape(mut s, line_path([pt(x + 8.0, y), pt(x + 8.0, y + h)]), .None, stroke, width, dash)
+        }
+        .DivRect => {
+            push_shape(mut s, line_path([pt(x, y + 8.0), pt(x + w, y + 8.0)]), .None, stroke, width, dash)
+        }
+        .WinPane => {
+            push_shape(mut s, line_path([pt(x + 8.0, y), pt(x + 8.0, y + h)]), .None, stroke, width, dash)
+            push_shape(mut s, line_path([pt(x, y + 8.0), pt(x + w, y + 8.0)]), .None, stroke, width, dash)
+        }
+        .TagRect => {
+            push_shape(mut s, line_path([pt(x + w - 12.0, y + h), pt(x + w, y + h - 12.0)]), .None, stroke, width, dash)
+        }
+        .TagDoc => {
+            push_shape(mut s, line_path([pt(x + w - 12.0, y + h - 14.0), pt(x + w, y + h - 26.0)]), .None, stroke, width, dash)
+        }
+        .HCyl => {
+            let rx = minf(12.0, h / 4.0)
+            let pts2: Vec<P> = []
+            let cx = x + w - rx
+            for k in 0..=8 {
+                let a = -std.f64.PI / 2.0 + k.to_f64() / 8.0 * std.f64.PI
+                let (sn, cs) = std.f64.sin_cos(a)
+                pts2.push(pt(cx - cs * rx, y + h / 2.0 + sn * (h / 2.0)))
+            }
+            push_shape(mut s, line_path(pts2), .None, stroke, width, dash)
+        }
+        _ => {}
+    }
+}

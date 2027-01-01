@@ -1,0 +1,312 @@
+namespace wardley
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, scene.TableMeasure {})
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn find_node_i(m: Model, id: str) -> Option<u64> {
+    for i in 0..m.nodes.len() { if m.nodes[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn find_text(s: scene.Scene, text: str) -> bool {
+    for item in s.items { if item is .Text(t) && t.text == text { return true } }
+    false
+}
+
+priv fn count_class(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.class == class { n += 1 } }
+    n
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn corpus_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("wardley-beta\ntitle Tea Shop Value Chain\n\nanchor Business [0.95, 0.63]\ncomponent Cup of Tea [0.79, 0.61]\ncomponent Tea [0.63, 0.81]\ncomponent Hot Water [0.52, 0.80]\ncomponent Kettle [0.43, 0.35]\ncomponent Power [0.10, 0.70]\n\nBusiness -> Cup of Tea\nCup of Tea -> Tea\nCup of Tea -> Hot Water\nHot Water -> Kettle\nKettle -> Power\n\nevolve Kettle 0.62\nevolve Power 0.89\n\nnote \"Standardising power allows Kettles to evolve faster\" [0.30, 0.49]\n")
+    out.push("wardley-beta\ntitle Your Map Title\nsize [1100, 600]\n")
+    out.push("wardley-beta\ntitle Coordinate Examples\n\ncomponent Infrastructure [0.30, 0.20]        %% Low visibility, low evolution\ncomponent Product [0.70, 0.60]               %% High visibility, mid evolution\ncomponent User Need [0.90, 0.95]             %% High visibility, high evolution\n")
+    out.push("wardley-beta\ntitle Components\n\ncomponent API [0.60, 0.70]\ncomponent Database [0.40, 0.85] label [-50, 10]\ncomponent \"Custom Service\" [0.55, 0.35]\n")
+    out.push("wardley-beta\ntitle Hyphenated Names\n\ncomponent real-time processing [0.55, 0.40]\ncomponent end-user [0.90, 0.95]\n\nend-user -> real-time processing\n")
+    out.push("wardley-beta\ntitle Anchors\n\nanchor Customer [0.90, 0.95]\nanchor Business [0.85, 0.90]\n\ncomponent Service [0.70, 0.75]\n\nCustomer -> Service\nBusiness -> Service\n")
+    out.push("wardley-beta\ntitle Inertia\n\ncomponent Legacy System [0.45, 0.40] (inertia)\ncomponent New Platform [0.65, 0.45]\n\nLegacy System -> New Platform\n")
+    out.push("wardley-beta\ntitle Sourcing Strategy\n\nanchor Customer [0.80, 0.95]\ncomponent Custom App [0.45, 0.85] (build)\ncomponent Off-the-shelf Tool [0.85, 0.65] (buy)\ncomponent Managed Service [0.60, 0.40] (outsource)\ncomponent Cloud Platform [0.95, 0.25] (market)\n\nCustomer -> Custom App\nCustom App -> Off-the-shelf Tool\nCustom App -> Managed Service\nOff-the-shelf Tool -> Cloud Platform\n")
+    out.push("wardley-beta\ntitle Link Types\n\ncomponent User [0.90, 0.95]\ncomponent App [0.75, 0.75]\ncomponent API [0.60, 0.60]\ncomponent Cache [0.65, 0.45]\ncomponent Database [0.15, 0.80]\n\nUser -> App\nApp +> API\nAPI -> Database\nAPI +<> Cache\nCache +'backup'> Database\n")
+    out.push("wardley-beta\ntitle Evolution\n\ncomponent Database [0.40, 0.50]\ncomponent API [0.55, 0.60]\n\nDatabase -> API\n\nevolve Database 0.75\nevolve API 0.80\n")
+    out.push("wardley-beta\ntitle Pipeline Evolution\n\ncomponent Database [0.40, 0.60]\n\npipeline Database {\n  component \"File System\" [0.25]\n  component \"SQL DB\" [0.50]\n  component \"NoSQL\" [0.70]\n  component \"Cloud DB\" [0.85]\n}\n")
+    out.push("wardley-beta\ntitle Custom Stages\n\nevolution Unmodelled -> Divergent -> Convergent -> Modelled\n\ncomponent Raw Data [0.15, 0.20]\ncomponent Analysis [0.45, 0.50]\ncomponent Reports [0.75, 0.70]\n")
+    out.push("wardley-beta\ntitle Dual Label Stages\n\nevolution Genesis / Concept -> Custom / Emerging -> Product / Converging -> Commodity / Accepted\n\ncomponent Novel Idea [0.05, 0.20]\ncomponent Custom Solution [0.35, 0.50]\ncomponent Product [0.65, 0.70]\ncomponent Utility [0.95, 0.90]\n")
+    out.push("wardley-beta\ntitle Custom Widths\n\nevolution Genesis@0.2 -> Custom@0.4 -> Product@0.75 -> Commodity@1.0\n\ncomponent Novel [0.75, 0.15]\ncomponent Bespoke [0.70, 0.35]\ncomponent Product [0.65, 0.65]\ncomponent Utility [0.60, 0.90]\n")
+    out.push("wardley-beta\ntitle Notes\n\ncomponent API [0.60, 0.70]\ncomponent Database [0.40, 0.50]\n\nAPI -> Database\n\nnote \"Critical decision point\" [0.65, 0.55]\nnote \"High risk area\" [0.40, 0.35]\n")
+    out.push("wardley-beta\ntitle Annotations\n\ncomponent API [0.60, 0.70]\ncomponent Cache [0.50, 0.55]\ncomponent Database [0.40, 0.40]\n\nAPI -> Cache\nCache -> Database\n\nannotations [0.10, 0.90]\nannotation 1,[0.60, 0.65] \"Critical component\"\nannotation 2,[0.50, 0.50] \"Performance layer\"\nannotation 3,[0.40, 0.35] \"Data persistence\"\n")
+    out.push("wardley-beta\ntitle Forces\n\ncomponent Legacy [0.20, 0.85]\ncomponent Modern [0.55, 0.60]\ncomponent AI [0.70, 0.35]\n\nLegacy -> Modern\nModern -> AI\n\naccelerator \"AI Adoption\" [0.55, 0.25]\ndeaccelerator \"Legacy Constraints\" [0.15, 0.75]\n")
+    out.push("wardley-beta\ntitle Custom Size\nsize [800, 1000]\n")
+    out.push("wardley-beta\ntitle Software Platform Strategy\nsize [1100, 800]\n\nevolution Genesis@0.25 -> Custom@0.5 -> Product@0.75 -> Commodity@1.0\n\nanchor Customer [0.90, 0.95]\n\ncomponent \"Mobile App\" [0.80, 0.85] (build)\ncomponent \"Web App\" [0.75, 0.80] label [-60, 10] (build)\ncomponent \"API Gateway\" [0.70, 0.65] (buy)\ncomponent \"Auth Service\" [0.60, 0.55] (outsource)\ncomponent \"Database\" [0.50, 0.45] (buy) (inertia)\ncomponent \"Cloud Platform\" [0.30, 0.95] (market)\n\nCustomer -> \"Mobile App\"\nCustomer -> \"Web App\"\n\"Mobile App\" -> \"API Gateway\"\n\"Web App\" -> \"API Gateway\"\n\"API Gateway\" -> \"Auth Service\"\n\"API Gateway\" -> \"Database\"\n\"Database\" -> \"Cloud Platform\"\n\nevolve \"API Gateway\" 0.85\nevolve \"Database\" 0.75\n\naccelerator \"Cloud Native\" [0.20, 0.85]\ndeaccelerator \"Legacy Data\" [0.45, 0.35]\n\nannotations [0.10, 0.20]\nannotation 1,[0.78, 0.82] \"User touchpoints\"\nannotation 2,[0.70, 0.60] \"Integration layer\"\nannotation 3,[0.50, 0.40] \"Data persistence\"\n\nnote \"Build mobile-first experience\" [0.85, 0.90]\nnote \"Migrate to cloud-native database\" [0.60, 0.50]\n")
+    out
+}
+
+test "every wardley corpus example draws and passes the checker" {
+    let inputs = corpus_inputs()
+    assert inputs.len() == 19
+    for i in 0..inputs.len() {
+        let s = drawn_table(inputs[i].clone()) catch {
+            e => { dbg("wardley corpus $i failed: ${e.message()}"); assert false; scene.Scene { kind: "wardley", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("wardley corpus $i: ${faults[0]}") }
+        assert faults.is_empty()
+    }
+}
+
+test "component, anchor, note, annotation and force statements build the model" {
+    let m = model_of("wardley-beta\ntitle Map\naccTitle: Access\naccDescr: How it works\nsize [900, 500]\nevolution Genesis@0.2 -> Custom@0.5 / Mid -> Commodity@1.0\nanchor Customer [0.9, 0.95]\ncomponent API [0.5, 0.6] label [-20, 10] (build) (inertia)\ncomponent Buy [50, 60] (buy)\ncomponent Out [0.4, 0.3] (outsource)\ncomponent Market [0.7, 0.2] (market)\nnote \"A note\" [0.3, 0.4]\nannotations [10, 20]\nannotation 2, [0.4, 0.5] \"Second\"\nannotation 1, [0.2, 0.3] \"First\"\naccelerator \"Cloud\" [0.2, 0.7]\ndeaccelerator Slow [0.6, 0.2]\n")?
+    assert m.title == .Some("Map")
+    assert m.acc_title == .Some("Access") && m.acc_descr == .Some("How it works")
+    assert m.size_w == .Some(900.0) && m.size_h == .Some(500.0)
+    assert m.stages.len() == 3
+    assert m.stages[0] == "Genesis" && m.stages[1] == "Custom / Mid" && m.stages[2] == "Commodity"
+    assert m.boundaries.len() == 3 && m.boundaries[1] == 0.5
+    let api_i = find_node_i(m, "API").unwrap_or(0)
+    assert m.nodes[api_i].x == 60.0 && m.nodes[api_i].y == 50.0
+    assert m.nodes[api_i].source_strategy == .Some("build") && m.nodes[api_i].inertia
+    assert m.nodes[api_i].label_offset_x == .Some(-20.0) && m.nodes[api_i].label_offset_y == .Some(10.0)
+    let buy_i = find_node_i(m, "Buy").unwrap_or(0)
+    assert m.nodes[buy_i].x == 60.0 && m.nodes[buy_i].y == 50.0
+    assert m.notes.len() == 1 && m.notes[0].text == "A note"
+    assert m.annotations.len() == 2 && m.annotations[0].number == 2
+    assert m.annotations_box_x == .Some(20.0) && m.annotations_box_y == .Some(10.0)
+    assert m.accelerators.len() == 1 && m.accelerators[0].name == "Cloud"
+    assert m.deaccelerators.len() == 1 && m.deaccelerators[0].name == "Slow"
+    assert scene.check(drawn_table("wardley-beta\ntitle Map\ncomponent A [0.3, 0.4] (build) (inertia)\ncomponent B [0.7, 0.6] (market)\ncomponent C [0.2, 0.8] (buy)\ncomponent D [0.8, 0.2] (outsource)\naccelerator \"Go\" [0.5, 0.5]\nnote \"hi\" [0.1, 0.1]\n")?).is_empty()
+}
+
+test "links read ports, labels, flow and dashes; later definitions win" {
+    let m = model_of("wardley-beta\ncomponent A [0.1, 0.1]\ncomponent B [0.6, 0.6]\nA -> B\nA +> B\nA +<> B\nA +< B\nA -.-> B\nA +'backup'> B\nA --> B ; side note\nA -> B+<>\n")?
+    assert m.links.len() == 8
+    assert m.links[7].flow == .Some("bidirectional")
+    assert m.links[0].flow is .None && !m.links[0].dashed && m.links[0].label is .None
+    assert m.links[1].flow == .Some("forward") && !m.links[1].dashed
+    assert m.links[2].flow == .Some("bidirectional")
+    assert m.links[3].flow == .Some("backward")
+    assert m.links[4].dashed && m.links[4].flow is .None
+    assert m.links[5].flow == .Some("forward") && m.links[5].label == .Some("backup")
+    assert m.links[6].label == .Some("side note") && !m.links[6].dashed
+    let dup = model_of("wardley-beta\ncomponent X [0.2, 0.2]\ncomponent X [0.5, 0.2]\n")?
+    assert dup.nodes.len() == 1 && dup.nodes[0].x == 20.0 && dup.nodes[0].y == 50.0
+}
+
+test "pipelines, evolution trends and custom stages are built" {
+    let m = model_of("wardley-beta\ncomponent Database [0.4, 0.6]\npipeline Database {\n component \"SQL\" [0.3]\n component \"NoSQL\" [0.7] label [-10, 5]\n}\nevolve Database 0.85\nevolve Database 0.9\n")?
+    let parent_i = find_node_i(m, "Database").unwrap_or(0)
+    assert m.nodes[parent_i].is_pipeline_parent
+    let sql_i = find_node_i(m, "Database_SQL").unwrap_or(0)
+    assert m.nodes[sql_i].in_pipeline && m.nodes[sql_i].label == "SQL"
+    assert m.nodes[sql_i].y == m.nodes[parent_i].y && m.nodes[sql_i].x == 30.0
+    assert m.pipelines.len() == 1 && m.pipelines[0].component_ids.len() == 2
+    assert m.trends.len() == 1 && m.trends[0].target_x == 90.0
+    let stages = model_of("wardley-beta\nevolution A -> B -> C\n")?
+    assert stages.boundaries.len() == 0
+    let partial = model_of("wardley-beta\nevolution A@0.2 -> B -> C\n")?
+    assert partial.boundaries.len() == 0
+}
+
+test "drawing includes nodes, links, pipelines, trends, notes and annotations" {
+    let text = "wardley-beta\ntitle Shop\naccTitle: Accessible\ncomponent A [0.2, 0.2] (build)\ncomponent B [0.7, 0.7] (market)\ncomponent C [0.5, 0.4] (inertia)\npipeline A {\n component Part [0.3]\n component Part B [0.7]\n}\nA -> B\nB +> C\nA -.-> C\nevolve C 0.8\nnote \"Remember this\" [0.2, 0.8]\nannotations [0.05, 0.1]\nannotation 1,[0.4, 0.5] \"Mark\"\naccelerator \"Fast\" [0.6, 0.2]\ndeaccelerator \"Slow\" [0.3, 0.6]\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 3
+    assert count_class(s, "wardley-pipeline") == 1
+    assert count_class(s, "wardley-trend") == 1
+    assert count_class(s, "wardley-note") == 1
+    assert find_text(s, "Remember this") && find_text(s, "1") && find_text(s, "1. Mark")
+    assert find_text(s, "Fast") && find_text(s, "Slow")
+    assert find_text(s, "Shop")
+    assert scene.to_svg(s).contains("aria-roledescription=\"wardley\"")
+    let grid = drawn_table("---\nconfig:\n  wardley-beta:\n    showGrid: true\n    width: 800\n    height: 500\n---\nwardley-beta\ncomponent A [0.3, 0.4]\n")?
+    let plain = drawn_table("---\nconfig:\n  wardley-beta:\n    width: 800\n    height: 500\n---\nwardley-beta\ncomponent A [0.3, 0.4]\n")?
+    assert scene.to_svg(grid).len() > scene.to_svg(plain).len()
+    assert scene.check(grid).is_empty()
+}
+
+test "max_width and size settings shrink the map" {
+    let text = corpus_inputs()[18].clone()
+    let loose = drawn_table(text)?
+    let narrow = drawn_table(text, scene.Options { max_width: .Some(400.0) })?
+    assert narrow.width <= 400.0
+    assert narrow.width < loose.width
+    assert scene.check(narrow).is_empty()
+    let small = drawn_table("wardley-beta\nsize [300, 300]\ncomponent A [0.4, 0.5]\n")?
+    let big = drawn_table("wardley-beta\nsize [1200, 700]\ncomponent A [0.4, 0.5]\n")?
+    assert small.width < big.width && small.height < big.height
+}
+
+test "labels use styled text safely and emoji fit" {
+    let text = "wardley-beta\ntitle <b>Map</b> 🚀\ncomponent <script>alert(1)</script> 🚀 [0.4, 0.5]\nnote \"<script>x</script> 🚀\" [0.2, 0.2]\n"
+    let s = drawn_table(text)?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<script") && !svg.contains("<b>")
+    assert svg.contains("🚀") && svg.contains("Map")
+    assert scene.check(s).is_empty()
+}
+
+test "missing references and bad values fail with clear lines" {
+    assert_syntax_err("wardley-beta\ncomponent A [0.5, 0.5]\nA -> Missing\n", 3)
+    assert_syntax_err("wardley-beta\ncomponent A [0.5, 0.5]\nMissing -> A\n", 3)
+    assert_syntax_err("wardley-beta\ncomponent A [0.5, 0.5]\nevolve Missing 0.8\n", 3)
+    assert_syntax_err("wardley-beta\npipeline Missing {\n component X [0.4]\n}\n", 2)
+    assert_syntax_err("wardley-beta\ncomponent A [150, 0.5]\n", 2)
+    assert_syntax_err("wardley-beta\ncomponent A [NaN, 0.5]\n", 2)
+    assert_syntax_err("wardley-beta\ncomponent A [1e308, 0.5]\n", 2)
+    assert_syntax_err("wardley-beta\nsize [1e308, 400]\n", 2)
+    assert_syntax_err("wardley-beta\ncomponent A [0.5, 0.5] (unknown)\n", 2)
+    assert_syntax_err("wardley-beta\npipeline A {\n component B [0.4]\n", 2)
+    assert_syntax_err("not-wardley\n", 1)
+}
+
+test "random valid wardley maps draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let names = ["API", "Database", "Cache", "Web App", "Mobile App", "Queue", "Auth"]
+    let strategies = ["", " (build)", " (buy)", " (outsource)", " (market)"]
+    let rounds: u64 = 8
+    let iter: u64 = 0
+    while iter < rounds {
+        let text = "wardley-beta\n"
+        if random.pick(2) == 0 { text.push("title Map ${seed % 89} ${iter}\n") }
+        if random.pick(5) == 0 { text.push("size [800, 500]\n") }
+        let n = random.pick(4) + 2
+        let xs: [f64; 4] = [0.1, 0.35, 0.7, 0.95]
+        let ys: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9]
+        let added: Vec<str> = []
+        for i in 0..n {
+            let cx = random.pick(xs.len())
+            let nm = names[i]
+            added.push(nm.clone())
+            let kind = if i == 0 && random.pick(2) == 0 { "anchor" } else { "component" }
+            let vis = ys[i]
+            let evo = xs[cx]
+            if kind == "anchor" {
+                text.push("anchor ${nm} [${vis}, ${evo}]\n")
+            } else {
+                let st = strategies[random.pick(strategies.len())]
+                let inert = if random.pick(4) == 0 { " (inertia)" } else { "" }
+                text.push("component ${nm} [${vis}, ${evo}]${st}${inert}\n")
+            }
+        }
+        let used_n = n
+        if used_n >= 3 {
+            let nlinks = random.pick(4) + 1
+            for _ in 0..nlinks {
+                let a = random.pick(used_n)
+                let b = random.pick(used_n)
+                if a == b { continue }
+                let arrows = ["->", "+>", "+<>", "+<", "-.->", "+'lbl'>"]
+                let arrow = arrows[random.pick(arrows.len())]
+                text.push("${added[a]} ${arrow} ${added[b]}\n")
+            }
+            if random.pick(3) == 0 {
+                text.push("evolve ${added[random.pick(used_n)]} 0.9\n")
+            }
+            if random.pick(4) == 0 {
+                let p = random.pick(used_n)
+                text.push("pipeline ${added[p]} {\n component \"Part A\" [0.2]\n component \"Part B\" [0.8]\n}\n")
+            }
+            if random.pick(3) == 0 {
+                text.push("note \"A note ${random.pick(99)}\" [0.2, 0.3]\n")
+                text.push("annotation 1,[0.5, 0.5] \"Look here\"\n")
+            }
+            if random.pick(4) == 0 {
+                text.push("accelerator \"Up\" [0.3, 0.2]\ndeaccelerator \"Down\" [0.7, 0.8]\n")
+            }
+        }
+        let opts = if random.pick(3) == 0 { scene.Options { max_width: .Some(360.0 + random.pick(450).to_f64()) } } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            e => { dbg("random wardley failed: ${e.message()} for $text"); assert false; scene.Scene { kind: "wardley", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("wardley fault: ${faults[0]} for $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "mutated wardley text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_inputs()
+    let fragments = ["\n", "[", "]", "(", ")", "(inertia)", "->", "-->", "+>", "+<>", "+'x'>", "pipeline X {\n", "}\n", "annotation 1,", "title ", "%% x\n", "\"", ";", "1e308", "NaN", "🚀", "size [", "component "]
+    let rounds: u64 = 25
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(8)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}
+
+test "wide characters next to an arrow do not trap" {
+    for line in ["A -\u{1F600} B", "A ->\u{394}", "A +\u{1F600}", "A +'x'\u{1F600} B", "A +'x'<\u{394}"] {
+        let s = drawn_table("wardley-beta\ncomponent A [0.5, 0.5]\n$line") catch { scene.Error.Syntax { .. } => continue, _ => ? }
+        assert scene.check(s).is_empty()
+    }
+}

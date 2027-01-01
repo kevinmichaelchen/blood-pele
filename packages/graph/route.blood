@@ -1,0 +1,1626 @@
+namespace graph
+
+@derive(Copy, Eq)
+priv enum Side { Top, Bottom, Left, Right }
+
+@derive(Copy, Eq)
+priv enum EdgeKind { SelfLoop, Container, Layout, Plain }
+
+@derive(Copy)
+priv struct SideVals { x: f64, y: f64 }
+
+@derive(Copy)
+priv struct PortEnt {
+    shape_kind: u8
+    shape_idx: u32
+    side: Side
+    other: f64
+    edge: u32
+    end: u8
+}
+
+priv fn side_rank(s: Side) -> u8 {
+    match s {
+        .Top => 0,
+        .Bottom => 1,
+        .Left => 2,
+        .Right => 3,
+    }
+}
+
+priv fn side_normal(s: Side) -> SideVals {
+    match s {
+        .Top => SideVals { x: 0.0, y: -1.0 },
+        .Bottom => SideVals { x: 0.0, y: 1.0 },
+        .Left => SideVals { x: -1.0, y: 0.0 },
+        .Right => SideVals { x: 1.0, y: 0.0 },
+    }
+}
+
+priv fn side_opposite(s: Side) -> Side {
+    match s {
+        .Top => .Bottom,
+        .Bottom => .Top,
+        .Left => .Right,
+        .Right => .Left,
+    }
+}
+
+priv fn side_point(r: Rect, s: Side, q: f64) -> Point {
+    match s {
+        .Top => Point { x: fmin(fmax(q, r.x), r.x + r.w), y: r.y },
+        .Bottom => Point { x: fmin(fmax(q, r.x), r.x + r.w), y: r.y + r.h },
+        .Left => Point { x: r.x, y: fmin(fmax(q, r.y), r.y + r.h) },
+        .Right => Point { x: r.x + r.w, y: fmin(fmax(q, r.y), r.y + r.h) },
+    }
+}
+
+priv fn primary_side(dir: Direction, rank_increasing: bool) -> Side {
+    let inc: Side = match dir {
+        .Down => .Bottom,
+        .Up => .Top,
+        .Right => .Right,
+        .Left => .Left,
+    }
+    if rank_increasing { inc } else { side_opposite(inc) }
+}
+
+priv fn rank_forward_increasing(dir: Direction) -> bool {
+    match dir {
+        .Down | .Right => true,
+        .Up | .Left => false,
+    }
+}
+
+priv fn ep_rect(ep: Endpoint, node_rects: [Rect], cluster_rects: [Rect]) -> Rect {
+    match ep {
+        .Node(i) => node_rects[i.to_u64()],
+        .Cluster(c) => cluster_rects[c.to_u64()],
+    }
+}
+
+priv fn endpoint_in_cluster(
+    ep: Endpoint,
+    c: u32,
+    root: u32,
+    node_parent: [u32],
+    cluster_parent: [u32],
+) -> bool {
+    match ep {
+        .Node(i) => {
+            if node_parent[i.to_u64()] == c { return true }
+            let cur = node_parent[i.to_u64()]
+            let steps: u64 = 0
+            while cur != root && steps <= node_parent.len() + cluster_parent.len() {
+                if cur == c { return true }
+                cur = cluster_parent[cur.to_u64()]
+            }
+            false
+        }
+        .Cluster(j) => {
+            if j == c { return true }
+            let cur = j
+            let steps: u64 = 0
+            while cur != root && steps <= cluster_parent.len() + 1 {
+                if cur == c { return true }
+                cur = cluster_parent[cur.to_u64()]
+            }
+            false
+        }
+    }
+}
+
+priv fn nearest_side(container: Rect, inner: Rect) -> Side {
+    let dl = inner.x - container.x
+    let dr = container.x + container.w - (inner.x + inner.w)
+    let dt = inner.y - container.y
+    let db = container.y + container.h - (inner.y + inner.h)
+    // Prefer the nearest side with a visible gap; fall back to the widest side.
+    let sides = [Side.Left, Side.Right, Side.Top, Side.Bottom]
+    let gaps = [dl, dr, dt, db]
+    let best: Side = .Left
+    let bv: f64 = 1.0e18
+    let found = false
+    for k in 0..4 {
+        let g = gaps[k]
+        if g >= 1.0 && g < bv {
+            best = sides[k]
+            bv = g
+            found = true
+        }
+    }
+    if !found {
+        let bv2: f64 = -1.0e18
+        for k in 0..4 {
+            if gaps[k] > bv2 {
+                bv2 = gaps[k]
+                best = sides[k]
+            }
+        }
+    }
+    best
+}
+
+priv fn range_overlap(a0: f64, a1: f64, b0: f64, b1: f64) -> bool {
+    a0 < b1 && b0 < a1
+}
+
+priv fn self_clearance(r: Rect, side: Side, self_kind: u8, self_idx: u32, node_rects: [Rect]) -> f64 {
+    let best: f64 = 1.0e9
+    for i in 0..node_rects.len() {
+        if self_kind == 0 && i.to_u32() == self_idx { continue }
+        let q = node_rects[i]
+        match side {
+            .Right => {
+                if range_overlap(r.y, r.y + r.h, q.y, q.y + q.h) && q.x >= r.x + r.w - 1.0e-6 {
+                    let d = q.x - (r.x + r.w)
+                    if d < best { best = d }
+                }
+            }
+            .Left => {
+                if range_overlap(r.y, r.y + r.h, q.y, q.y + q.h) && q.x + q.w <= r.x + 1.0e-6 {
+                    let d = r.x - (q.x + q.w)
+                    if d < best { best = d }
+                }
+            }
+            .Bottom => {
+                if range_overlap(r.x, r.x + r.w, q.x, q.x + q.w) && q.y >= r.y + r.h - 1.0e-6 {
+                    let d = q.y - (r.y + r.h)
+                    if d < best { best = d }
+                }
+            }
+            .Top => {
+                if range_overlap(r.x, r.x + r.w, q.x, q.x + q.w) && q.y + q.h <= r.y + 1.0e-6 {
+                    let d = r.y - (q.y + q.h)
+                    if d < best { best = d }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn choose_self_side(r: Rect, self_kind: u8, self_idx: u32, node_rects: [Rect]) -> Side {
+    let cr = self_clearance(r, .Right, self_kind, self_idx, node_rects)
+    let cb = self_clearance(r, .Bottom, self_kind, self_idx, node_rects)
+    let ct = self_clearance(r, .Top, self_kind, self_idx, node_rects)
+    let cl = self_clearance(r, .Left, self_kind, self_idx, node_rects)
+    let best: Side = .Right
+    let bv = cr
+    if cb > bv + 1.0e-9 { best = .Bottom; bv = cb }
+    if ct > bv + 1.0e-9 { best = .Top; bv = ct }
+    if cl > bv + 1.0e-9 { best = .Left }
+    best
+}
+
+priv fn port_less(a: PortEnt, b: PortEnt) -> bool {
+    if a.shape_kind != b.shape_kind { return a.shape_kind < b.shape_kind }
+    if a.shape_idx != b.shape_idx { return a.shape_idx < b.shape_idx }
+    let sa = side_rank(a.side)
+    let sb = side_rank(b.side)
+    if sa != sb { return sa < sb }
+    if a.other != b.other { return a.other < b.other }
+    if a.edge != b.edge { return a.edge < b.edge }
+    a.end < b.end
+}
+
+priv fn sort_ports(move entries: Vec<PortEnt>) -> Vec<PortEnt> {
+    let n = entries.len()
+    if n <= 1 { return move entries }
+    let a = entries
+    let b: Vec<PortEnt> = []
+    for _ in 0..n {
+        b.push(PortEnt { shape_kind: 0, shape_idx: 0, side: .Top, other: 0.0, edge: 0, end: 0 })
+    }
+    let width: u64 = 1
+    while width < n {
+        let i: u64 = 0
+        while i < n {
+            let mid = umin(i + width, n)
+            let hi = umin(i + 2 * width, n)
+            let l = i
+            let r = mid
+            let k = i
+            while k < hi {
+                let take_left = if l >= mid { false } else if r >= hi { true } else {
+                    !port_less(a[r], a[l])
+                }
+                if take_left {
+                    b[k] = a[l]
+                    l += 1
+                } else {
+                    b[k] = a[r]
+                    r += 1
+                }
+                k += 1
+            }
+            i += 2 * width
+        }
+        std.mem.swap(mut a, mut b)
+        width *= 2
+    }
+    return move a
+}
+
+priv fn port_same_group(a: PortEnt, b: PortEnt) -> bool {
+    a.shape_kind == b.shape_kind && a.shape_idx == b.shape_idx && a.side == b.side
+}
+
+// ---------- geometry and obstacle avoidance ----------
+
+priv fn rect_inset(r: Rect, by: f64) -> Rect {
+    Rect { x: r.x + by, y: r.y + by, w: r.w - 2.0 * by, h: r.h - 2.0 * by }
+}
+
+priv fn rect_grow(r: Rect, by: f64) -> Rect {
+    Rect { x: r.x - by, y: r.y - by, w: r.w + 2.0 * by, h: r.h + 2.0 * by }
+}
+
+priv fn seg_hits_rect(a: Point, b: Point, r: Rect) -> bool {
+    if r.w <= 0.0 || r.h <= 0.0 { return false }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let tmin: f64 = 0.0
+    let tmax: f64 = 1.0
+    if std.f64.abs(dx) < 1.0e-12 {
+        if a.x <= r.x || a.x >= r.x + r.w { return false }
+    } else {
+        let t1 = (r.x - a.x) / dx
+        let t2 = (r.x + r.w - a.x) / dx
+        let lo = fmin(t1, t2)
+        let hi = fmax(t1, t2)
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return false }
+    }
+    if std.f64.abs(dy) < 1.0e-12 {
+        if a.y <= r.y || a.y >= r.y + r.h { return false }
+    } else {
+        let t1 = (r.y - a.y) / dy
+        let t2 = (r.y + r.h - a.y) / dy
+        let lo = fmin(t1, t2)
+        let hi = fmax(t1, t2)
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return false }
+    }
+    tmin < tmax - 1.0e-9
+}
+
+priv fn seg_clear(a: Point, b: Point, nodes: [Rect]) -> bool {
+    if std.f64.abs(a.x - b.x) < 1.0e-9 && std.f64.abs(a.y - b.y) < 1.0e-9 { return true }
+    for i in 0..nodes.len() {
+        let r = rect_inset(nodes[i], 0.0005)
+        if seg_hits_rect(a, b, r) { return false }
+    }
+    true
+}
+
+priv fn pt_dist(a: Point, b: Point) -> f64 {
+    std.f64.hypot(a.x - b.x, a.y - b.y)
+}
+
+priv fn dot_xy(ax: f64, ay: f64, bx: f64, by: f64) -> f64 { ax * bx + ay * by }
+
+priv fn path_ok(pts: [Point], start_dir: SideVals, end_dir: SideVals, nodes: [Rect]) -> bool {
+    if pts.len() < 2 { return false }
+    let last = pts.len() - 1
+    let fx = pts[1].x - pts[0].x
+    let fy = pts[1].y - pts[0].y
+    if std.f64.hypot(fx, fy) < 1.0e-7 { return false }
+    if dot_xy(fx, fy, start_dir.x, start_dir.y) <= 1.0e-7 { return false }
+    let ex = pts[last].x - pts[last - 1].x
+    let ey = pts[last].y - pts[last - 1].y
+    if std.f64.hypot(ex, ey) < 1.0e-7 { return false }
+    if dot_xy(ex, ey, end_dir.x, end_dir.y) <= 1.0e-7 { return false }
+    for i in 0..last {
+        if !seg_clear(pts[i], pts[i + 1], nodes) { return false }
+    }
+    true
+}
+
+priv fn simplify_points(pts: [Point]) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for i in 0..pts.len() {
+        let p = pts[i]
+        if out.len() == 0 || pt_dist(out[out.len() - 1], p) > 1.0e-7 {
+            out.push(p)
+        }
+    }
+    if out.len() <= 2 { return out }
+    let res: Vec<Point> = []
+    for i in 0..out.len() {
+        res.push(out[i])
+        while res.len() >= 3 {
+            let n = res.len()
+            let a = res[n - 3]
+            let b = res[n - 2]
+            let c = res[n - 1]
+            let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+            let d = dot_xy(b.x - a.x, b.y - a.y, c.x - b.x, c.y - b.y)
+            if std.f64.abs(cross) <= 1.0e-6 && d >= -1.0e-9 {
+                let _ = res.try_remove(n - 2)
+            } else {
+                break
+            }
+        }
+    }
+    res
+}
+
+priv fn make_point(vertical: bool, cross: f64, primary: f64) -> Point {
+    if vertical { Point { x: cross, y: primary } } else { Point { x: primary, y: cross } }
+}
+
+priv fn point_inside_rect(p: Point, r: Rect) -> bool {
+    p.x > r.x + 1.0e-9 && p.x < r.x + r.w - 1.0e-9 && p.y > r.y + 1.0e-9 && p.y < r.y + r.h - 1.0e-9
+}
+
+priv fn sort_f64(move v: Vec<f64>) -> Vec<f64> {
+    let n = v.len()
+    if n <= 1 { return move v }
+    let a = v
+    let b: Vec<f64> = Vec.filled(n, 0.0)
+    let width: u64 = 1
+    while width < n {
+        let i: u64 = 0
+        while i < n {
+            let mid = umin(i + width, n)
+            let hi = umin(i + 2 * width, n)
+            let l = i
+            let r = mid
+            let k = i
+            while k < hi {
+                let take_left = if l >= mid { false } else if r >= hi { true } else { a[l] <= a[r] }
+                if take_left { b[k] = a[l]; l += 1 } else { b[k] = a[r]; r += 1 }
+                k += 1
+            }
+            i += 2 * width
+        }
+        std.mem.swap(mut a, mut b)
+        width *= 2
+    }
+    return move a
+}
+
+priv fn unique_f64(move v: Vec<f64>) -> Vec<f64> {
+    let sorted = sort_f64(move v)
+    let out: Vec<f64> = []
+    for i in 0..sorted.len() {
+        if out.len() == 0 || sorted[i] - out[out.len() - 1] > 1.0e-6 {
+            out.push(sorted[i])
+        }
+    }
+    out
+}
+
+priv fn index_of_f64(xs: [f64], x: f64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = xs.len()
+    let found: u64 = 0
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid] < x - 1.0e-6 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    found = lo
+    if found >= xs.len() { return xs.len() - 1 }
+    found
+}
+
+priv fn lower_bound_f64(xs: [f64], x: f64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid] < x - 1.0e-6 { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn upper_bound_f64(xs: [f64], x: f64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid] <= x + 1.0e-6 { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn bfs_grid(
+    ax: f64, ay: f64, bx: f64, by: f64,
+    obs: Vec<Rect>,
+    nx: u64, ny: u64,
+    xs: [f64], ys: [f64],
+    vblock: [u8], hblock: [u8], veblock: [u8],
+) -> Vec<Point> {
+    let out: Vec<Point> = []
+    let nstates = nx * ny
+    if nx == 0 || ny == 0 || nstates == 0 { return out }
+    if nstates > 600_000 { return out }
+    let six = index_of_f64(xs, ax)
+    let siy = index_of_f64(ys, ay)
+    let gix = index_of_f64(xs, bx)
+    let giy = index_of_f64(ys, by)
+    let s = six * ny + siy
+    let g = gix * ny + giy
+    if vblock[s] != 0 || vblock[g] != 0 { return out }
+    if s == g {
+        out.push(Point { x: xs[six], y: ys[siy] })
+        return out
+    }
+    let prev: Vec<u32> = Vec.filled(nstates, NO_U32)
+    let queue: Vec<u32> = []
+    let head: u64 = 0
+    queue.push(s.to_u32())
+    prev[s] = s.to_u32()
+    let hn = ny - 1
+    let hx = nx - 1
+    while head < queue.len() {
+        let cur = queue[head].to_u64()
+        head += 1
+        if cur == g { break }
+        let ix = cur / ny
+        let iy = cur % ny
+        // Up / Down / Left / Right in fixed deterministic order.
+        if iy > 0 {
+            let ni = cur - 1
+            if prev[ni] == NO_U32 && vblock[ni] == 0 && veblock[ix * hn + (iy - 1)] == 0 {
+                prev[ni] = cur.to_u32()
+                queue.push(ni.to_u32())
+            }
+        }
+        if iy < ny - 1 {
+            let ni = cur + 1
+            if prev[ni] == NO_U32 && vblock[ni] == 0 && veblock[ix * hn + iy] == 0 {
+                prev[ni] = cur.to_u32()
+                queue.push(ni.to_u32())
+            }
+        }
+        if ix > 0 {
+            let ni = cur - ny
+            if prev[ni] == NO_U32 && vblock[ni] == 0 && hblock[(ix - 1) * ny + iy] == 0 {
+                prev[ni] = cur.to_u32()
+                queue.push(ni.to_u32())
+            }
+        }
+        if ix < hx {
+            let ni = cur + ny
+            if prev[ni] == NO_U32 && vblock[ni] == 0 && hblock[ix * ny + iy] == 0 {
+                prev[ni] = cur.to_u32()
+                queue.push(ni.to_u32())
+            }
+        }
+    }
+    if prev[g] == NO_U32 { return out }
+    let rev: Vec<u32> = []
+    let cur = g
+    let guard: u64 = 0
+    while guard <= nstates {
+        rev.push(cur.to_u32())
+        if cur == s { break }
+        cur = prev[cur].to_u64()
+        guard += 1
+    }
+    rev.reverse()
+    for i in 0..rev.len() {
+        let st = rev[i].to_u64()
+        let ix = st / ny
+        let iy = st % ny
+        out.push(Point { x: xs[ix], y: ys[iy] })
+    }
+    let _unused = obs
+    out
+}
+
+priv fn astar_grid_axes(
+    a0: Point,
+    b0: Point,
+    obs_raw: [Rect],
+    c: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let xs_v: Vec<f64> = []
+    let ys_v: Vec<f64> = []
+    xs_v.push(a0.x)
+    xs_v.push(b0.x)
+    ys_v.push(a0.y)
+    ys_v.push(b0.y)
+    for i in 0..obs_raw.len() {
+        let r = obs_raw[i]
+        xs_v.push(r.x)
+        xs_v.push(r.x + r.w)
+        ys_v.push(r.y)
+        ys_v.push(r.y + r.h)
+    }
+    if obs_raw.len() > 0 {
+        let mnx: f64 = 1.0e12
+        let mxx: f64 = -1.0e12
+        let mny: f64 = 1.0e12
+        let mxy: f64 = -1.0e12
+        for i in 0..obs_raw.len() {
+            let r = obs_raw[i]
+            if r.x < mnx { mnx = r.x }
+            if r.x + r.w > mxx { mxx = r.x + r.w }
+            if r.y < mny { mny = r.y }
+            if r.y + r.h > mxy { mxy = r.y + r.h }
+        }
+        xs_v.push(mnx - c - 1.0)
+        xs_v.push(mxx + c + 1.0)
+        ys_v.push(mny - c - 1.0)
+        ys_v.push(mxy + c + 1.0)
+    }
+    (unique_f64(move xs_v), unique_f64(move ys_v))
+}
+
+priv fn astar_mark_blocks(
+    obs_raw: [Rect],
+    xs: [f64],
+    ys: [f64],
+    nx: u64,
+    ny: u64,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let nstates = nx * ny
+    let vblock: Vec<u8> = Vec.filled(nstates, 0u8)
+    let hcount = if nx > 0 { (nx - 1) * ny } else { 0 }
+    let vecount = if ny > 0 { nx * (ny - 1) } else { 0 }
+    let hblock: Vec<u8> = Vec.filled(hcount, 0u8)
+    let veblock: Vec<u8> = Vec.filled(vecount, 0u8)
+    for oi in 0..obs_raw.len() {
+        let r = obs_raw[oi]
+        let x0 = upper_bound_f64(xs, r.x)
+        let x1 = lower_bound_f64(xs, r.x + r.w)
+        let y0 = upper_bound_f64(ys, r.y)
+        let y1 = lower_bound_f64(ys, r.y + r.h)
+        if x0 < x1 && y0 < y1 {
+            let ix = x0
+            while ix < x1 {
+                let iy = y0
+                while iy < y1 {
+                    vblock[ix * ny + iy] = 1
+                    iy += 1
+                }
+                ix += 1
+            }
+        }
+        let ly0 = upper_bound_f64(ys, r.y)
+        let ly1 = lower_bound_f64(ys, r.y + r.h)
+        let lx0 = lower_bound_f64(xs, r.x)
+        let lx1 = upper_bound_f64(xs, r.x + r.w)
+        if lx0 < lx1 && lx1 <= nx {
+            let ix = lx0
+            while ix + 1 < nx && ix < lx1 {
+                let iy = ly0
+                while iy < ly1 {
+                    hblock[ix * ny + iy] = 1
+                    iy += 1
+                }
+                ix += 1
+            }
+        }
+        let vx0 = upper_bound_f64(xs, r.x)
+        let vx1 = lower_bound_f64(xs, r.x + r.w)
+        let vy0 = lower_bound_f64(ys, r.y)
+        let vy1 = upper_bound_f64(ys, r.y + r.h)
+        if vy0 < vy1 && vy1 <= ny {
+            let iy = vy0
+            while iy + 1 < ny && iy < vy1 {
+                let ix = vx0
+                while ix < vx1 {
+                    veblock[ix * (ny - 1) + iy] = 1
+                    ix += 1
+                }
+                iy += 1
+            }
+        }
+    }
+    (vblock, hblock, veblock)
+}
+
+priv fn astar_route(
+    start: Point, start_dir: SideVals,
+    end: Point, end_dir: SideVals,
+    nodes: [Rect], clearance: f64, mut search: u64,
+) -> Vec<Point> {
+    let c = clearance
+    // Find stubs just outside the source and target clearance boxes.
+    let tvals: Vec<f64> = []
+    tvals.push(c + 0.25)
+    tvals.push(c + 0.6)
+    tvals.push(c + 1.2)
+    tvals.push(c + 2.5)
+    tvals.push(c + 5.0)
+    let a0 = Point { x: start.x + start_dir.x * (c + 0.25), y: start.y + start_dir.y * (c + 0.25) }
+    let b0 = Point { x: end.x - end_dir.x * (c + 0.25), y: end.y - end_dir.y * (c + 0.25) }
+    let found_stub = for ti in 0..tvals.len() {
+        let t = tvals[ti]
+        let a = Point { x: start.x + start_dir.x * t, y: start.y + start_dir.y * t }
+        let b = Point { x: end.x - end_dir.x * t, y: end.y - end_dir.y * t }
+        let a_ok = !seg_is_inside_any(a, nodes, c) && seg_clear(start, a, nodes)
+        let b_ok = !seg_is_inside_any(b, nodes, c) && seg_clear(b, end, nodes)
+        if a_ok && b_ok {
+            a0 = a
+            b0 = b
+            break true
+        }
+    } else { false }
+    if !found_stub {
+        if c > 0.02 { return astar_route(start, start_dir, end, end_dir, nodes, c / 4.0, mut search) }
+        return Vec.new<Point>()
+    }
+    let margins: Vec<f64> = []
+    margins.push(60.0)
+    margins.push(300.0)
+    margins.push(1000000000.0)
+    for mi in 0..margins.len() {
+        let margin = margins[mi]
+        let minx = fmin(fmin(a0.x, b0.x), fmin(start.x, end.x)) - margin
+        let maxx = fmax(fmax(a0.x, b0.x), fmax(start.x, end.x)) + margin
+        let miny = fmin(fmin(a0.y, b0.y), fmin(start.y, end.y)) - margin
+        let maxy = fmax(fmax(a0.y, b0.y), fmax(start.y, end.y)) + margin
+        let obs_raw: Vec<Rect> = []
+        for i in 0..nodes.len() {
+            let nr = nodes[i]
+            if nr.x + nr.w >= minx && nr.x <= maxx && nr.y + nr.h >= miny && nr.y <= maxy {
+                obs_raw.push(rect_grow(nr, c))
+            }
+        }
+        let (xs, ys) = astar_grid_axes(a0, b0, obs_raw, c)
+        let nx = xs.len()
+        let ny = ys.len()
+        if nx == 0 || ny == 0 { continue }
+        let nstates = nx * ny
+        if nstates > 600_000 || !spend(mut search, nstates) { continue }
+        let (vblock, hblock, veblock) = astar_mark_blocks(obs_raw, xs, ys, nx, ny)
+        let path = bfs_grid(a0.x, a0.y, b0.x, b0.y, obs_raw, nx, ny, xs, ys, vblock, hblock, veblock)
+        if path.len() > 0 {
+            let full: Vec<Point> = []
+            full.push(start)
+            for k in 1..path.len() - 1 { full.push(path[k]) }
+            full.push(end)
+            let simp = simplify_points(full)
+            if path_ok(simp, start_dir, end_dir, nodes) {
+                return simp
+            }
+            // Try taking all grid points (including A and B) with stubs.
+            let full2: Vec<Point> = []
+            full2.push(start)
+            for k in 0..path.len() { full2.push(path[k]) }
+            full2.push(end)
+            let simp2 = simplify_points(full2)
+            if path_ok(simp2, start_dir, end_dir, nodes) {
+                return simp2
+            }
+        }
+    }
+    Vec.new<Point>()
+}
+
+priv fn seg_is_inside_any(p: Point, nodes: [Rect], clearance: f64) -> bool {
+    for i in 0..nodes.len() {
+        let r = rect_grow(nodes[i], clearance)
+        if point_inside_rect(p, r) { return true }
+    }
+    false
+}
+
+/// Work units for finding ways round boxes, shared by all edges of a drawing. When they run out,
+/// the remaining edges are drawn straight, so a hostile graph cannot stall the renderer.
+priv const SEARCH_WORK: u64 = 40_000_000
+
+priv fn spend(mut left: u64, cost: u64) -> bool {
+    if left < cost { left = 0; return false }
+    left -= cost
+    true
+}
+
+priv fn route_near(
+    start: Point, start_dir: SideVals,
+    end: Point, end_dir: SideVals,
+    nodes: [Rect], clearance: f64, stub_len: f64, mut search: u64, strict: bool,
+) -> Vec<Point> {
+    let d_tot = pt_dist(start, end)
+    if d_tot < 1.0e-7 { return Vec.new<Point>() }
+    if !spend(mut search, 8 * nodes.len()) { return if strict { Vec.new<Point>() } else { [start, end] } }
+    let ts: Vec<f64> = []
+    let base_stub = fmin(stub_len, d_tot * 0.42)
+    ts.push(base_stub)
+    ts.push(base_stub * 0.5)
+    ts.push(base_stub * 0.25)
+    ts.push(0.25)
+    for ti in 0..ts.len() {
+        let t = ts[ti]
+        if t <= 1.0e-6 { continue }
+        let a = Point { x: start.x + start_dir.x * t, y: start.y + start_dir.y * t }
+        let b = Point { x: end.x - end_dir.x * t, y: end.y - end_dir.y * t }
+        if !seg_clear(start, a, nodes) || !seg_clear(b, end, nodes) { continue }
+        let straight: Vec<Point> = []
+        straight.push(start); straight.push(a); straight.push(b); straight.push(end)
+        let simp0 = simplify_points(straight)
+        if path_ok(simp0, start_dir, end_dir, nodes) { return simp0 }
+        let cc1 = Point { x: b.x, y: a.y }
+        let q1: Vec<Point> = []
+        q1.push(start); q1.push(a); q1.push(cc1); q1.push(b); q1.push(end)
+        if path_ok(q1, start_dir, end_dir, nodes) { return simplify_points(q1) }
+        let cc2 = Point { x: a.x, y: b.y }
+        let q2: Vec<Point> = []
+        q2.push(start); q2.push(a); q2.push(cc2); q2.push(b); q2.push(end)
+        if path_ok(q2, start_dir, end_dir, nodes) { return simplify_points(q2) }
+        let ast = astar_route(a, start_dir, b, end_dir, nodes, clearance, mut search)
+        if ast.len() >= 2 {
+            let q3: Vec<Point> = []
+            q3.push(start)
+            for k in 0..ast.len() { q3.push(ast[k]) }
+            q3.push(end)
+            let simp3 = simplify_points(q3)
+            if path_ok(simp3, start_dir, end_dir, nodes) { return simp3 }
+        }
+    }
+    if strict { return Vec.new<Point>() }
+    // Fallback should be very rare; keep the best old-style search.
+    let straight: Vec<Point> = []
+    straight.push(start); straight.push(end)
+    if path_ok(straight, start_dir, end_dir, nodes) { return straight }
+    let ast2 = astar_route(start, start_dir, end, end_dir, nodes, clearance, mut search)
+    if ast2.len() >= 2 { return ast2 }
+    straight
+}
+
+/// Finds a way from `start` to `end`, keeping a visible distance from other boxes if it can.
+priv fn route_between(
+    start: Point, start_dir: SideVals,
+    end: Point, end_dir: SideVals,
+    nodes: [Rect], clearance: f64, stub_len: f64, mut search: u64,
+) -> Vec<Point> {
+    let roomy: Vec<Rect> = []
+    for r in nodes {
+        let grown = rect_grow(r, 7.0)
+        roomy.push(if point_inside_rect(start, grown) || point_inside_rect(end, grown) { r } else { grown })
+    }
+    let wide = route_near(start, start_dir, end, end_dir, roomy, clearance, stub_len, mut search, true)
+    if wide.len() >= 2 { return wide }
+    route_near(start, start_dir, end, end_dir, nodes, clearance, stub_len, mut search, false)
+}
+
+priv fn neg_normal(s: Side) -> SideVals {
+    let n = side_normal(s)
+    SideVals { x: -n.x, y: -n.y }
+}
+
+priv fn route_self_loop(
+    r: Rect,
+    side: Side,
+    q0: f64,
+    q1: f64,
+    nodes: [Rect],
+    clearance: f64,
+    stub_len: f64, mut search: u64,
+) -> Vec<Point> {
+    let p0 = side_point(r, side, q0)
+    let p1 = side_point(r, side, q1)
+    let sd = side_normal(side)
+    let ed = neg_normal(side)
+    let bulges: Vec<f64> = []
+    bulges.push(10.0); bulges.push(16.0); bulges.push(22.0); bulges.push(32.0)
+    bulges.push(48.0); bulges.push(72.0); bulges.push(110.0); bulges.push(160.0)
+    bulges.push(240.0); bulges.push(360.0); bulges.push(520.0)
+    for bi in 0..bulges.len() {
+        let b = bulges[bi]
+        let pts: Vec<Point> = []
+        pts.push(p0)
+        match side {
+            .Right => {
+                let x = r.x + r.w + b
+                pts.push(Point { x, y: p0.y })
+                pts.push(Point { x, y: p1.y })
+            }
+            .Left => {
+                let x = r.x - b
+                pts.push(Point { x, y: p0.y })
+                pts.push(Point { x, y: p1.y })
+            }
+            .Bottom => {
+                let y = r.y + r.h + b
+                pts.push(Point { x: p0.x, y })
+                pts.push(Point { x: p1.x, y })
+            }
+            .Top => {
+                let y = r.y - b
+                pts.push(Point { x: p0.x, y })
+                pts.push(Point { x: p1.x, y })
+            }
+        }
+        pts.push(p1)
+        let simp = simplify_points(pts)
+        if path_ok(simp, sd, ed, nodes) { return simp }
+    }
+    let gen = route_between(p0, sd, p1, ed, nodes, clearance, stub_len, mut search)
+    if gen.len() >= 2 { return gen }
+    let fallback: Vec<Point> = []
+    fallback.push(p0)
+    fallback.push(p1)
+    fallback
+}
+
+priv fn choose_border_cross(
+    block_local: Rect,
+    o: Point,
+    side: Side,
+    desired_local: f64,
+    nodes: [Rect],
+) -> f64 {
+    let bg = Rect { x: block_local.x + o.x, y: block_local.y + o.y, w: block_local.w, h: block_local.h }
+    let x_axis = match side { .Top | .Bottom => true, .Left | .Right => false }
+    let start = if x_axis { bg.x } else { bg.y }
+    let end = if x_axis { bg.x + bg.w } else { bg.y + bg.h }
+    let desired_g = desired_local + (if x_axis { o.x } else { o.y })
+    let blo: Vec<f64> = []
+    let bhi: Vec<f64> = []
+    for i in 0..nodes.len() {
+        let r = nodes[i]
+        let near = match side {
+            .Left => r.x <= bg.x + 0.75 && r.x + r.w >= bg.x - 0.75,
+            .Right => r.x <= bg.x + bg.w + 0.75 && r.x + r.w >= bg.x + bg.w - 0.75,
+            .Top => r.y <= bg.y + 0.75 && r.y + r.h >= bg.y - 0.75,
+            .Bottom => r.y <= bg.y + bg.h + 0.75 && r.y + r.h >= bg.y + bg.h - 0.75,
+        }
+        if near {
+            let lo = if x_axis { r.x } else { r.y }
+            let hi = if x_axis { r.x + r.w } else { r.y + r.h }
+            blo.push(lo - 0.4)
+            bhi.push(hi + 0.4)
+        }
+    }
+    let cands: Vec<f64> = []
+    let dclamp = fmin(fmax(desired_g, start + 0.3), end - 0.3)
+    cands.push(dclamp)
+    cands.push(start + 0.3)
+    cands.push(end - 0.3)
+    for i in 0..blo.len() {
+        cands.push(blo[i] - 0.3)
+        cands.push(bhi[i] + 0.3)
+    }
+    let best_g = dclamp
+    let best_d = 1.0e18
+    let found = false
+    for i in 0..cands.len() {
+        let c = cands[i]
+        if c < start + 0.25 || c > end - 0.25 { continue }
+        let ok = for j in 0..blo.len() {
+            if c > blo[j] + 0.25 && c < bhi[j] - 0.25 { break false }
+        } else { true }
+        if ok {
+            let d = std.f64.abs(c - desired_g)
+            if !found || d < best_d {
+                found = true
+                best_d = d
+                best_g = c
+            }
+        }
+    }
+    best_g - (if x_axis { o.x } else { o.y })
+}
+
+/// Adds the points of a line that passes through the vertices of `chain` from `first` on, up to
+/// just before the last one, where it arrives at `cross_end`.
+priv fn walk_ranks(L: LevelResult, chain: [u32], first: u64, cross_start: f64, cross_end: f64, mdir: f64, stub: f64, mut out: Vec<Point>) {
+    let vertical = is_vertical(L.dir)
+    let last = chain.len() - 1
+    let from_cross = cross_start
+    for k in first..chain.len() {
+        let vid = chain[k].to_u64()
+        let v = L.verts[vid]
+        let band = L.bands[v.rank.to_u64()]
+        let entry = if mdir > 0.0 { band.lo } else { band.hi }
+        let exit = if mdir > 0.0 { band.hi } else { band.lo }
+        if k == last {
+            out.push(make_point(vertical, cross_end, entry - mdir * stub))
+            return
+        }
+        if L.passed[vid] {
+            // Ports are not where the layout took this line's ends to be, so check the labels again.
+            let after = L.verts[chain[k + 1].to_u64()]
+            let next = if k + 1 == last { cross_end } else if vertical { after.x } else { after.y }
+            if row_clear(L.labels[v.rank.to_u64()], fmin(from_cross, next) - 6.0, fmax(from_cross, next) + 6.0) { continue }
+        }
+        from_cross = if vertical { v.x } else { v.y }
+        out.push(make_point(vertical, from_cross, entry - mdir * stub * 0.3))
+        out.push(make_point(vertical, from_cross, exit + mdir * stub * 0.3))
+    }
+}
+
+/// Where along a block's border a line crosses it: straight above its lane when it has one there.
+priv fn lane_cross(lanes: [Lane], child: u32, results: [LevelResult], origins: [Point]) -> Option<f64> {
+    if lanes.is_empty() { return .None }
+    let lane = lanes[lanes.len() - 1]
+    if lane.level != child { return .None }
+    .Some(vert_cross(results[child.to_u64()], origins[child.to_u64()], lane.chain[0]))
+}
+
+priv fn vert_cross(L: LevelResult, o: Point, v: u32) -> f64 {
+    let at = L.verts[v.to_u64()]
+    if is_vertical(L.dir) { at.x + o.x } else { at.y + o.y }
+}
+
+/// Goes from a point on a block's border to a box inside it, along the lanes kept for it.
+priv fn route_inside(start: Point, side: Side, target: Point, lanes: [Lane], results: [LevelResult], origins: [Point], node_rects: [Rect], clearance: f64, stub: f64, mut search: u64) -> Vec<Point> {
+    let nd = neg_normal(side)
+    if !lanes.is_empty() {
+        let pts: Vec<Point> = [start]
+        let i = lanes.len()
+        while i > 0 {
+            i -= 1
+            let L = results[lanes[i].level.to_u64()]
+            let o = origins[lanes[i].level.to_u64()]
+            let vertical = is_vertical(L.dir)
+            let shift = if vertical { o.x } else { o.y }
+            let mdir = if vertical { nd.y } else { nd.x }
+            let here = vert_cross(L, o, lanes[i].chain[0]) - shift
+            let next = if i > 0 { vert_cross(results[lanes[i - 1].level.to_u64()], origins[lanes[i - 1].level.to_u64()], lanes[i - 1].chain[0]) } else if vertical { target.x } else { target.y }
+            let part: Vec<Point> = []
+            walk_ranks(L, lanes[i].chain, 0, here, next - shift, mdir, stub, mut part)
+            for p in part { pts.push(Point { x: p.x + o.x, y: p.y + o.y }) }
+        }
+        pts.push(target)
+        // A block that runs across the line holds no lane, and then part of the way may be shut.
+        let open = for k in 1..pts.len() {
+            if !seg_clear(pts[k - 1], pts[k], node_rects) { break false }
+        } else { true }
+        if open { return pts }
+    }
+    route_between(start, nd, target, nd, node_rects, clearance, stub, mut search)
+}
+
+priv fn route_chain_edge(
+    ei: u64,
+    edges: [Edge],
+    results: [LevelResult],
+    origins: [Point],
+    node_rects: [Rect],
+    cluster_rects: [Rect],
+    edge_infos: [EdgeInfo],
+    fs: Side,
+    ts: Side,
+    fq: f64,
+    tq: f64,
+    clearance: f64,
+    stub_len: f64, mut search: u64,
+) -> Vec<Point> {
+    let e = edges[ei]
+    let info = edge_infos[ei]
+    let L = results[info.level.to_u64()]
+    let O = origins[info.level.to_u64()]
+    if info.chain.len() < 2 {
+        let rf = ep_rect(e.from, node_rects, cluster_rects)
+        let rt = ep_rect(e.to, node_rects, cluster_rects)
+        let p0 = side_point(rf, fs, fq)
+        let p1 = side_point(rt, ts, tq)
+        return route_between(p0, side_normal(fs), p1, neg_normal(ts), node_rects, clearance, stub_len, mut search)
+    }
+    let ordered: Vec<u32> = []
+    let forward = info.from_item == info.chain[0]
+    if forward {
+        for k in 0..info.chain.len() { ordered.push(info.chain[k]) }
+    } else {
+        let k: u64 = info.chain.len()
+        while k > 0 {
+            k -= 1
+            ordered.push(info.chain[k])
+        }
+    }
+    let st_item = ordered[0]
+    let en_item = ordered[ordered.len() - 1]
+    let r0 = L.verts[st_item.to_u64()].rank
+    let r_next = L.verts[ordered[1].to_u64()].rank
+    let delta_pos = r_next > r0
+    let moving_inc = (delta_pos == rank_forward_increasing(L.dir))
+    let vertical = is_vertical(L.dir)
+    let start_cross_x = match fs { .Top | .Bottom => true, .Left | .Right => false }
+    let start_block = L.item_rects[st_item.to_u64()]
+    let fq_local = if start_cross_x { fq - O.x } else { fq - O.y }
+    if info.from_child != NO_U32 {
+        fq_local = match lane_cross(info.from_lanes, info.from_child, results, origins) {
+            .Some(at) => at - (if start_cross_x { O.x } else { O.y }),
+            .None => choose_border_cross(start_block, O, fs, fq_local, node_rects),
+        }
+    }
+    let p_start_local = side_point(start_block, fs, fq_local)
+    let p_start_global = Point { x: p_start_local.x + O.x, y: p_start_local.y + O.y }
+    let internal_start: Vec<Point> = Vec.new<Point>()
+    if info.from_child != NO_U32 {
+        let rf = ep_rect(e.from, node_rects, cluster_rects)
+        let p_src = side_point(rf, fs, fq)
+        internal_start = route_inside(p_start_global, fs, p_src, info.from_lanes, results, origins, node_rects, clearance, stub_len, mut search)
+        internal_start.reverse()
+    }
+    let end_cross_x = match ts { .Top | .Bottom => true, .Left | .Right => false }
+    let end_block = L.item_rects[en_item.to_u64()]
+    let tq_local = if end_cross_x { tq - O.x } else { tq - O.y }
+    if info.to_child != NO_U32 {
+        tq_local = match lane_cross(info.to_lanes, info.to_child, results, origins) {
+            .Some(at) => at - (if end_cross_x { O.x } else { O.y }),
+            .None => choose_border_cross(end_block, O, ts, tq_local, node_rects),
+        }
+    }
+    let p_end_local = side_point(end_block, ts, tq_local)
+    let p_end_global = Point { x: p_end_local.x + O.x, y: p_end_local.y + O.y }
+    let internal_end: Vec<Point> = Vec.new<Point>()
+    if info.to_child != NO_U32 {
+        let rt = ep_rect(e.to, node_rects, cluster_rects)
+        let p_tgt = side_point(rt, ts, tq)
+        internal_end = route_inside(p_end_global, ts, p_tgt, info.to_lanes, results, origins, node_rects, clearance, stub_len, mut search)
+    }
+    let local_pts: Vec<Point> = []
+    let stub = stub_len
+    let mdir = if moving_inc { 1.0 } else { -1.0 }
+    local_pts.push(p_start_local)
+    let cross_start = if vertical { p_start_local.x } else { p_start_local.y }
+    let band0 = L.bands[r0.to_u64()]
+    let exit0 = if mdir > 0.0 { band0.hi } else { band0.lo }
+    let exit0_c = exit0 + mdir * stub
+    local_pts.push(make_point(vertical, cross_start, exit0_c))
+    let cross_end = if vertical { p_end_local.x } else { p_end_local.y }
+    walk_ranks(L, ordered, 1, cross_start, cross_end, mdir, stub, mut local_pts)
+    local_pts.push(p_end_local)
+    let all: Vec<Point> = []
+    for k in 0..internal_start.len() { all.push(internal_start[k]) }
+    for k in 0..local_pts.len() {
+        let p = local_pts[k]
+        all.push(Point { x: p.x + O.x, y: p.y + O.y })
+    }
+    for k in 0..internal_end.len() { all.push(internal_end[k]) }
+    simplify_points(all)
+}
+
+priv fn rect_overlaps(a: Rect, b: Rect) -> bool {
+    a.w > 0.0 && a.h > 0.0 && b.w > 0.0 && b.h > 0.0
+        && a.x < b.x + b.w && b.x < a.x + a.w
+        && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+priv fn label_clear(c: Rect, nodes: [Rect], labels: [Rect]) -> bool {
+    for i in 0..nodes.len() {
+        if rect_overlaps(c, nodes[i]) { return false }
+    }
+    for i in 0..labels.len() {
+        if rect_overlaps(c, labels[i]) { return false }
+    }
+    true
+}
+
+priv fn route_midpoint(pts: [Point]) -> Point {
+    if pts.len() == 0 { return Point { x: 0.0, y: 0.0 } }
+    if pts.len() == 1 { return pts[0] }
+    let total: f64 = 0.0
+    for i in 0..pts.len() - 1 {
+        total += pt_dist(pts[i], pts[i + 1])
+    }
+    if total < 1.0e-9 { return pts[0] }
+    let half = total / 2.0
+    let acc: f64 = 0.0
+    for i in 0..pts.len() - 1 {
+        let d = pt_dist(pts[i], pts[i + 1])
+        if acc + d >= half {
+            let t = if d > 1.0e-12 { (half - acc) / d } else { 0.0 }
+            return Point { x: pts[i].x + (pts[i + 1].x - pts[i].x) * t, y: pts[i].y + (pts[i + 1].y - pts[i].y) * t }
+        }
+        acc += d
+    }
+    pts[pts.len() - 1]
+}
+
+priv fn place_free_label(
+    route: [Point],
+    w: f64,
+    h: f64,
+    nodes: [Rect],
+    labels: [Rect],
+) -> Rect {
+    if w <= 0.0 && h <= 0.0 { return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    let mid = route_midpoint(route)
+    let oxs: Vec<f64> = []
+    let oys: Vec<f64> = []
+    let pad = 3.0
+    let ax = w / 2.0 + pad
+    let ay = h / 2.0 + pad
+    oxs.push(0.0); oys.push(0.0)
+    oxs.push(0.0); oys.push(-ay)
+    oxs.push(0.0); oys.push(ay)
+    oxs.push(-ax); oys.push(0.0)
+    oxs.push(ax); oys.push(0.0)
+    oxs.push(-ax); oys.push(-ay)
+    oxs.push(ax); oys.push(-ay)
+    oxs.push(-ax); oys.push(ay)
+    oxs.push(ax); oys.push(ay)
+    oxs.push(0.0); oys.push(-2.0 * ay)
+    oxs.push(0.0); oys.push(2.0 * ay)
+    oxs.push(-2.0 * ax); oys.push(0.0)
+    oxs.push(2.0 * ax); oys.push(0.0)
+    for k in 0..oxs.len() {
+        let cx = mid.x + oxs[k]
+        let cy = mid.y + oys[k]
+        let cand = Rect { x: cx - w / 2.0, y: cy - h / 2.0, w, h }
+        if label_clear(cand, nodes, labels) { return cand }
+    }
+    // Fallback below everything so the label is always valid.
+    let max_bottom: f64 = -1.0e18
+    let min_left: f64 = 1.0e18
+    let any = false
+    for i in 0..nodes.len() {
+        let r = nodes[i]
+        if r.y + r.h > max_bottom { max_bottom = r.y + r.h }
+        if r.x < min_left { min_left = r.x }
+        any = true
+    }
+    for i in 0..labels.len() {
+        let r = labels[i]
+        if r.w > 0.0 || r.h > 0.0 {
+            if r.y + r.h > max_bottom { max_bottom = r.y + r.h }
+            if r.x < min_left { min_left = r.x }
+            any = true
+        }
+    }
+    for i in 0..route.len() {
+        let p = route[i]
+        if p.y > max_bottom { max_bottom = p.y }
+        if p.x < min_left { min_left = p.x }
+        any = true
+    }
+    if !any { max_bottom = 0.0; min_left = 0.0 }
+    let _ = any
+    Rect { x: min_left, y: max_bottom + 4.0, w, h }
+}
+
+priv fn assign_edge_sides(
+    edges: [Edge],
+    node_rects: [Rect],
+    cluster_rects: [Rect],
+    edge_infos: [EdgeInfo],
+    results: [LevelResult],
+    node_parent: [u32],
+    cluster_parent: [u32],
+    n: u64,
+    c: u64,
+) -> (Vec<EdgeKind>, Vec<u32>, Vec<Side>, Vec<Side>) {
+    let m = edges.len()
+    let root32 = c.to_u32()
+    let kinds: Vec<EdgeKind> = Vec.filled(m, .Plain)
+    let containers: Vec<u32> = Vec.filled(m, NO_U32)
+    let from_side: Vec<Side> = Vec.filled(m, .Right)
+    let to_side: Vec<Side> = Vec.filled(m, .Right)
+    let self_side_n: Vec<Side> = Vec.filled(n, .Right)
+    let self_side_c: Vec<Side> = Vec.filled(c, .Right)
+    let self_set_n: Vec<u8> = Vec.filled(n, 0u8)
+    let self_set_c: Vec<u8> = Vec.filled(c, 0u8)
+    for ei in 0..m {
+        let e = edges[ei]
+        if endpoint_eq(e.from, e.to) {
+            kinds[ei] = .SelfLoop
+            let s: Side = match e.from {
+                .Node(k) => {
+                    let idx = k.to_u64()
+                    if self_set_n[idx] == 0 {
+                        self_side_n[idx] = choose_self_side(node_rects[idx], 0, k, node_rects)
+                        self_set_n[idx] = 1
+                    }
+                    self_side_n[idx]
+                }
+                .Cluster(k) => {
+                    let idx = k.to_u64()
+                    if self_set_c[idx] == 0 {
+                        self_side_c[idx] = choose_self_side(cluster_rects[idx], 1, k, node_rects)
+                        self_set_c[idx] = 1
+                    }
+                    self_side_c[idx]
+                }
+            }
+            from_side[ei] = s
+            to_side[ei] = s
+            continue
+        }
+        let cont = NO_U32
+        match e.from {
+            .Cluster(cc) => {
+                if endpoint_in_cluster(e.to, cc, root32, node_parent, cluster_parent) { cont = cc }
+            }
+            .Node(_) => {}
+        }
+        if cont == NO_U32 {
+            match e.to {
+                .Cluster(cc) => {
+                    if endpoint_in_cluster(e.from, cc, root32, node_parent, cluster_parent) { cont = cc }
+                }
+                .Node(_) => {}
+            }
+        }
+        if cont != NO_U32 {
+            kinds[ei] = .Container
+            containers[ei] = cont
+            let from_is_cont = match e.from {
+                .Cluster(cc) => cc == cont,
+                .Node(_) => false,
+            }
+            let inner_ep = if from_is_cont { e.to } else { e.from }
+            let inner_rect = ep_rect(inner_ep, node_rects, cluster_rects)
+            let cont_rect = cluster_rects[cont.to_u64()]
+            let s = nearest_side(cont_rect, inner_rect)
+            from_side[ei] = s
+            to_side[ei] = s
+            continue
+        }
+        let info = edge_infos[ei]
+        if info.has_chain && info.chain.len() >= 2 {
+            kinds[ei] = .Layout
+            let L = results[info.level.to_u64()]
+            let forward = info.from_item == info.chain[0]
+            let ms = primary_side(L.dir, forward)
+            from_side[ei] = ms
+            to_side[ei] = side_opposite(ms)
+        } else {
+            kinds[ei] = .Plain
+            let rf = ep_rect(e.from, node_rects, cluster_rects)
+            let rt = ep_rect(e.to, node_rects, cluster_rects)
+            let dx = (rt.x + rt.w / 2.0) - (rf.x + rf.w / 2.0)
+            let dy = (rt.y + rt.h / 2.0) - (rf.y + rf.h / 2.0)
+            let s: Side = if std.f64.abs(dy) >= std.f64.abs(dx) {
+                if dy >= 0.0 { .Bottom } else { .Top }
+            } else {
+                if dx >= 0.0 { .Right } else { .Left }
+            }
+            from_side[ei] = s
+            to_side[ei] = side_opposite(s)
+        }
+    }
+    (kinds, containers, from_side, to_side)
+}
+
+priv fn slide(at: f64, want: f64, r: Rect, side: Side) -> f64 {
+    let len = match side { .Top | .Bottom => r.w, .Left | .Right => r.h }
+    if std.f64.abs(want - at) <= len * 0.2 { want } else { at }
+}
+
+priv fn lane_end(lane: Lane, results: [LevelResult], origins: [Point]) -> f64 {
+    vert_cross(results[lane.level.to_u64()], origins[lane.level.to_u64()], lane.chain[lane.chain.len() - 2])
+}
+
+priv fn assign_port_coords(
+    edges: [Edge],
+    node_rects: [Rect],
+    cluster_rects: [Rect],
+    edge_infos: [EdgeInfo],
+    results: [LevelResult],
+    origins: [Point],
+    kinds: [EdgeKind],
+    from_side: [Side],
+    to_side: [Side],
+) -> (Vec<f64>, Vec<f64>) {
+    let m = edges.len()
+    let from_q: Vec<f64> = Vec.filled(m, 0.0)
+    let to_q: Vec<f64> = Vec.filled(m, 0.0)
+    let from_key: Vec<f64> = Vec.filled(m, 0.0)
+    let to_key: Vec<f64> = Vec.filled(m, 0.0)
+    let from_alone: Vec<bool> = Vec.filled(m, false)
+    let to_alone: Vec<bool> = Vec.filled(m, false)
+    for ei in 0..m {
+        let e = edges[ei]
+        let info = edge_infos[ei]
+        let fs = from_side[ei]
+        let ts = to_side[ei]
+        let rf = ep_rect(e.from, node_rects, cluster_rects)
+        let rt = ep_rect(e.to, node_rects, cluster_rects)
+        let from_x_axis = match fs { .Top | .Bottom => true, .Left | .Right => false }
+        let to_x_axis = match ts { .Top | .Bottom => true, .Left | .Right => false }
+        let got = false
+        if kinds[ei] == .Layout && info.has_chain && info.chain.len() >= 2 {
+            let L = results[info.level.to_u64()]
+            let O = origins[info.level.to_u64()]
+            let vert = is_vertical(L.dir)
+            let forward = info.from_item == info.chain[0]
+            let clen = info.chain.len()
+            let src_adj = if forward { info.chain[1] } else { info.chain[clen - 2] }
+            let tgt_adj = if forward { info.chain[clen - 2] } else { info.chain[1] }
+            let sv = L.verts[src_adj.to_u64()]
+            let tv = L.verts[tgt_adj.to_u64()]
+            from_key[ei] = if vert { sv.x + O.x } else { sv.y + O.y }
+            to_key[ei] = if vert { tv.x + O.x } else { tv.y + O.y }
+            // A port faces the last bend before it, which for a line from outside is in its lane.
+            if !info.from_lanes.is_empty() { from_key[ei] = lane_end(info.from_lanes[0], results, origins) }
+            if !info.to_lanes.is_empty() { to_key[ei] = lane_end(info.to_lanes[0], results, origins) }
+            got = true
+        }
+        if !got {
+            if endpoint_eq(e.from, e.to) {
+                from_key[ei] = 0.0
+                to_key[ei] = 0.0
+            } else {
+                from_key[ei] = if from_x_axis { rt.x + rt.w / 2.0 } else { rt.y + rt.h / 2.0 }
+                to_key[ei] = if to_x_axis { rf.x + rf.w / 2.0 } else { rf.y + rf.h / 2.0 }
+            }
+        }
+    }
+    let entries: Vec<PortEnt> = []
+    for ei in 0..m {
+        let e = edges[ei]
+        let fs = from_side[ei]
+        let ts = to_side[ei]
+        let (fk, fi) = match e.from { .Node(i) => (0u8, i), .Cluster(cj) => (1u8, cj) }
+        let (tk, ti) = match e.to { .Node(i) => (0u8, i), .Cluster(cj) => (1u8, cj) }
+        entries.push(PortEnt { shape_kind: fk, shape_idx: fi, side: fs, other: from_key[ei], edge: ei.to_u32(), end: 0 })
+        entries.push(PortEnt { shape_kind: tk, shape_idx: ti, side: ts, other: to_key[ei], edge: ei.to_u32(), end: 1 })
+    }
+    let sorted = sort_ports(move entries)
+    let gi: u64 = 0
+    while gi < sorted.len() {
+        let a = sorted[gi]
+        let gj = gi + 1
+        while gj < sorted.len() && port_same_group(a, sorted[gj]) { gj += 1 }
+        let k = gj - gi
+        let rect = if a.shape_kind == 0 { node_rects[a.shape_idx.to_u64()] } else { cluster_rects[a.shape_idx.to_u64()] }
+        let x_axis = match a.side { .Top | .Bottom => true, .Left | .Right => false }
+        let len = if x_axis { rect.w } else { rect.h }
+        let start = if x_axis { rect.x } else { rect.y }
+        let t: u64 = 0
+        while t < k {
+            let ent = sorted[gi + t]
+            let frac = (t + 1).to_f64() / (k + 1).to_f64()
+            let q = start + len * frac
+            if ent.end == 0 { from_q[ent.edge.to_u64()] = q } else { to_q[ent.edge.to_u64()] = q }
+            t += 1
+        }
+        if k == 1 { if a.end == 0 { from_alone[a.edge.to_u64()] = true } else { to_alone[a.edge.to_u64()] = true } }
+        gi = gj
+    }
+    // An edge that is alone on its side may slide a little to become straight.
+    for ei in 0..m {
+        let info = edge_infos[ei]
+        if kinds[ei] != .Layout || !info.has_chain || info.chain.len() < 2 { continue }
+        let direct = info.chain.len() == 2
+        if info.from_child != NO_U32 || info.to_child != NO_U32 {
+            if to_alone[ei] && !info.to_lanes.is_empty() { to_q[ei] = slide(to_q[ei], to_key[ei], ep_rect(edges[ei].to, node_rects, cluster_rects), to_side[ei]) }
+            if from_alone[ei] && !info.from_lanes.is_empty() { from_q[ei] = slide(from_q[ei], from_key[ei], ep_rect(edges[ei].from, node_rects, cluster_rects), from_side[ei]) }
+            continue
+        }
+        if to_alone[ei] {
+            let r = ep_rect(edges[ei].to, node_rects, cluster_rects)
+            to_q[ei] = slide(to_q[ei], if direct { from_q[ei] } else { to_key[ei] }, r, to_side[ei])
+        }
+        if from_alone[ei] {
+            let r = ep_rect(edges[ei].from, node_rects, cluster_rects)
+            from_q[ei] = slide(from_q[ei], if direct { to_q[ei] } else { from_key[ei] }, r, from_side[ei])
+        }
+    }
+    (from_q, to_q)
+}
+
+priv fn route_one_edge(
+    ei: u64,
+    edges: [Edge],
+    results: [LevelResult],
+    origins: [Point],
+    node_rects: [Rect],
+    cluster_rects: [Rect],
+    edge_infos: [EdgeInfo],
+    kinds: [EdgeKind],
+    containers: [u32],
+    from_side: [Side],
+    to_side: [Side],
+    from_q: [f64],
+    to_q: [f64],
+    clearance: f64,
+    stub_len: f64, mut search: u64,
+) -> Vec<Point> {
+    let e = edges[ei]
+    let rf = ep_rect(e.from, node_rects, cluster_rects)
+    let rt = ep_rect(e.to, node_rects, cluster_rects)
+    let fs = from_side[ei]
+    let ts = to_side[ei]
+    let fq = from_q[ei]
+    let tq = to_q[ei]
+    let kind = kinds[ei]
+    let route: Vec<Point> = Vec.new<Point>()
+    match kind {
+        .SelfLoop => {
+            route = route_self_loop(rf, fs, fq, tq, node_rects, clearance, stub_len, mut search)
+        }
+        .Container => {
+            let from_is_cont = match e.from { .Cluster(cc) => cc == containers[ei], .Node(_) => false }
+            let zero_o = Point { x: 0.0, y: 0.0 }
+            let p0 = if from_is_cont {
+                side_point(rf, fs, choose_border_cross(rf, zero_o, fs, fq, node_rects))
+            } else {
+                side_point(rf, fs, fq)
+            }
+            let p1 = if from_is_cont {
+                side_point(rt, ts, tq)
+            } else {
+                side_point(rt, ts, choose_border_cross(rt, zero_o, ts, tq, node_rects))
+            }
+            let nrm = side_normal(fs)
+            let sd = if from_is_cont { SideVals { x: -nrm.x, y: -nrm.y } } else { nrm }
+            // The padding can be narrower than a normal stub, which would then overshoot the border.
+            let room = std.f64.abs((p1.x - p0.x) * nrm.x + (p1.y - p0.y) * nrm.y)
+            route = route_between(p0, sd, p1, sd, node_rects, clearance, fmin(stub_len, fmax(0.25, room * 0.4)), mut search)
+            route = simplify_points(route)
+        }
+        .Layout => {
+            let info = edge_infos[ei]
+            if info.has_chain {
+                route = route_chain_edge(ei, edges, results, origins, node_rects, cluster_rects, edge_infos, fs, ts, fq, tq, clearance, stub_len, mut search)
+            } else {
+                let p0 = side_point(rf, fs, fq)
+                let p1 = side_point(rt, ts, tq)
+                route = route_between(p0, side_normal(fs), p1, neg_normal(ts), node_rects, clearance, stub_len, mut search)
+                route = simplify_points(route)
+            }
+        }
+        .Plain => {
+            let p0 = side_point(rf, fs, fq)
+            let p1 = side_point(rt, ts, tq)
+            route = route_between(p0, side_normal(fs), p1, neg_normal(ts), node_rects, clearance, stub_len, mut search)
+            route = simplify_points(route)
+        }
+    }
+    if route.len() < 2 {
+        let p0 = side_point(rf, fs, fq)
+        let p1 = side_point(rt, ts, tq)
+        route = Vec.new<Point>()
+        route.push(p0); route.push(p1)
+    }
+    route
+}
+
+priv fn finalize_layout(
+    node_rects: [Rect],
+    cluster_rects: [Rect],
+    routes: [Vec<Point>],
+    labels: [Rect],
+    flowing: [bool],
+) -> Layout {
+    let minx: f64 = 1.0e18
+    let miny: f64 = 1.0e18
+    let maxx: f64 = -1.0e18
+    let maxy: f64 = -1.0e18
+    let any = false
+    for i in 0..node_rects.len() {
+        let r = node_rects[i]
+        if r.x < minx { minx = r.x }
+        if r.y < miny { miny = r.y }
+        if r.x + r.w > maxx { maxx = r.x + r.w }
+        if r.y + r.h > maxy { maxy = r.y + r.h }
+        any = true
+    }
+    for i in 0..cluster_rects.len() {
+        let r = cluster_rects[i]
+        if r.x < minx { minx = r.x }
+        if r.y < miny { miny = r.y }
+        if r.x + r.w > maxx { maxx = r.x + r.w }
+        if r.y + r.h > maxy { maxy = r.y + r.h }
+        any = true
+    }
+    for i in 0..routes.len() {
+        for k in 0..routes[i].len() {
+            let p = routes[i][k]
+            if p.x < minx { minx = p.x }
+            if p.y < miny { miny = p.y }
+            if p.x > maxx { maxx = p.x }
+            if p.y > maxy { maxy = p.y }
+            any = true
+        }
+    }
+    for i in 0..labels.len() {
+        let r = labels[i]
+        if r.w > 0.0 || r.h > 0.0 {
+            if r.x < minx { minx = r.x }
+            if r.y < miny { miny = r.y }
+            if r.x + r.w > maxx { maxx = r.x + r.w }
+            if r.y + r.h > maxy { maxy = r.y + r.h }
+            any = true
+        }
+    }
+    let dx = if any { -minx } else { 0.0 }
+    let dy = if any { -miny } else { 0.0 }
+    let total_w = if any { maxx - minx } else { 0.0 }
+    let total_h = if any { maxy - miny } else { 0.0 }
+    let nodes_out: Vec<Rect> = []
+    for i in 0..node_rects.len() {
+        let r = node_rects[i]
+        nodes_out.push(Rect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h })
+    }
+    let clusters_out: Vec<Rect> = []
+    for i in 0..cluster_rects.len() {
+        let r = cluster_rects[i]
+        clusters_out.push(Rect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h })
+    }
+    let edges_out: Vec<EdgeLayout> = []
+    for ei in 0..routes.len() {
+        let pts_out: Vec<Point> = []
+        for k in 0..routes[ei].len() {
+            let p = routes[ei][k]
+            pts_out.push(Point { x: p.x + dx, y: p.y + dy })
+        }
+        let lr = labels[ei]
+        let lab_out = if lr.w > 0.0 || lr.h > 0.0 {
+            Rect { x: lr.x + dx, y: lr.y + dy, w: lr.w, h: lr.h }
+        } else {
+            Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        }
+        edges_out.push(EdgeLayout { points: pts_out, label: lab_out, curved: flowing[ei] })
+    }
+    Layout {
+        nodes: nodes_out
+        clusters: clusters_out
+        edges: edges_out
+        width: total_w
+        height: total_h
+    }
+}
+
+priv fn route_all(
+    nodes: [Node],
+    clusters: [Cluster],
+    edges: [Edge],
+    options: Options,
+    results: [LevelResult],
+    origins: [Point],
+    node_rects: [Rect],
+    cluster_rects: [Rect],
+    edge_infos: [EdgeInfo],
+    node_parent: [u32],
+    cluster_parent: [u32],
+    root: u64,
+) -> Layout {
+    let m = edges.len()
+    let n = nodes.len()
+    let c = clusters.len()
+    let (kinds, containers, from_side, to_side) = assign_edge_sides(
+        edges, node_rects, cluster_rects, edge_infos, results, node_parent, cluster_parent, n, c,
+    )
+    let (from_q, to_q) = assign_port_coords(
+        edges, node_rects, cluster_rects, edge_infos, results, origins, kinds, from_side, to_side,
+    )
+    let clearance = fmin(0.15, fmax(0.02, fmin(options.rank_gap, options.neighbor_gap) * 0.02))
+    let stub_len = fmin(10.0, fmax(1.0, options.rank_gap * 0.4))
+    let layout_labels: Vec<Rect> = Vec.filled(m, Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let occupied: Vec<Rect> = []
+    for ei in 0..m {
+        let e = edges[ei]
+        if e.label_width <= 0.0 && e.label_height <= 0.0 { continue }
+        let info = edge_infos[ei]
+        if info.has_chain && info.label_vid is .Some(lv) {
+            let L = results[info.level.to_u64()]
+            let O = origins[info.level.to_u64()]
+            let lr = L.verts[lv.to_u64()].rect
+            let gr = Rect { x: O.x + lr.x, y: O.y + lr.y, w: lr.w, h: lr.h }
+            layout_labels[ei] = gr
+            occupied.push(gr)
+        }
+    }
+    let search = SEARCH_WORK
+    let routes: Vec<Vec<Point>> = []
+    for _ in 0..m { routes.push(Vec.new<Point>()) }
+    let labels: Vec<Rect> = []
+    for i in 0..m { labels.push(layout_labels[i]) }
+    for ei in 0..m {
+        let e = edges[ei]
+        let route = route_one_edge(
+            ei, edges, results, origins, node_rects, cluster_rects, edge_infos,
+            kinds, containers, from_side, to_side, from_q, to_q, clearance, stub_len, mut search,
+)
+        if (e.label_width > 0.0 || e.label_height > 0.0) && layout_labels[ei].w == 0.0 && layout_labels[ei].h == 0.0 {
+            let lab = place_free_label(route, e.label_width, e.label_height, node_rects, occupied)
+            labels[ei] = lab
+            occupied.push(lab)
+        }
+        routes[ei] = route
+    }
+    let _ = root
+    let flowing: Vec<bool> = []
+    for ei in 0..m {
+        let info = edge_infos[ei]
+        flowing.push(kinds[ei] == .Layout && info.has_chain && info.from_child == NO_U32 && info.to_child == NO_U32)
+    }
+    finalize_layout(node_rects, cluster_rects, routes, labels, flowing)
+}

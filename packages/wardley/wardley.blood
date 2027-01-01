@@ -1,0 +1,1746 @@
+/// Wardley maps: value chain components, evolution, links, notes and annotations.
+namespace wardley
+
+pub struct WNode {
+    pub id: str,
+    pub label: str,
+    pub x: f64,
+    pub y: f64,
+    pub class_name: str = "component",
+    pub label_offset_x: Option<f64> = .None,
+    pub label_offset_y: Option<f64> = .None,
+    pub in_pipeline: bool = false,
+    pub is_pipeline_parent: bool = false,
+    pub inertia: bool = false,
+    pub source_strategy: Option<str> = .None,
+}
+
+pub struct WLink {
+    pub source: str,
+    pub target: str,
+    pub dashed: bool = false,
+    pub label: Option<str> = .None,
+    pub flow: Option<str> = .None,
+}
+
+pub struct WTrend {
+    pub node_id: str,
+    pub target_x: f64,
+    pub target_y: f64,
+}
+
+pub struct WPipeline {
+    pub node_id: str,
+    pub component_ids: Vec<str> = [],
+}
+
+pub struct WAnnotation {
+    pub number: u64,
+    pub x: f64,
+    pub y: f64,
+    pub text: str,
+}
+
+pub struct WNote {
+    pub text: str,
+    pub x: f64,
+    pub y: f64,
+}
+
+pub struct WForce {
+    pub name: str,
+    pub x: f64,
+    pub y: f64,
+}
+
+pub struct Model {
+    pub title: Option<str> = .None,
+    pub acc_title: Option<str> = .None,
+    pub acc_descr: Option<str> = .None,
+    pub size_w: Option<f64> = .None,
+    pub size_h: Option<f64> = .None,
+    pub stages: Vec<str> = [],
+    pub boundaries: Vec<f64> = [],
+    pub nodes: Vec<WNode> = [],
+    pub links: Vec<WLink> = [],
+    pub trends: Vec<WTrend> = [],
+    pub pipelines: Vec<WPipeline> = [],
+    pub annotations_box_x: Option<f64> = .None,
+    pub annotations_box_y: Option<f64> = .None,
+    pub annotations: Vec<WAnnotation> = [],
+    pub notes: Vec<WNote> = [],
+    pub accelerators: Vec<WForce> = [],
+    pub deaccelerators: Vec<WForce> = [],
+}
+
+struct NodeSpec {
+    id: str,
+    label: str,
+    visibility: f64,
+    evolution: f64,
+    class_name: str,
+    offset_x: Option<f64>,
+    offset_y: Option<f64>,
+    inertia: bool,
+    strategy: Option<str>,
+    line: u64,
+}
+
+struct LinkSpec {
+    from: str,
+    from_port: Option<str>,
+    arrow: Option<str>,
+    to: str,
+    to_port: Option<str>,
+    link_label: Option<str>,
+    line: u64,
+}
+
+struct EvolutionSpec {
+    parent: str,
+    components: Vec<(str, f64, Option<f64>, Option<f64>, u64)>,
+    line: u64,
+}
+
+struct EvolveSpec {
+    component: str,
+    target: f64,
+    line: u64,
+}
+
+struct ForceSpec {
+    name: str,
+    x: f64,
+    y: f64,
+}
+
+priv const LIMIT: f64 = 1e100
+
+priv fn strip_comment(raw: str) -> str {
+    let n = raw.len()
+    let at: u64 = 0
+    while at < n {
+        let b = raw.byte(at)
+        if b == 34 || b == 39 {
+            let q = b
+            at += 1
+            while at < n && raw.byte(at) != q {
+                if raw.byte(at) == 92 && at + 1 < n { at += 2 } else { at += 1 }
+            }
+            if at < n { at += 1 }
+            continue
+        }
+        if b == 37 && at + 1 < n && raw.byte(at + 1) == 37 { return raw[0..at].trim_end().clone() }
+        at += 1
+    }
+    raw.clone()
+}
+
+priv fn is_ws(b: u8) -> bool { b == 32 || b == 9 }
+
+priv fn skip_ws(text: str, pos0: u64) -> u64 {
+    let pos = pos0
+    let n = text.len()
+    while pos < n && is_ws(text.byte(pos)) { pos += 1 }
+    pos
+}
+
+priv fn after_word(line: str, word: str) -> Option<str> {
+    if !line.starts_with(word) { return .None }
+    let len = word.len()
+    if len == line.len() { return .Some("") }
+    if !is_ws(line.byte(len)) { return .None }
+    .Some(line[len..line.len()].trim().clone())
+}
+
+priv fn starts_word(line: str, word: str) -> bool {
+    if !line.starts_with(word) { return false }
+    let len = word.len()
+    len == line.len() || is_ws(line.byte(len)) || line.byte(len) == 91 || line.byte(len) == 40
+}
+
+priv fn collapse_spaces(raw: str) -> str {
+    let out = ""
+    let space = false
+    let at: u64 = 0
+    let n = raw.len()
+    while at < n {
+        let d = std.text.decode_char(raw, at)
+        if d.len == 0 { break }
+        let c = d.c
+        if c == 32 || c == 9 {
+            if space { at += d.len; continue }
+            space = true
+            if out.len() > 0 { std.text.push_scalar(mut out, 32) }
+        } else {
+            space = false
+            std.text.push_scalar(mut out, c)
+        }
+        at += d.len
+    }
+    out.trim().clone()
+}
+
+priv fn normalize_descr(raw: str) -> str {
+    let out = ""
+    for line in raw.split("\n") {
+        let clean = collapse_spaces(line.trim().clone())
+        if out.len() > 0 {
+            if clean.len() > 0 || !out.ends_with("\n") { out.push("\n") }
+        }
+        out.push(clean)
+    }
+    out
+}
+
+priv fn unescape_body(text: str) -> str {
+    if !text.contains("\\") { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    let n = text.len()
+    while at < n {
+        let d = std.text.decode_char(text, at)
+        if d.len == 0 { break }
+        if d.c == 92 && at + d.len < n {
+            let at2 = at + d.len
+            let e = std.text.decode_char(text, at2)
+            if e.len == 0 { break }
+            let mapped: u32 = match e.c {
+                98 => 8, 102 => 12, 110 => 10, 114 => 13, 116 => 9, 118 => 11, 48 => 0,
+                _ => e.c,
+            }
+            std.text.push_scalar(mut out, mapped)
+            at = at2 + e.len
+            continue
+        }
+        std.text.push_scalar(mut out, d.c)
+        at += d.len
+    }
+    out
+}
+
+priv fn read_quoted(text: str, at0: u64, line: u64) -> (str, u64) fails { scene.Error } {
+    let at = skip_ws(text, at0)
+    let n = text.len()
+    if at >= n { fail .Syntax { line, message: "Expected a quoted string." } }
+    let q = text.byte(at)
+    if q != 34 && q != 39 { fail .Syntax { line, message: "Expected a quoted string." } }
+    let i = at + 1
+    while i < n {
+        let b = text.byte(i)
+        if b == 92 && i + 1 < n { i += 2; continue }
+        if b == q { return (unescape_body(text[at + 1..i].clone()), i + 1) }
+        i += 1
+    }
+    fail .Syntax { line, message: "The quoted string has no closing quote." }
+}
+
+priv fn parse_number(text: str, pos0: u64, line: u64, allow_sign: bool) -> (f64, u64) fails { scene.Error } {
+    let pos = skip_ws(text, pos0)
+    let n = text.len()
+    let start = pos
+    if allow_sign && pos < n && text.byte(pos) == 45 { pos += 1 }
+    let digits = false
+    while pos < n {
+        let b = text.byte(pos)
+        if b >= 48 && b <= 57 { digits = true; pos += 1 } else { break }
+    }
+    if !digits { fail .Syntax { line, message: "Expected a number." } }
+    if pos < n && text.byte(pos) == 46 {
+        pos += 1
+        let frac = false
+        while pos < n {
+            let b = text.byte(pos)
+            if b >= 48 && b <= 57 { frac = true; pos += 1 } else { break }
+        }
+        if !frac { fail .Syntax { line, message: "Expected digits after the decimal point." } }
+    }
+    if pos < n && (text.byte(pos) == 101 || text.byte(pos) == 69) {
+        fail .Syntax { line, message: "Exponent notation is not allowed here." }
+    }
+    let raw = text[start..pos].trim().clone()
+    let v = std.num.parse_f64(raw) catch { std.Malformed { .. } => fail .Syntax { line, message: "\"$raw\" is not a number." } }
+    if !std.f64.is_finite(v) || std.f64.abs(v) > LIMIT { fail .Syntax { line, message: "The number $raw is too large." } }
+    (v, pos)
+}
+
+priv fn parse_int(text: str, pos0: u64, line: u64, allow_sign: bool) -> (i64, u64) fails { scene.Error } {
+    let (v, pos) = parse_number(text, pos0, line, allow_sign)?
+    if std.f64.abs(v - std.f64.round(v)) > 0.0000001 { fail .Syntax { line, message: "Expected a whole number." } }
+    if std.f64.abs(v) > 1e15 { fail .Syntax { line, message: "The integer is too large." } }
+    (std.f64.round(v).to_i64(), pos)
+}
+
+priv fn expect_char(text: str, pos0: u64, ch: u8, line: u64, what: str) -> u64 fails { scene.Error } {
+    let pos = skip_ws(text, pos0)
+    if pos >= text.len() || text.byte(pos) != ch { fail .Syntax { line, message: "Expected $what." } }
+    pos + 1
+}
+
+/// Reads a name until one of the delimiters starts, honouring quotes.
+priv fn name_until(text: str, pos0: u64, delims: [str], line: u64) -> (str, u64) fails { scene.Error } {
+    let pos = skip_ws(text, pos0)
+    if pos >= text.len() { fail .Syntax { line, message: "Expected a name." } }
+    let b = text.byte(pos)
+    if b == 34 || b == 39 { return read_quoted(text, pos, line)? }
+    let start = pos
+    let at = pos
+    while at < text.len() {
+        let stop = for d in delims {
+            if d.len() > 0 && at + d.len() <= text.len() {
+                let same = for k in 0..d.len() {
+                    if text.byte(at + k) != d.byte(k) { break false }
+                } else { true }
+                if same { break true }
+            }
+        } else { false }
+        if stop { break }
+        let adv = std.text.decode_char(text, at)
+        if adv.len == 0 { break }
+        at += adv.len
+    }
+    let raw = text[start..at].trim().clone()
+    if raw.is_empty() { fail .Syntax { line, message: "Expected a name." } }
+    (raw, at)
+}
+
+priv fn parse_name_before(text: str, pos0: u64, ch: u8, line: u64) -> (str, u64) fails { scene.Error } {
+    let pos = skip_ws(text, pos0)
+    if pos >= text.len() { fail .Syntax { line, message: "Expected a name." } }
+    let b = text.byte(pos)
+    if b == 34 || b == 39 {
+        let (name, next) = read_quoted(text, pos, line)?
+        return (name, next)
+    }
+    let want = if ch == 91 { "[" } else { "{" }
+    let close = text[pos..text.len()].find(want) catch { NotFound => fail .Syntax { line, message: "Expected $want after the name." } }
+    let at = pos + close
+    let raw = text[pos..at].trim().clone()
+    if raw.is_empty() { fail .Syntax { line, message: "Expected a name." } }
+    (raw, at)
+}
+
+priv fn parse_pair_number(text: str, pos0: u64, line: u64, allow_sign: bool) -> (f64, f64, u64) fails { scene.Error } {
+    let pos = expect_char(text, pos0, 91, line, "[")?
+    let (a, p1) = parse_number(text, pos, line, allow_sign)?
+    let p2 = expect_char(text, p1, 44, line, ",")?
+    let (b, p3) = parse_number(text, p2, line, allow_sign)?
+    let p4 = expect_char(text, p3, 93, line, "]")?
+    (a, b, p4)
+}
+
+priv fn parse_decorations(text: str, pos0: u64, line: u64) -> (Option<f64>, Option<f64>, Option<str>, bool, u64) fails { scene.Error } {
+    let pos = pos0
+    let ox: Option<f64> = .None
+    let oy: Option<f64> = .None
+    let strategy: Option<str> = .None
+    let inertia = false
+    let n = text.len()
+    while true {
+        pos = skip_ws(text, pos)
+        if pos >= n { break }
+        if text[pos..n].starts_with("label") && (pos + 5 == n || is_ws(text.byte(pos + 5)) || text.byte(pos + 5) == 91) {
+            pos += 5
+            pos = expect_char(text, pos, 91, line, "[")?
+            let (x, p1) = parse_int(text, pos, line, true)?
+            let p2 = expect_char(text, p1, 44, line, ",")?
+            let (y, p3) = parse_int(text, p2, line, true)?
+            pos = expect_char(text, p3, 93, line, "]")?
+            ox = .Some(x.to_f64())
+            oy = .Some(y.to_f64())
+            continue
+        }
+        if text.byte(pos) == 40 {
+            let close = text[pos..n].find(")") catch { NotFound => fail .Syntax { line, message: "The parenthesis has no closing )." } }
+            let at = pos + close
+            let inner = text[pos + 1..at].trim().clone()
+            pos = at + 1
+            if inner == "inertia" { inertia = true; continue }
+            if inner == "build" || inner == "buy" || inner == "outsource" || inner == "market" {
+                strategy = .Some(inner)
+                continue
+            }
+            fail .Syntax { line, message: "Unknown component modifier \"$inner\"." }
+        }
+        if starts_word(text[pos..n].clone(), "inertia") {
+            inertia = true
+            pos += 7
+            continue
+        }
+        fail .Syntax { line, message: "Unexpected text after a component: ${text[pos..n].trim()}" }
+    }
+    (ox, oy, strategy, inertia, pos)
+}
+
+priv fn check_range(v: f64, kind: str, line: u64) -> f64 fails { scene.Error } {
+    let pct = if v <= 1.0 { v * 100.0 } else { v }
+    if !std.f64.is_finite(pct) || pct < 0.0 || pct > 100.0 {
+        fail .Syntax { line, message: "The $kind coordinate $v must be between 0 and 1, or 0 and 100." }
+    }
+    pct
+}
+
+priv fn port_of(text: str, pos0: u64) -> Option<(str, u64)> {
+    let pos = skip_ws(text, pos0)
+    let n = text.len()
+    for p in ["+<>", "+>", "+<"] {
+        if text[pos..n].starts_with(p) {
+            return .Some((p.clone(), pos + p.len()))
+        }
+    }
+    .None
+}
+
+/// Finds the next link operator at or after `from`.
+priv fn next_link_op(text: str, from0: u64) -> Option<(u64, u64, str)> {
+    let n = text.len()
+    let at = from0
+    while at < n {
+        let b = text.byte(at)
+        if b == 34 || b == 39 {
+            let q = b
+            at += 1
+            while at < n && text.byte(at) != q {
+                if text.byte(at) == 92 && at + 1 < n { at += 2 } else { at += 1 }
+            }
+            if at < n { at += 1 }
+            continue
+        }
+        if b == 43 {
+            // +'label'> / +'label'< / +'label'<>
+            if at + 1 < n && text.byte(at + 1) == 39 {
+                let mut_i = at + 2
+                while mut_i < n && text.byte(mut_i) != 39 {
+                    if text.byte(mut_i) == 92 && mut_i + 1 < n { mut_i += 2 } else { mut_i += 1 }
+                }
+                if mut_i < n {
+                    let after = mut_i + 1
+                    if after + 1 < n && text.byte(after) == 60 && text.byte(after + 1) == 62 {
+                        return .Some((at, after + 2, text[at..after + 2].trim().clone()))
+                    }
+                    if after < n && (text.byte(after) == 60 || text.byte(after) == 62) {
+                        return .Some((at, after + 1, text[at..after + 1].trim().clone()))
+                    }
+                }
+            }
+            for p in ["+<>", "+>", "+<"] {
+                if at + p.len() <= n {
+                    let same = for k in 0..p.len() {
+                        if text.byte(at + k) != p.byte(k) { break false }
+                    } else { true }
+                    if same { return .Some((at, at + p.len(), p.clone())) }
+                }
+            }
+        }
+        if b == 45 {
+            for p in ["-.->", "-->", "->"] {
+                if at + p.len() <= n {
+                    let same = for k in 0..p.len() {
+                        if text.byte(at + k) != p.byte(k) { break false }
+                    } else { true }
+                    if same { return .Some((at, at + p.len(), p.clone())) }
+                }
+            }
+        }
+        if b == 62 {
+            return .Some((at, at + 1, ">"))
+        }
+        let adv = std.text.decode_char(text, at)
+        if adv.len == 0 { break }
+        at += adv.len
+    }
+    .None
+}
+
+priv fn is_port_token(tok: str) -> bool {
+    tok == "+<>" || tok == "+>" || tok == "+<"
+}
+
+priv fn next_arrow(text: str, pos0: u64) -> Option<(str, u64)> {
+    let pos = skip_ws(text, pos0)
+    let n = text.len()
+    if pos < n && text.byte(pos) == 43 && pos + 1 < n && text.byte(pos + 1) == 39 {
+        let close = text[pos + 2..n].find("'") catch { NotFound => std.u64.MAX }
+        if close != std.u64.MAX {
+            let at = pos + 2 + close + 1
+            if text[at..n].starts_with("<>") { return .Some((text[pos..at + 2].trim().clone(), at + 2)) }
+            if at < n && (text.byte(at) == 60 || text.byte(at) == 62) { return .Some((text[pos..at + 1].trim().clone(), at + 1)) }
+        }
+    }
+    for p in ["-.->", "-->", "->", ">"] {
+        if text[pos..n].starts_with(p) {
+            return .Some((p.clone(), pos + p.len()))
+        }
+    }
+    .None
+}
+
+priv fn port_flow(port: Option<str>) -> Option<str> {
+    match port {
+        .Some(p) => if p == "+<>" { .Some("bidirectional") } else if p == "+>" { .Some("forward") } else if p == "+<" { .Some("backward") } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn arrow_flow(arrow: Option<str>) -> Option<str> {
+    let a = match arrow { .Some(v) => v, .None => return .None }
+    if !a.starts_with("+") { return .None }
+    if a.contains("<>") { return .Some("bidirectional") }
+    if a.contains("<") { return .Some("backward") }
+    if a.contains(">") { return .Some("forward") }
+    .None
+}
+
+priv fn arrow_label(arrow: Option<str>) -> Option<str> {
+    let a = match arrow { .Some(v) => v, .None => return .None }
+    if !a.starts_with("+") || a.len() < 2 || a.byte(1) != 39 { return .None }
+    let close = a.find_from("'", 2) catch { NotFound => return .None }
+    .Some(a[2..close].clone())
+}
+
+priv fn find_semi(text: str, from0: u64) -> u64 {
+    let n = text.len()
+    let at = from0
+    while at < n {
+        let b = text.byte(at)
+        if b == 34 || b == 39 {
+            let q = b
+            at += 1
+            while at < n && text.byte(at) != q {
+                if text.byte(at) == 92 && at + 1 < n { at += 2 } else { at += 1 }
+            }
+            if at < n { at += 1 }
+            continue
+        }
+        if b == 59 { return at }
+        at += 1
+    }
+    std.u64.MAX
+}
+
+priv fn parse_link_line(rest: str, line: u64) -> LinkSpec fails { scene.Error } {
+    let text = rest.trim().clone()
+    let op = match next_link_op(text, 0) {
+        .Some(v) => v,
+        .None => fail .Syntax { line, message: "Expected a link with an arrow between two names." },
+    }
+    let from_raw = text[0..op.0].trim().clone()
+    if from_raw.is_empty() { fail .Syntax { line, message: "A link needs a source name." } }
+    let from_name = if from_raw.byte(0) == 34 || from_raw.byte(0) == 39 {
+        let (v, end) = read_quoted(from_raw, 0, line)?
+        if !from_raw[end..from_raw.len()].trim().is_empty() { fail .Syntax { line, message: "Unexpected text after the source name." } }
+        v
+    } else { from_raw }
+    let from_port: Option<str> = .None
+    let arrow: Option<str> = .None
+    let pos = op.1
+    let tok = op.2.clone()
+    let mut_pos = pos
+    if is_port_token(tok) {
+        from_port = .Some(tok)
+        if next_arrow(text, mut_pos) is .Some(found) {
+            arrow = .Some(found.0)
+            mut_pos = found.1
+        }
+    } else {
+        arrow = .Some(tok)
+    }
+    let tail0 = text[mut_pos..text.len()].trim().clone()
+    let semi = find_semi(tail0, 0)
+    let tail = if semi == std.u64.MAX { tail0 } else { tail0[0..semi].trim().clone() }
+    let link_label: Option<str> = if semi == std.u64.MAX { .None } else { .Some(tail0[semi + 1..tail0.len()].trim().clone()) }
+    let tail_trim = tail.trim().clone()
+    let to_part = tail_trim
+    let to_port: Option<str> = .None
+    for p in ["+<>", "+>", "+<"] {
+        if to_part.len() > p.len() && to_part.ends_with(p) {
+            let stem = to_part[0..to_part.len() - p.len()].trim().clone()
+            if !stem.is_empty() {
+                to_part = stem
+                to_port = .Some(p.clone())
+                break
+            }
+        }
+    }
+    if to_part.is_empty() { fail .Syntax { line, message: "A link needs a target name." } }
+    let to_name = to_part
+    if to_name.byte(0) == 34 || to_name.byte(0) == 39 {
+        let (v, end) = read_quoted(to_name, 0, line)?
+        if !to_name[end..to_name.len()].trim().is_empty() { fail .Syntax { line, message: "Unexpected text after the target name." } }
+        to_name = v
+    }
+    LinkSpec { from: from_name, from_port, arrow, to: to_name, to_port, link_label, line }
+}
+
+priv fn parse_evolution(rest: str, line: u64) -> (Vec<str>, Vec<f64>) fails { scene.Error } {
+    let stages: Vec<str> = []
+    let bounds: Vec<f64> = []
+    let any_bound = false
+    let n = rest.len()
+    let mut_pos = 0u64
+    while true {
+        let (name, p1) = name_until(rest, mut_pos, ["@", "/", "->"], line)?
+        mut_pos = skip_ws(rest, p1)
+        let stage_name = name
+        if mut_pos < n && rest.byte(mut_pos) == 64 {
+            let (v, p2) = parse_number(rest, mut_pos + 1, line, false)?
+            any_bound = true
+            bounds.push(v)
+            mut_pos = skip_ws(rest, p2)
+        }
+        if mut_pos < n && rest.byte(mut_pos) == 47 {
+            let (second, p3) = name_until(rest, mut_pos + 1, ["->"], line)?
+            stage_name = "${stage_name.trim()} / ${second.trim()}"
+            mut_pos = skip_ws(rest, p3)
+        }
+        stages.push(stage_name)
+        if mut_pos + 1 < n && rest.byte(mut_pos) == 45 && rest.byte(mut_pos + 1) == 62 {
+            mut_pos = skip_ws(rest, mut_pos + 2)
+            continue
+        }
+        break
+    }
+    if !rest[mut_pos..n].trim().is_empty() { fail .Syntax { line, message: "Unexpected text after the evolution stages." } }
+    if stages.len() < 2 { fail .Syntax { line, message: "An evolution needs at least two stages." } }
+    // Only a boundary on every stage selects custom widths.
+    if !any_bound || bounds.len() != stages.len() {
+        let cleared: Vec<f64> = []
+        return (stages, cleared)
+    }
+    (stages, bounds)
+}
+
+priv fn to_u64_checked(v: i64, line: u64) -> u64 fails { scene.Error } {
+    if v < 0 { fail .Syntax { line, message: "Expected a non-negative number." } }
+    v.to_u64()
+}
+
+priv fn parse_force(body: str, slow: bool, at: u64) -> ForceSpec fails { scene.Error } {
+    let trimmed = body.trim().clone()
+    if trimmed.is_empty() { fail .Syntax { line: at, message: "A force needs a name." } }
+    let name = ""
+    let coord_part = ""
+    if trimmed.byte(0) == 34 || trimmed.byte(0) == 39 {
+        let (v, end) = read_quoted(trimmed, 0, at)?
+        name = v
+        coord_part = trimmed[end..trimmed.len()].trim().clone()
+    } else {
+        let open = trimmed.find("[") catch { NotFound => fail .Syntax { line: at, message: "Expected coordinates in square brackets." } }
+        name = trimmed[0..open].trim().clone()
+        coord_part = trimmed[open..trimmed.len()].trim().clone()
+    }
+    if name.is_empty() { fail .Syntax { line: at, message: "A force needs a name." } }
+    let (x, y, p1) = parse_pair_number(coord_part, 0, at, false)?
+    if !coord_part[p1..coord_part.len()].trim().is_empty() { fail .Syntax { line: at, message: "Unexpected text after a force." } }
+    let fx = check_range(y, "force evolution", at)?
+    let fy = check_range(x, "force visibility", at)?
+    ForceSpec { name, x: fx, y: fy }
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let head = src.lines[0]
+    if !std.text.eq_ignore_ascii_case(src.header, "wardley-beta") {
+        fail .Syntax { line: head.at, message: "Expected wardley-beta on the first line." }
+    }
+    let rest_head = head.text[src.header.len()..head.text.len()].trim().clone()
+    if !rest_head.is_empty() {
+        fail .Syntax { line: head.at, message: "Unexpected text after wardley-beta." }
+    }
+    let m = Model { title: src.title.clone() }
+    let anchors: Vec<NodeSpec> = []
+    let components: Vec<NodeSpec> = []
+    let notes: Vec<WNote> = []
+    let pipelines: Vec<EvolutionSpec> = []
+    let links: Vec<LinkSpec> = []
+    let evolves: Vec<EvolveSpec> = []
+    let annotations_box: Vec<(f64, f64)> = []
+    let annotations: Vec<WAnnotation> = []
+    let accelerators: Vec<ForceSpec> = []
+    let deaccelerators: Vec<ForceSpec> = []
+    let mut_total_nodes = 0u64
+
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        let at = line.at
+        i += 1
+        let text = strip_comment(line.text)
+        if text.is_empty() { continue }
+        if after_word(text, "title") is .Some(t) {
+            m.title = .Some(collapse_spaces(t))
+            continue
+        }
+        if text.starts_with("accTitle") {
+            let rest = text[8..text.len()].trim_start().clone()
+            if !rest.starts_with(":") { fail .Syntax { line: at, message: "Expected a colon after accTitle." } }
+            m.acc_title = .Some(collapse_spaces(rest[1..rest.len()].clone()))
+            continue
+        }
+        if text.starts_with("accDescr") {
+            let rest = text[8..text.len()].trim_start().clone()
+            if rest.starts_with(":") {
+                m.acc_descr = .Some(collapse_spaces(rest[1..rest.len()].clone()))
+                continue
+            }
+            if rest.starts_with("{") {
+                let body = rest[1..rest.len()].clone()
+                let close = body.find("}") catch { NotFound => std.u64.MAX }
+                if close != std.u64.MAX {
+                    let tail = body[close + 1..body.len()].trim().clone()
+                    if !tail.is_empty() { fail .Syntax { line: at, message: "Unexpected text after accDescr." } }
+                    m.acc_descr = .Some(normalize_descr(body[0..close].clone()))
+                    continue
+                }
+                let parts: Vec<str> = []
+                if !body.trim().is_empty() { parts.push(body.clone()) }
+                let closed = false
+                while i < src.lines.len() {
+                    let l = src.lines[i]
+                    i += 1
+                    let end = l.text.find("}") catch { NotFound => std.u64.MAX }
+                    if end != std.u64.MAX {
+                        let before = l.text[0..end].trim_end().clone()
+                        if !before.is_empty() || parts.is_empty() { parts.push(before) }
+                        let tail = l.text[end + 1..l.text.len()].trim().clone()
+                        if !tail.is_empty() { fail .Syntax { line: at, message: "Unexpected text after accDescr." } }
+                        closed = true
+                        break
+                    }
+                    parts.push(l.text.clone())
+                }
+                if !closed { fail .Syntax { line: at, message: "accDescr has no closing brace." } }
+                m.acc_descr = .Some(normalize_descr(std.text.join(parts, "\n")))
+                continue
+            }
+            fail .Syntax { line: at, message: "Expected a colon or a brace block after accDescr." }
+        }
+        if after_word(text, "size") is .Some(rest) {
+            let pos = expect_char(rest, 0, 91, at, "[")?
+            let (w, p1) = parse_number(rest, pos, at, false)?
+            let p2 = expect_char(rest, p1, 44, at, ",")?
+            let (h, p3) = parse_number(rest, p2, at, false)?
+            let p4 = expect_char(rest, p3, 93, at, "]")?
+            if !rest[p4..rest.len()].trim().is_empty() { fail .Syntax { line: at, message: "Unexpected text after size." } }
+            if w <= 0.0 || h <= 0.0 { fail .Syntax { line: at, message: "Size values must be positive." } }
+            m.size_w = .Some(w)
+            m.size_h = .Some(h)
+            continue
+        }
+        if after_word(text, "evolution") is .Some(rest) {
+            let (stages, bounds) = parse_evolution(rest, at)?
+            m.stages = std.mem.take(mut stages)
+            m.boundaries = std.mem.take(mut bounds)
+            continue
+        }
+        if after_word(text, "anchor") is .Some(rest) {
+            let (name, p1) = parse_name_before(rest, 0, 91, at)?
+            let (vis, evo, p2) = parse_pair_number(rest, p1, at, false)?
+            if !rest[p2..rest.len()].trim().is_empty() { fail .Syntax { line: at, message: "Unexpected text after an anchor." } }
+            let v = check_range(vis, "anchor visibility", at)?
+            let e = check_range(evo, "anchor evolution", at)?
+            anchors.push(NodeSpec { id: name.clone(), label: name, visibility: v, evolution: e, class_name: "anchor", offset_x: .None, offset_y: .None, inertia: false, strategy: .None, line: at })
+            mut_total_nodes += 1
+            if mut_total_nodes > options.max_nodes { fail .Limit { what: "nodes", max: options.max_nodes } }
+            continue
+        }
+        if after_word(text, "component") is .Some(rest) {
+            let (name, p1) = parse_name_before(rest, 0, 91, at)?
+            let (vis, evo, p2) = parse_pair_number(rest, p1, at, false)?
+            let (ox, oy, strategy, inertia, _) = parse_decorations(rest, p2, at)?
+            let v = check_range(vis, "component visibility", at)?
+            let e = check_range(evo, "component evolution", at)?
+            components.push(NodeSpec { id: name.clone(), label: name, visibility: v, evolution: e, class_name: "component", offset_x: ox, offset_y: oy, inertia, strategy, line: at })
+            mut_total_nodes += 1
+            if mut_total_nodes > options.max_nodes { fail .Limit { what: "nodes", max: options.max_nodes } }
+            continue
+        }
+        if after_word(text, "evolve") is .Some(rest) {
+            let trimmed = rest.trim().clone()
+            if trimmed.is_empty() { fail .Syntax { line: at, message: "evolve needs a component and a target." } }
+            let name = ""
+            let num_raw = ""
+            if trimmed.byte(0) == 34 || trimmed.byte(0) == 39 {
+                let (v, end) = read_quoted(trimmed, 0, at)?
+                name = v
+                num_raw = trimmed[end..trimmed.len()].trim().clone()
+            } else {
+                let first_ws = trimmed.find(" ") catch { NotFound => std.u64.MAX }
+                let tab = trimmed.find("\t") catch { NotFound => std.u64.MAX }
+                let sp = if first_ws < tab { first_ws } else { tab }
+                if sp == std.u64.MAX { fail .Syntax { line: at, message: "evolve needs a target value." } }
+                let mut_i = trimmed.len()
+                while mut_i > 0 && !is_ws(trimmed.byte(mut_i - 1)) { mut_i -= 1 }
+                let num_start = mut_i
+                let name_part = trimmed[0..num_start].trim().clone()
+                if name_part.is_empty() { fail .Syntax { line: at, message: "evolve needs a component name." } }
+                name = name_part
+                num_raw = trimmed[num_start..trimmed.len()].trim().clone()
+            }
+            if num_raw.is_empty() { fail .Syntax { line: at, message: "evolve needs a target value." } }
+            let (v, _) = parse_number(num_raw, 0, at, false)?
+            let target = check_range(v, "evolve target", at)?
+            evolves.push(EvolveSpec { component: name, target, line: at })
+            continue
+        }
+        if after_word(text, "pipeline") is .Some(rest) {
+            let (parent, p1) = parse_name_before(rest, 0, 123, at)?
+            let brace = skip_ws(rest, p1)
+            if brace >= rest.len() || rest.byte(brace) != 123 { fail .Syntax { line: at, message: "Expected { after a pipeline name." } }
+            if !rest[brace + 1..rest.len()].trim().is_empty() { fail .Syntax { line: at, message: "Unexpected text after a pipeline header." } }
+            let parts: Vec<(str, f64, Option<f64>, Option<f64>, u64)> = []
+            let closed = false
+            while i < src.lines.len() {
+                let l = src.lines[i]
+                i += 1
+                let lt = strip_comment(l.text)
+                if lt == "}" { closed = true; break }
+                if after_word(lt, "component") is .Some(pr) {
+                    let (name, pc) = parse_name_before(pr, 0, 91, l.at)?
+                    let pos = expect_char(pr, pc, 91, l.at, "[")?
+                    let (evo, pe) = parse_number(pr, pos, l.at, false)?
+                    let pend = expect_char(pr, pe, 93, l.at, "]")?
+                    let (ox, oy, _, _, _) = parse_decorations(pr, pend, l.at)?
+                    let e = check_range(evo, "pipeline component evolution", l.at)?
+                    parts.push((name, e, ox, oy, l.at))
+                    if parts.len() > options.max_nodes { fail .Limit { what: "pipeline components", max: options.max_nodes } }
+                } else {
+                    fail .Syntax { line: l.at, message: "Expected component or } inside a pipeline." }
+                }
+            }
+            if !closed { fail .Syntax { line: at, message: "The pipeline has no closing }." } }
+            if parts.is_empty() { fail .Syntax { line: at, message: "A pipeline needs at least one component." } }
+            pipelines.push(EvolutionSpec { parent, components: std.mem.take(mut parts), line: at })
+            continue
+        }
+        if after_word(text, "note") is .Some(rest) {
+            let (note_text, p1) = read_quoted(rest, 0, at)?
+            let (vis, evo, p2) = parse_pair_number(rest, p1, at, false)?
+            if !rest[p2..rest.len()].trim().is_empty() { fail .Syntax { line: at, message: "Unexpected text after a note." } }
+            let v = check_range(vis, "note visibility", at)?
+            let e = check_range(evo, "note evolution", at)?
+            notes.push(WNote { text: note_text, x: e, y: v })
+            if notes.len() > options.max_nodes { fail .Limit { what: "notes", max: options.max_nodes } }
+            continue
+        }
+        if after_word(text, "annotations") is .Some(rest) {
+            let (x, y, p1) = parse_coord_pair(rest, 0, at)?
+            if !rest[p1..rest.len()].trim().is_empty() { fail .Syntax { line: at, message: "Unexpected text after annotations." } }
+            let evo_pct = check_range(y, "annotations box evolution", at)?
+            let vis_pct = check_range(x, "annotations box visibility", at)?
+            annotations_box.push((evo_pct, vis_pct))
+            continue
+        }
+        if after_word(text, "annotation") is .Some(rest) {
+            let (num, p1) = parse_int(rest, 0, at, false)?
+            let p2 = expect_char(rest, p1, 44, at, ",")?
+            let (x, y, p3) = parse_coord_pair(rest, p2, at)?
+            let (body, p4) = read_quoted(rest, p3, at)?
+            if !rest[p4..rest.len()].trim().is_empty() { fail .Syntax { line: at, message: "Unexpected text after an annotation." } }
+            annotations.push(WAnnotation {
+                number: to_u64_checked(num, at)?,
+                x: check_range(y, "annotation evolution", at)?,
+                y: check_range(x, "annotation visibility", at)?,
+                text: body,
+            })
+            if annotations.len() > options.max_nodes { fail .Limit { what: "annotations", max: options.max_nodes } }
+            continue
+        }
+        if after_word(text, "deaccelerator") is .Some(body) {
+            let f = parse_force(body, true, at)?
+            deaccelerators.push(f)
+            continue
+        }
+        if after_word(text, "accelerator") is .Some(body) {
+            let f = parse_force(body, false, at)?
+            accelerators.push(f)
+            continue
+        }
+        // A link statement.
+        links.push(parse_link_line(text, at)?)
+        if links.len() > options.max_edges { fail .Limit { what: "links", max: options.max_edges } }
+    }
+
+    // Populate in Pele's order: anchors, components, notes, pipelines, links, evolves, annotations.
+    for a in anchors {
+        add_node(mut m, WNode { id: a.id.clone(), label: a.label.clone(), x: a.evolution, y: a.visibility, class_name: "anchor" })
+    }
+    for c in components {
+        add_node(mut m, WNode {
+            id: c.id.clone(), label: c.label.clone(), x: c.evolution, y: c.visibility, class_name: "component",
+            label_offset_x: c.offset_x, label_offset_y: c.offset_y, inertia: c.inertia, source_strategy: c.strategy.clone(),
+        })
+    }
+    for n in notes { m.notes.push(n.clone()) }
+    for p in pipelines {
+        // Find the parent node; it must already exist with coordinates.
+        let found = false
+        for k in 0..m.nodes.len() {
+            if m.nodes[k].id == p.parent {
+                found = true
+                m.nodes[k].is_pipeline_parent = true
+                break
+            }
+        }
+        if !found { fail .Syntax { line: p.line, message: "Pipeline \"${p.parent}\" must reference an existing component." } }
+        let mut_id_list: Vec<str> = []
+        for part in p.components {
+            let cid = "${p.parent}_${part.0}"
+            add_node(mut m, WNode {
+                id: cid.clone(), label: part.0.clone(), x: part.1, y: 0.0, class_name: "pipeline-component",
+                label_offset_x: part.2, label_offset_y: part.3, in_pipeline: true,
+            })
+            mut_id_list.push(cid)
+            mut_total_nodes += 1
+            if mut_total_nodes > options.max_nodes { fail .Limit { what: "nodes", max: options.max_nodes } }
+        }
+        // Set pipeline component y after node add (needs parent y).
+        let parent_y = find_node_y(m.nodes, p.parent)
+        for cid in mut_id_list {
+            for k in 0..m.nodes.len() {
+                if m.nodes[k].id == cid { m.nodes[k].y = parent_y }
+            }
+        }
+        m.pipelines.push(WPipeline { node_id: p.parent.clone(), component_ids: mut_id_list.clone() })
+    }
+    for l in links {
+        let source = resolve_node_id(m.nodes, l.from)
+        let target = resolve_node_id(m.nodes, l.to)
+        if find_node(m.nodes, source) is .None {
+            fail .Syntax { line: l.line, message: "Link source \"${l.from}\" is not a component or anchor." }
+        }
+        if find_node(m.nodes, target) is .None {
+            fail .Syntax { line: l.line, message: "Link target \"${l.to}\" is not a component or anchor." }
+        }
+        let dashed = match l.arrow { .Some(a) => a.contains("-.") || a.contains(".-."), .None => false }
+        let f1 = port_flow(l.from_port)
+        let f2 = port_flow(l.to_port)
+        let f3 = arrow_flow(l.arrow)
+        let flow: Option<str> = match f1 { .Some(v) => .Some(v), .None => match f2 { .Some(v) => .Some(v), .None => f3 } }
+        let label: Option<str> = match arrow_label(l.arrow) { .Some(v) => .Some(v), .None => l.link_label.clone() }
+        m.links.push(WLink { source: source.clone(), target: target.clone(), dashed, label, flow })
+    }
+    for ev in evolves {
+        let idx = find_node(m.nodes, resolve_node_id(m.nodes, ev.component))
+        match idx {
+            .Some(k) => {
+                let target_y = m.nodes[k].y
+                let node_id = m.nodes[k].id.clone()
+                let mut_replaced = for t in mut m.trends {
+                    if t.node_id == node_id { t.target_x = ev.target; t.target_y = target_y; break true }
+                } else { false }
+                if !mut_replaced { m.trends.push(WTrend { node_id: node_id.clone(), target_x: ev.target, target_y }) }
+            }
+            .None => fail .Syntax { line: ev.line, message: "evolve refers to unknown component \"${ev.component}\"." },
+        }
+    }
+    if annotations_box.len() > 0 {
+        m.annotations_box_x = .Some(annotations_box[0].0)
+        m.annotations_box_y = .Some(annotations_box[0].1)
+    }
+    for a in annotations { m.annotations.push(a.clone()) }
+    for a in accelerators { m.accelerators.push(WForce { name: a.name.clone(), x: a.x, y: a.y }) }
+    for d in deaccelerators { m.deaccelerators.push(WForce { name: d.name.clone(), x: d.x, y: d.y }) }
+    // Check pipeline components exist and have coordinates.
+    for n in m.nodes {
+        if !std.f64.is_finite(n.x) || !std.f64.is_finite(n.y) { fail .Syntax { line: 1, message: "Node \"${n.label}\" is missing coordinates." } }
+    }
+    m
+}
+
+priv fn parse_coord_pair(text: str, pos0: u64, line: u64) -> (f64, f64, u64) fails { scene.Error } {
+    parse_pair_number(text, pos0, line, false)?
+}
+
+priv fn find_node(nodes: Vec<WNode>, id: str) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_node_y(nodes: Vec<WNode>, id: str) -> f64 {
+    for n in nodes { if n.id == id { return n.y } }
+    0.0
+}
+
+priv fn add_node(mut m: Model, node: WNode) {
+    for i in 0..m.nodes.len() {
+        if m.nodes[i].id == node.id {
+            let old = m.nodes[i].label_offset_x
+            let old_y = m.nodes[i].label_offset_y
+            let old_class = m.nodes[i].class_name.clone()
+            let old_in_pipe = m.nodes[i].in_pipeline
+            let old_parent = m.nodes[i].is_pipeline_parent
+            m.nodes[i].label = node.label.clone()
+            m.nodes[i].x = node.x
+            m.nodes[i].y = node.y
+            if node.label_offset_x is .Some(v) { m.nodes[i].label_offset_x = .Some(v) } else { m.nodes[i].label_offset_x = old }
+            if node.label_offset_y is .Some(v) { m.nodes[i].label_offset_y = .Some(v) } else { m.nodes[i].label_offset_y = old_y }
+            if node.class_name.is_empty() { m.nodes[i].class_name = old_class }
+            else { m.nodes[i].class_name = node.class_name.clone() }
+            m.nodes[i].in_pipeline = node.in_pipeline || old_in_pipe
+            m.nodes[i].is_pipeline_parent = node.is_pipeline_parent || old_parent
+            m.nodes[i].inertia = node.inertia
+            m.nodes[i].source_strategy = node.source_strategy.clone()
+            return
+        }
+    }
+    m.nodes.push(node.clone())
+}
+
+/// Looks up a node by id, or else by the label of the first node that has it.
+priv fn resolve_node_id(nodes: Vec<WNode>, name: str) -> str {
+    for n in nodes { if n.id == name { return n.id.clone() } }
+    for n in nodes { if n.label == name { return n.id.clone() } }
+    name.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+
+priv const CANVAS_MARGIN: f64 = 48.0
+priv const R: f64 = 6.0
+priv const SQUARE: f64 = 10.0
+priv const LABEL_OFFSET: f64 = 8.0
+priv const PIPELINE_PAD: f64 = 15.0
+priv const FORCE_WIDTH: f64 = 60.0
+priv const FORCE_HEIGHT: f64 = 30.0
+priv const FORCE_HEAD: f64 = 20.0
+
+@derive(Copy)
+struct Bounds {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+priv fn grow(mut b: Bounds, x0: f64, y0: f64, x1: f64, y1: f64) {
+    if x0 < b.min_x { b.min_x = x0 }
+    if y0 < b.min_y { b.min_y = y0 }
+    if x1 > b.max_x { b.max_x = x1 }
+    if y1 > b.max_y { b.max_y = y1 }
+}
+
+priv fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn conf_num(src: scene.Source, key: str, fallback: f64) -> f64 {
+    if src.number(key) is .Some(v) && std.f64.is_finite(v) { return v }
+    fallback
+}
+
+priv fn dimension(src: scene.Source, given: Option<f64>, key: str, fallback: f64) -> f64 {
+    let cfg = match src.number(key) { .Some(v) => if v >= 1.0 && v <= 1e6 { v } else { fallback }, .None => fallback }
+    let value = match given {
+        .Some(v) => if std.f64.is_finite(v) { v } else { cfg },
+        .None => cfg,
+    }
+    let c = clamp(value, 1.0, 1e6)
+    clamp(c, 200.0, 10000.0) - 2.0 * CANVAS_MARGIN
+}
+
+priv fn text_label<M: scene.Measure>(raw: str, font_size: f64, max_w: f64, bold: bool, m: M) -> scene.Label {
+    if raw.is_empty() { return scene.Label {} }
+    let font = scene.Font { size: font_size, bold }
+    scene.layout(raw, font, .Some(std.f64.max(1.0, max_w)), false, m)
+}
+
+priv fn label_rect(l: scene.Label, x0: f64, cy: f64) -> scene.Rect {
+    scene.Rect { x: x0 - 1.0, y: cy - l.height / 2.0 - 1.0, w: l.width + 2.0, h: l.height + 2.0 }
+}
+
+priv fn emit_centered(mut s: scene.Scene, mut bounds: Bounds, l: scene.Label, cx: f64, cy: f64, class: str, id: str, paint: scene.Paint) {
+    if l.height <= 0.0 { return }
+    grow(mut bounds, cx - l.width / 2.0, cy - l.height / 2.0, cx + l.width / 2.0, cy + l.height / 2.0)
+    let r = label_rect(l, cx - l.width / 2.0, cy)
+    s.open(scene.Group { role: .Label, class: class.clone(), id: id.clone(), bounds: .Some(r) })
+    scene.put(mut s, l, cx, cy, .Middle, paint)
+    s.close()
+}
+
+priv fn emit_starting(mut s: scene.Scene, mut bounds: Bounds, l: scene.Label, x: f64, baseline_y: f64, class: str, id: str, paint: scene.Paint) {
+    if l.height <= 0.0 { return }
+    let n = l.lines.len().to_f64()
+    let lh = l.line_height
+    let cy = baseline_y + (n - 1.0) / 2.0 * lh - l.font.size * 0.35
+    let r = label_rect(l, x, cy)
+    let top = if r.y < baseline_y - l.font.size { r.y } else { baseline_y - l.font.size }
+    let bottom = if r.bottom() > baseline_y - l.font.size + l.height + 4.0 { r.bottom() } else { baseline_y - l.font.size + l.height + 4.0 }
+    grow(mut bounds, if r.x < x { r.x } else { x }, top, if r.right() > x + l.width { r.right() } else { x + l.width }, bottom)
+    s.open(scene.Group { role: .Label, class: class.clone(), id: id.clone(), bounds: .Some(r) })
+    scene.put(mut s, l, x, cy, .Start, paint)
+    s.close()
+}
+
+priv fn emit_turned(mut s: scene.Scene, mut bounds: Bounds, l: scene.Label, cx: f64, cy: f64, class: str, paint: scene.Paint) {
+    if l.height <= 0.0 { return }
+    grow(mut bounds, cx - l.height / 2.0 - 4.0, cy - l.width / 2.0 - 4.0, cx + l.height / 2.0 + 4.0, cy + l.width / 2.0 + 4.0)
+    s.open(scene.Group { class: class.clone() })
+    scene.put_turned(mut s, l, cx, cy, paint)
+    s.close()
+}
+
+priv fn arrow_segs(tip_x: f64, tip_y: f64, dx: f64, dy: f64) -> Vec<scene.Seg> {
+    let len = std.f64.hypot(dx, dy)
+    let ux = if len > 0.000001 { dx / len } else { 1.0 }
+    let uy = if len > 0.000001 { dy / len } else { 0.0 }
+    let nx = -uy
+    let ny = ux
+    let bx = tip_x - ux * 8.0
+    let by = tip_y - uy * 8.0
+    let half = 8.0 * 0.42
+    let segs: Vec<scene.Seg> = []
+    segs.push(.Move { x: tip_x, y: tip_y })
+    segs.push(.Line { x: bx + nx * half, y: by + ny * half })
+    segs.push(.Line { x: bx - nx * half, y: by - ny * half })
+    segs.push(.Close)
+    segs
+}
+
+priv fn translate_group(move g: scene.Group, dx: f64, dy: f64) -> scene.Group {
+    let b: Option<scene.Rect> = match g.bounds {
+        .Some(r) => .Some(scene.Rect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h }),
+        .None => .None,
+    }
+    scene.Group { role: g.role, class: g.class, id: g.id, bounds: b, from: g.from, to: g.to, href: g.href }
+}
+
+priv fn translate_item(move item: scene.Item, dx: f64, dy: f64) -> scene.Item {
+    match item {
+        .Open(g) => .Open(translate_group(g, dx, dy)),
+        .Close => .Close,
+        .Shape(sh) => {
+            let geom: scene.Geom = match sh.geom {
+                .Box { rect, radius } => .Box { rect: scene.Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h }, radius },
+                .Ellipse { cx, cy, rx, ry } => .Ellipse { cx: cx + dx, cy: cy + dy, rx, ry },
+                .Path { segs } => {
+                    let out: Vec<scene.Seg> = []
+                    for seg in segs {
+                        let moved: scene.Seg = match seg {
+                            .Move { x, y } => .Move { x: x + dx, y: y + dy },
+                            .Line { x, y } => .Line { x: x + dx, y: y + dy },
+                            .Quad { cx, cy, x, y } => .Quad { cx: cx + dx, cy: cy + dy, x: x + dx, y: y + dy },
+                            .Cubic { ax, ay, bx, by, x, y } => .Cubic { ax: ax + dx, ay: ay + dy, bx: bx + dx, by: by + dy, x: x + dx, y: y + dy },
+                            .Arc { rx, ry, large, sweep, x, y } => .Arc { rx, ry, large, sweep, x: x + dx, y: y + dy },
+                            .Close => .Close,
+                        }
+                        out.push(moved)
+                    }
+                    .Path { segs: out }
+                }
+            }
+            .Shape(scene.Shape { geom, fill: sh.fill, stroke: sh.stroke, width: sh.width, dash: sh.dash })
+        }
+        .Text(t) => .Text(scene.Text {
+            text: t.text, x: t.x + dx, y: t.y + dy, width: t.width, font: t.font, anchor: t.anchor, paint: t.paint, runs: t.runs, turn: t.turn,
+        }),
+    }
+}
+
+priv fn reach(node: WNode, anchor_label: scene.Label, ux: f64, uy: f64, small: f64) -> f64 {
+    if node.class_name == "anchor" {
+        let ax = anchor_label.width / 2.0 + 5.0
+        let ay = small * 0.8
+        let h = std.f64.hypot(ux / ax, uy / ay)
+        return if h > 0.0 { 1.0 / h } else { 0.0 }
+    }
+    if node.is_pipeline_parent { return SQUARE / std.f64.sqrt(2.0) }
+    if node.source_strategy is .Some(_) { return 2.0 * R }
+    R
+}
+
+priv fn is_member(model: Model, target_id: str, source_id: str) -> bool {
+    for p in model.pipelines {
+        if p.node_id == target_id {
+            for c in p.component_ids { if c == source_id { return true } }
+        }
+    }
+    false
+}
+
+priv fn default_stages() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("Genesis"); v.push("Custom Built"); v.push("Product"); v.push("Commodity")
+    v
+}
+
+priv fn list_sorted(annotations: Vec<WAnnotation>) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for a in annotations {
+        if !a.text.trim().is_empty() {
+            let item = (a.number, a.text.clone())
+            let n = out.len()
+            let pos = n
+            for i in 0..n {
+                if out[i].0 > item.0 { pos = i; break }
+            }
+            if pos == n { out.push(item) } else {
+                out.push(item.clone())
+                let k = n
+                while k > pos {
+                    let prev = out[k - 1].clone()
+                    out[k] = prev
+                    k -= 1
+                }
+                out[pos] = item
+            }
+        }
+    }
+    out
+}
+
+priv fn node_half(node: WNode) -> f64 {
+    if node.source_strategy is .Some(_) { 12.0 } else { 6.0 }
+}
+
+priv fn seg_crosses_rect(ax: f64, ay: f64, bx: f64, by: f64, r: scene.Rect) -> bool {
+    if r.w <= 0.0 || r.h <= 0.0 { return false }
+    let lo = 0.0
+    let hi = 1.0
+    let dx = bx - ax
+    if std.f64.abs(dx) < 0.000001 {
+        if ax <= r.x || ax >= r.right() { return false }
+    } else {
+        let t1 = (r.x - ax) / dx
+        let t2 = (r.right() - ax) / dx
+        let a = std.f64.min(t1, t2)
+        let b = std.f64.max(t1, t2)
+        if a > lo { lo = a }
+        if b < hi { hi = b }
+    }
+    let dy = by - ay
+    if std.f64.abs(dy) < 0.000001 {
+        if ay <= r.y || ay >= r.bottom() { return false }
+    } else {
+        let t1 = (r.y - ay) / dy
+        let t2 = (r.bottom() - ay) / dy
+        let a = std.f64.min(t1, t2)
+        let b = std.f64.max(t1, t2)
+        if a > lo { lo = a }
+        if b < hi { hi = b }
+    }
+    lo < hi
+}
+
+priv fn quad_point(ax: f64, ay: f64, cx: f64, cy: f64, bx: f64, by: f64, t: f64) -> (f64, f64) {
+    let u = 1.0 - t
+    (u * u * ax + 2.0 * u * t * cx + t * t * bx, u * u * ay + 2.0 * u * t * cy + t * t * by)
+}
+
+/// Node checks all links of one map may spend on finding a clear way. A map with more links and
+/// nodes than this allows is too full to read either way, and its last links are drawn straight.
+priv const LOOKS: u64 = 1_000_000
+
+priv fn route_blocked(mut looks: u64, model: Model, px: Vec<f64>, py: Vec<f64>, ax: f64, ay: f64, cx: f64, cy: f64, bx: f64, by: f64, from_i: u64, to_i: u64) -> bool {
+    // The curve stays between its ends and control point.
+    let left = std.f64.min(std.f64.min(ax, bx), cx)
+    let right = std.f64.max(std.f64.max(ax, bx), cx)
+    let top = std.f64.min(std.f64.min(ay, by), cy)
+    let bottom = std.f64.max(std.f64.max(ay, by), cy)
+    for k in 0..model.nodes.len() {
+        if looks == 0 { return true }
+        looks -= 1
+        if k == from_i || k == to_i { continue }
+        if px[k] + 12.0 < left || px[k] - 12.0 > right || py[k] + 12.0 < top || py[k] - 12.0 > bottom { continue }
+        let n = model.nodes[k]
+        if n.class_name == "anchor" { continue }
+        let half = node_half(n)
+        let body = scene.Rect { x: px[k] - half + 1.0, y: py[k] - half + 1.0, w: 2.0 * half - 2.0, h: 2.0 * half - 2.0 }
+        let prev = quad_point(ax, ay, cx, cy, bx, by, 0.0)
+        for step in 1..=16u64 {
+            let cur = quad_point(ax, ay, cx, cy, bx, by, step.to_f64() / 16.0)
+            if seg_crosses_rect(prev.0, prev.1, cur.0, cur.1, body) { return true }
+            prev = cur
+        }
+    }
+    false
+}
+
+pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let natural = dimension(src, model.size_w, "wardley-beta.width", 900.0)
+    let result = draw_plot(model, src, options, m, natural, natural, false)
+    let available = options.max_width
+    let .Some(avail) = available else { return result }
+    if !(avail > 0.0) || !std.f64.is_finite(avail) || result.width <= avail { return result }
+    let floor = std.f64.min(160.0, natural)
+    let mut_plot = natural
+    let mut_result = draw_plot(model, src, options, m, mut_plot, natural, true)
+    let round: u64 = 0
+    while round < 3 && mut_result.width > avail && mut_plot > floor {
+        mut_plot = std.f64.max(floor, mut_plot - (mut_result.width - avail))
+        mut_result = draw_plot(model, src, options, m, mut_plot, natural, true)
+        round += 1
+    }
+    if mut_result.width < result.width { mut_result } else { result }
+}
+
+priv fn draw_force<M: scene.Measure>(mut s: scene.Scene, mut bounds: Bounds, f: WForce, forward: bool, plot_w: f64, plot_h: f64, tiny: f64, m: M) {
+    let x = f.x / 100.0 * plot_w
+    let y = plot_h - f.y / 100.0 * plot_h
+    let half = FORCE_HEIGHT / 2.0
+    let tip = if forward { x + FORCE_WIDTH } else { x }
+    let tail = if forward { x } else { x + FORCE_WIDTH }
+    let neck = if forward { x + FORCE_WIDTH - FORCE_HEAD } else { x + FORCE_HEAD }
+    let segs: Vec<scene.Seg> = []
+    segs.push(.Move { x: tail, y: y - half })
+    segs.push(.Line { x: neck, y: y - half })
+    segs.push(.Line { x: neck, y: y - half - 8.0 })
+    segs.push(.Line { x: tip, y })
+    segs.push(.Line { x: neck, y: y + half + 8.0 })
+    segs.push(.Line { x: neck, y: y + half })
+    segs.push(.Line { x: tail, y: y + half })
+    segs.push(.Close)
+    grow(mut bounds, x, y - half - 8.0, x + FORCE_WIDTH, y + half + 8.0)
+    let class = if forward { "wardley-accelerator" } else { "wardley-deaccelerator" }
+    s.open(scene.Group { class: class, id: f.name.clone() })
+    s.shape(scene.Shape { geom: .Path { segs }, fill: .Surface, stroke: .Line, width: 1.0 })
+    let label = text_label(f.name.clone(), tiny + 1.0, 160.0, true, m)
+    emit_centered(mut s, mut bounds, label, x + FORCE_WIDTH / 2.0, y + half + 8.0 + 12.0, "force-label", f.name, .Ink)
+    s.close()
+}
+
+priv fn draw_plot<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M, plot_w: f64, natural_w: f64, tight: bool) -> scene.Scene {
+    let size = options.font_size
+    let small = std.f64.round(size * 0.8125)
+    let tiny = std.f64.round(size * 0.6875)
+    let pad = options.padding
+    let plot_h = dimension(src, model.size_h, "wardley-beta.height", 600.0) * std.f64.max(0.75, plot_w / natural_w)
+    let show_grid = src.flag("wardley-beta.showGrid") == .Some(true)
+
+    let title_text = match model.title { .Some(t) => t.clone(), .None => "" }
+    let title_max = if tight { std.f64.max(80.0, plot_w) } else { 4000.0 }
+    let title = text_label(title_text, size, title_max, true, m)
+    let title_h = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+
+    let s = scene.Scene { kind: "wardley", width: 1.0, height: 1.0 }
+    let bounds = Bounds { min_x: 0.0, min_y: 0.0, max_x: plot_w, max_y: plot_h }
+    let large_max = if tight { std.f64.max(64.0, plot_w / 2.0) } else { 4000.0 }
+
+    // Stages and axis frame.
+    let stages = if model.stages.is_empty() { default_stages() } else { model.stages.clone() }
+    let boundaries = model.boundaries.clone()
+    let custom = boundaries.len() == stages.len() && boundaries.len() > 0
+
+    let frame_segs: Vec<scene.Seg> = []
+    let mut_previous = 0.0
+    let mut_stage_bottom = plot_h
+    s.open(scene.Group { class: "wardley-frame" })
+    // Frame paths are drawn after computing stage labels; collect stage labels separately.
+    let stage_labels: Vec<(scene.Label, f64)> = []
+    for i in 0..stages.len() {
+        let start = if custom { mut_previous } else { i.to_f64() / stages.len().to_f64() }
+        let end = if custom { clamp(boundaries[i], 0.0, 1.0) } else { (i.to_f64() + 1.0) / stages.len().to_f64() }
+        mut_previous = end
+        if i > 0 {
+            frame_segs.push(.Move { x: start * plot_w, y: 0.0 })
+            frame_segs.push(.Line { x: start * plot_w, y: plot_h })
+        }
+        let max_lab = std.f64.max(48.0, std.f64.abs(end - start) * plot_w - 12.0)
+        let label = text_label(stages[i].clone(), small, max_lab, false, m)
+        let lx = ((start + end) / 2.0) * plot_w
+        if plot_h + 8.0 + label.height > mut_stage_bottom { mut_stage_bottom = plot_h + 8.0 + label.height }
+        stage_labels.push((label, lx))
+    }
+    if show_grid {
+        for i in 1..4 {
+            let x = plot_w * i.to_f64() / 4.0
+            frame_segs.push(.Move { x, y: 0.0 })
+            frame_segs.push(.Line { x, y: plot_h })
+            let y = plot_h * i.to_f64() / 4.0
+            frame_segs.push(.Move { x: 0.0, y })
+            frame_segs.push(.Line { x: plot_w, y })
+        }
+    }
+    // Axis path.
+    let axis_segs: Vec<scene.Seg> = []
+    axis_segs.push(.Move { x: 0.0, y: 0.0 })
+    axis_segs.push(.Line { x: 0.0, y: plot_h })
+    axis_segs.push(.Line { x: plot_w, y: plot_h })
+    if !frame_segs.is_empty() {
+        s.shape(scene.Shape { geom: .Path { segs: frame_segs }, stroke: .Border, width: 1.0, dash: .Dashed })
+    }
+    s.shape(scene.Shape { geom: .Path { segs: axis_segs }, stroke: .Line, width: 1.0 })
+    s.close()
+
+    for i in 0..stage_labels.len() {
+        emit_centered(mut s, mut bounds, stage_labels[i].0, stage_labels[i].1, plot_h + 8.0 + stage_labels[i].0.height / 2.0, "wardley-stage-label", "", .Muted)
+    }
+
+    let x_title = text_label("Evolution", small, 4000.0, true, m)
+    let y_title = text_label("Visibility", small, 4000.0, true, m)
+    let x_title_cy = mut_stage_bottom + 6.0 + x_title.height / 2.0
+    emit_centered(mut s, mut bounds, x_title, plot_w / 2.0, x_title_cy, "wardley-axis-label", "x-title", .Ink)
+    emit_turned(mut s, mut bounds, y_title, -16.0, plot_h / 2.0, "wardley-axis-label", .Ink)
+    grow(mut bounds, -16.0 - y_title.height / 2.0 - 4.0, 0.0, 0.0, 0.0)
+    let legend_top = mut_stage_bottom + 6.0 + x_title.height + 10.0
+
+    // Positions in projected pixels.
+    let px: Vec<f64> = []
+    let py: Vec<f64> = []
+    for n in model.nodes {
+        px.push(n.x / 100.0 * plot_w)
+        py.push(plot_h - n.y / 100.0 * plot_h)
+    }
+
+    // Pipelines.
+    for p in model.pipelines {
+        // parts: indices with x positions
+        let part_idx: Vec<u64> = []
+        for cid in p.component_ids {
+            if find_node(model.nodes, cid) is .Some(k) { part_idx.push(k) }
+        }
+        if part_idx.is_empty() { continue }
+        // Stable insertion sort by x.
+        let order: Vec<u64> = []
+        for k in part_idx {
+            let pos = order.len()
+            for j in 0..order.len() {
+                if px[k] < px[order[j]] { pos = j; break }
+            }
+            if pos == order.len() { order.push(k) } else {
+                order.push(k)
+                let q = order.len() - 1
+                while q > pos {
+                    let prev = order[q - 1]
+                    order[q] = prev
+                    q -= 1
+                }
+                order[pos] = k
+            }
+        }
+        let left_x = px[order[0]]
+        let right_x = px[order[order.len() - 1]]
+        let yy = py[order[0]]
+        let top = yy - 2.0 * R
+        if find_node(model.nodes, p.node_id) is .Some(pi) {
+            px[pi] = (left_x + right_x) / 2.0
+            py[pi] = top - SQUARE / 6.0
+        }
+        let rect = scene.Rect { x: left_x - PIPELINE_PAD, y: top, w: right_x - left_x + 2.0 * PIPELINE_PAD, h: 4.0 * R }
+        grow(mut bounds, rect.x, rect.y, rect.right(), rect.bottom())
+        s.open(scene.Group { role: .Cluster, class: "wardley-pipeline", id: "pipeline-${p.node_id}", bounds: .Some(rect) })
+        s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill: .Surface, stroke: .Border, width: 1.0 })
+        if order.len() > 1 {
+            s.shape(scene.Shape {
+                geom: .Path { segs: [.Move { x: left_x, y: yy }, .Line { x: right_x, y: yy }] },
+                stroke: .Line, width: 1.0, dash: .Dashed,
+            })
+        }
+        s.close()
+    }
+
+    // Anchor labels cache.
+    let anchor_labels: Vec<scene.Label> = []
+    for i in 0..model.nodes.len() {
+        if model.nodes[i].class_name == "anchor" {
+            anchor_labels.push(text_label(model.nodes[i].label.clone(), small, large_max, true, m))
+        } else {
+            anchor_labels.push(scene.Label {})
+        }
+    }
+
+    // Link geometry and drawing.
+    let taken: Vec<u8> = Vec.filled(model.nodes.len(), 0u8)
+    let looks = LOOKS
+    for link in model.links {
+        let from_opt = find_node(model.nodes, link.source)
+        let to_opt = find_node(model.nodes, link.target)
+        let .Some(from_i) = from_opt else { continue }
+        let .Some(to_i) = to_opt else { continue }
+        if from_i == to_i { continue }
+        if is_member(model, link.target, link.source) { continue }
+        let dx = px[to_i] - px[from_i]
+        let dy = py[to_i] - py[from_i]
+        let distance = std.f64.hypot(dx, dy)
+        if distance < 0.01 { continue }
+        let ux = dx / distance
+        let uy = dy / distance
+        let start = reach(model.nodes[from_i], anchor_labels[from_i].clone(), ux, uy, small)
+        let end = reach(model.nodes[to_i], anchor_labels[to_i].clone(), ux, uy, small)
+        if start + end >= distance { continue }
+        if std.f64.abs(ux) >= 0.25 && std.f64.abs(uy) >= 0.25 {
+            let bit_from: u8 = if ux > 0.0 { if uy < 0.0 { 1u8 } else { 2u8 } } else { if uy < 0.0 { 4u8 } else { 8u8 } }
+            taken[from_i] = taken[from_i] | bit_from
+            let bu = -ux; let bv = -uy
+            let bit_to: u8 = if bu > 0.0 { if bv < 0.0 { 1u8 } else { 2u8 } } else { if bv < 0.0 { 4u8 } else { 8u8 } }
+            taken[to_i] = taken[to_i] | bit_to
+        }
+        let x1 = px[from_i] + ux * start
+        let y1 = py[from_i] + uy * start
+        let x2 = px[to_i] - ux * end
+        let y2 = py[to_i] - uy * end
+        let mut_x1 = x1; let mut_y1 = y1; let mut_x2 = x2; let mut_y2 = y2
+        let heads: Vec<Vec<scene.Seg>> = []
+        let flow = match link.flow { .Some(f) => f.clone(), .None => "" }
+        let fwd = flow == "forward" || flow == "bidirectional"
+        let bwd = flow == "backward" || flow == "bidirectional"
+        if fwd {
+            heads.push(arrow_segs(mut_x2, mut_y2, ux, uy))
+            mut_x2 -= ux * 7.0
+            mut_y2 -= uy * 7.0
+        }
+        if bwd {
+            heads.push(arrow_segs(mut_x1, mut_y1, -ux, -uy))
+            mut_x1 += ux * 7.0
+            mut_y1 += uy * 7.0
+        }
+        let from_ref = if model.nodes[from_i].class_name == "anchor" { "" } else { model.nodes[from_i].id.clone() }
+        let to_ref = if model.nodes[to_i].class_name == "anchor" { "" } else { model.nodes[to_i].id.clone() }
+        // Route around other nodes: Pele draws a straight line even when it crosses a
+        // component, which hides the line and makes the wrong connections look joined.
+        let mid_x = (mut_x1 + mut_x2) / 2.0
+        let mid_y = (mut_y1 + mut_y2) / 2.0
+        let rdx = mut_x2 - mut_x1
+        let rdy = mut_y2 - mut_y1
+        let rlen0 = std.f64.hypot(rdx, rdy)
+        let rlen = if rlen0 > 0.000001 { rlen0 } else { 1.0 }
+        let rnx = -rdy / rlen
+        let rny = rdx / rlen
+        let ctrl_x = mid_x
+        let ctrl_y = mid_y
+        let mut_ctrl_x = ctrl_x
+        let mut_ctrl_y = ctrl_y
+        let offsets: [f64; 13] = [0.0, 24.0, -24.0, 48.0, -48.0, 80.0, -80.0, 128.0, -128.0, 190.0, -190.0, 260.0, -260.0]
+        let found_route = for off in offsets {
+            let cx = mid_x + rnx * off
+            let cy = mid_y + rny * off
+            if looks == 0 { break false }
+            if !route_blocked(mut looks, model, px, py, mut_x1, mut_y1, cx, cy, mut_x2, mut_y2, from_i, to_i) {
+                mut_ctrl_x = cx
+                mut_ctrl_y = cy
+                break true
+            }
+        } else { false }
+        if !found_route { mut_ctrl_x = mid_x; mut_ctrl_y = mid_y }
+        let min_rx = std.f64.min(std.f64.min(mut_x1, mut_x2), mut_ctrl_x)
+        let max_rx = std.f64.max(std.f64.max(mut_x1, mut_x2), mut_ctrl_x)
+        let min_ry = std.f64.min(std.f64.min(mut_y1, mut_y2), mut_ctrl_y)
+        let max_ry = std.f64.max(std.f64.max(mut_y1, mut_y2), mut_ctrl_y)
+        grow(mut bounds, min_rx - 2.0, min_ry - 2.0, max_rx + 2.0, max_ry + 2.0)
+        s.open(scene.Group { role: .Edge, class: "edge", id: "${link.source}-${link.target}", from: from_ref, to: to_ref })
+        s.shape(scene.Shape {
+            geom: .Path { segs: [.Move { x: mut_x1, y: mut_y1 }, .Quad { cx: mut_ctrl_x, cy: mut_ctrl_y, x: mut_x2, y: mut_y2 }] },
+            stroke: .Line, width: 1.0, dash: if link.dashed { .Dashed } else { .Solid },
+        })
+        for h in heads {
+            s.shape(scene.Shape { geom: .Path { segs: h.clone() }, fill: .Line })
+        }
+        if link.label is .Some(raw) {
+            let label = text_label(raw, tiny + 1.0, 200.0, false, m)
+            let side = if ux >= 0.0 { 1.0 } else { -1.0 }
+            let cpx = uy * side
+            let cpy = -ux * side
+            let away = 5.0 + std.f64.abs(cpx) * label.width / 2.0 + std.f64.abs(cpy) * label.height / 2.0
+            let cx = (px[from_i] + px[to_i]) / 2.0 + cpx * away
+            let cy = (py[from_i] + py[to_i]) / 2.0 + cpy * away
+            emit_centered(mut s, mut bounds, label, cx, cy, "edge-label", "", .Muted)
+        }
+        s.close()
+    }
+
+    // Evolution trends.
+    for trend in model.trends {
+        let .Some(origin_i) = find_node(model.nodes, trend.node_id) else { continue }
+        let tx = trend.target_x / 100.0 * plot_w
+        let ty = plot_h - trend.target_y / 100.0 * plot_h
+        let dx = tx - px[origin_i]
+        let dy = ty - py[origin_i]
+        let distance = std.f64.hypot(dx, dy)
+        let has_arrow = distance > 0.0 && distance > reach(model.nodes[origin_i], anchor_labels[origin_i].clone(), dx / distance, dy / distance, small) + R + 4.0
+        s.open(scene.Group { class: "wardley-trend", id: trend.node_id.clone() })
+        if has_arrow {
+            let ux = dx / distance
+            let uy = dy / distance
+            let start = reach(model.nodes[origin_i], anchor_labels[origin_i].clone(), ux, uy, small)
+            let ex = tx - ux * (R + 2.0)
+            let ey = ty - uy * (R + 2.0)
+            let line_end_x = ex - ux * 7.0
+            let line_end_y = ey - uy * 7.0
+            s.shape(scene.Shape {
+                geom: .Path { segs: [.Move { x: px[origin_i] + ux * start, y: py[origin_i] + uy * start }, .Line { x: line_end_x, y: line_end_y }] },
+                stroke: .Accent, width: 1.0, dash: .Dashed,
+            })
+            s.shape(scene.Shape { geom: .Path { segs: arrow_segs(ex, ey, ux, uy) }, fill: .Accent })
+        }
+        s.shape(scene.Shape { geom: .Ellipse { cx: tx, cy: ty, rx: R, ry: R }, fill: .Background, stroke: .Accent, width: 1.0 })
+        s.close()
+        grow(mut bounds, tx - R, ty - R, tx + R, ty + R)
+    }
+
+    // Nodes.
+    for i in 0..model.nodes.len() {
+        let node = model.nodes[i]
+        let x = px[i]
+        let y = py[i]
+        let is_anchor = node.class_name == "anchor"
+        let strategy = match node.source_strategy { .Some(s) => s.clone(), .None => "" }
+        let has_strategy = !strategy.is_empty()
+        let is_parent = node.is_pipeline_parent
+        let in_pipeline = node.in_pipeline
+        let label_offset_x = node.label_offset_x
+        let label_offset_y = node.label_offset_y
+
+        let node_class = if is_anchor { "wardley-anchor" } else if is_parent { "wardley-pipeline-parent" } else if in_pipeline { "wardley-pipeline-component" } else { "wardley-component" }
+        let shape_fill: scene.Paint = if !has_strategy { .Background }
+            else if strategy == "outsource" { .Muted }
+            else if strategy == "buy" { .SurfaceAlt }
+            else if strategy == "build" { .Surface }
+            else { .Background }
+        if is_anchor {
+            let ax = match label_offset_x { .Some(v) => clamp(v, -5000.0, 5000.0), .None => 0.0 }
+            let ay = match label_offset_y { .Some(v) => clamp(v, -5000.0, 5000.0), .None => -3.0 }
+            let cx_a = x + ax
+            let cy_a = y + ay
+            let label = anchor_labels[i]
+            let r = scene.Rect { x: cx_a - label.width / 2.0 - 2.0, y: cy_a - label.height / 2.0 - 2.0, w: label.width + 4.0, h: label.height + 4.0 }
+            s.open(scene.Group { role: .Label, class: "node ${node_class}", id: node.id.clone(), bounds: .Some(r) })
+            scene.put(mut s, label, cx_a, cy_a, .Middle, .Ink)
+            s.close()
+            grow(mut bounds, cx_a - label.width / 2.0, cy_a - label.height / 2.0, cx_a + label.width / 2.0, cy_a + label.height / 2.0)
+        } else {
+            // Geometric bounds for the node.
+            let mut_half: f64 = if has_strategy { 12.0 } else if is_parent { 6.0 } else { 6.0 }
+            let nr = scene.Rect { x: x - mut_half, y: y - mut_half, w: 2.0 * mut_half, h: 2.0 * mut_half }
+            s.open(scene.Group { role: .Node, class: "node ${node_class}", id: node.id.clone(), bounds: .Some(nr) })
+            if has_strategy {
+                s.shape(scene.Shape { geom: .Ellipse { cx: x, cy: y, rx: 2.0 * R, ry: 2.0 * R }, fill: shape_fill, stroke: .Line, width: 1.0 })
+            }
+            if strategy == "market" {
+                let tri = 1.2 * R
+                let bx = tri * std.f64.cos(std.f64.PI / 6.0)
+                let by = y + tri * std.f64.sin(std.f64.PI / 6.0)
+                let tri_segs: Vec<scene.Seg> = []
+                tri_segs.push(.Move { x, y: y - tri })
+                tri_segs.push(.Line { x: x - bx, y: by })
+                tri_segs.push(.Line { x: x + bx, y: by })
+                tri_segs.push(.Close)
+                s.shape(scene.Shape { geom: .Path { segs: tri_segs }, stroke: .Line, width: 1.0 })
+                let dot = 0.7 * R
+                for corner in [(x, y - tri), (x - bx, by), (x + bx, by)] {
+                    s.shape(scene.Shape { geom: .Ellipse { cx: corner.0, cy: corner.1, rx: dot, ry: dot }, fill: .Background, stroke: .Line, width: 1.0 })
+                }
+            } else if is_parent {
+                let sq = scene.Rect { x: x - SQUARE / 2.0, y: y - SQUARE / 2.0, w: SQUARE, h: SQUARE }
+                s.shape(scene.Shape { geom: .Box { rect: sq, radius: 0.0 }, fill: .Background, stroke: .Line, width: 1.0 })
+            } else if !is_anchor {
+                s.shape(scene.Shape { geom: .Ellipse { cx: x, cy: y, rx: R, ry: R }, fill: .Background, stroke: .Line, width: 1.0 })
+            }
+            if node.inertia {
+                let base_off = if is_parent { SQUARE / 2.0 } else { R }
+                let off = base_off + 10.0 + (if has_strategy { R + 4.0 } else { 0.0 })
+                let ir = scene.Rect { x: x + off, y: y - R, w: 4.0, h: 2.0 * R }
+                s.shape(scene.Shape { geom: .Box { rect: ir, radius: 0.0 }, fill: .Line })
+            }
+            s.close()
+            // Caption outside the node group.
+            let label = text_label(node.label.clone(), small, large_max, false, m)
+            let attrs = "wardley-label"
+            let ox_opt: Option<f64> = match label_offset_x { .Some(v) => .Some(clamp(v, -5000.0, 5000.0)), .None => .None }
+            let oy_opt: Option<f64> = match label_offset_y { .Some(v) => .Some(clamp(v, -5000.0, 5000.0)), .None => .None }
+            let lift = LABEL_OFFSET + (if has_strategy { 10.0 } else { 0.0 })
+            if ox_opt is .Some(_) || oy_opt is .Some(_) {
+                let lx = x + (ox_opt ?? lift)
+                let ly = y + (oy_opt ?? -lift)
+                emit_starting(mut s, mut bounds, label, lx, ly, attrs, node.id, .Ink)
+            } else if in_pipeline {
+                let cy = y + 2.0 * R + 4.0 + label.height / 2.0
+                emit_centered(mut s, mut bounds, label, x, cy, attrs, node.id, .Ink)
+            } else {
+                let busy = taken[i]
+                let corner: u8 = if busy & 1 == 0 { 1 } else if busy & 2 == 0 { 2 } else if busy & 4 == 0 { 4 } else if busy & 8 == 0 { 8 } else { 1 }
+                let right = corner == 1 || corner == 2
+                let up = corner == 1 || corner == 4
+                let lx = if right { x + lift } else { x - lift - label.width }
+                let ly = if up { y - lift } else { y + lift + small * 0.75 }
+                emit_starting(mut s, mut bounds, label, lx, ly, attrs, node.id, .Ink)
+            }
+        }
+        grow(mut bounds, x - 2.0 * R, y - 2.0 * R, x + 2.0 * R + 20.0, y + 2.0 * R)
+    }
+
+    // Annotations: numbered circles and the list box.
+    for ann in model.annotations {
+        let label = text_label("${ann.number}", tiny, 4000.0, true, m)
+        let ax = ann.x / 100.0 * plot_w
+        let ay = plot_h - ann.y / 100.0 * plot_h
+        let r = std.f64.max(10.0, label.width / 2.0 + 4.0)
+        grow(mut bounds, ax - r, ay - r, ax + r, ay + r)
+        s.open(scene.Group { class: "wardley-annotation", id: "${ann.number}" })
+        s.shape(scene.Shape { geom: .Ellipse { cx: ax, cy: ay, rx: r, ry: r }, fill: .Background, stroke: .Line, width: 1.0 })
+        let lr = label_rect(label, ax - label.width / 2.0, ay)
+        s.open(scene.Group { role: .Label, class: "annotation-label", id: "${ann.number}", bounds: .Some(lr) })
+        scene.put(mut s, label, ax, ay, .Middle, .Ink)
+        s.close()
+        s.close()
+    }
+    let listed = list_sorted(model.annotations)
+    if !listed.is_empty() {
+        let lines: Vec<scene.Label> = []
+        let mut_w = 0.0
+        let mut_h = 0.0
+        let box_max = if tight { std.f64.max(80.0, plot_w - 20.0) } else { 320.0 }
+        for it in listed {
+            let line = text_label("${it.0}. ${it.1}", small, box_max, false, m)
+            if line.width > mut_w { mut_w = line.width }
+            mut_h += line.height
+            lines.push(line)
+        }
+        let bw = mut_w + 20.0
+        let bh = mut_h + 14.0
+        let bx = match model.annotations_box_x {
+            .Some(v) => clamp(v / 100.0 * plot_w, 0.0, std.f64.max(0.0, plot_w - bw)),
+            .None => 0.0,
+        }
+        let by = match model.annotations_box_y {
+            .Some(v) => clamp(plot_h - v / 100.0 * plot_h, 0.0, std.f64.max(0.0, plot_h - bh)),
+            .None => legend_top,
+        }
+        grow(mut bounds, bx, by, bx + bw, by + bh)
+        s.open(scene.Group { class: "wardley-annotations" })
+        s.shape(scene.Shape { geom: .Box { rect: scene.Rect { x: bx, y: by, w: bw, h: bh }, radius: 4.0 }, fill: .Background, stroke: .Border, width: 1.0 })
+        let mut_y = by + 7.0
+        for line in lines {
+            let baseline = mut_y + line.line_height / 2.0 + small * 0.35
+            emit_starting(mut s, mut bounds, line, bx + 10.0, baseline, "annotation-text", "", .Ink)
+            mut_y += line.height
+        }
+        s.close()
+    }
+
+    // Notes.
+    let note_max = std.f64.min(360.0, plot_w * 0.6)
+    for note in model.notes {
+        let label = text_label(note.text.clone(), small, note_max, true, m)
+        let nx = note.x / 100.0 * plot_w
+        let ny = plot_h - note.y / 100.0 * plot_h
+        emit_starting(mut s, mut bounds, label, nx, ny, "wardley-note", "", .Ink)
+    }
+
+    // Accelerators and deaccelerators.
+    for f in model.accelerators {
+        draw_force(mut s, mut bounds, f, true, plot_w, plot_h, tiny, m)
+    }
+    for f in model.deaccelerators {
+        draw_force(mut s, mut bounds, f, false, plot_w, plot_h, tiny, m)
+    }
+
+    // Compose the final canvas around the content and the title.
+    let left = std.f64.min(bounds.min_x, plot_w / 2.0 - title.width / 2.0)
+    let right = std.f64.max(bounds.max_x, plot_w / 2.0 + title.width / 2.0)
+    let tx = pad - left
+    let ty = pad + title_h - bounds.min_y
+    let total_w = std.f64.ceil(right - left + 2.0 * pad)
+    let total_h = std.f64.ceil(bounds.max_y - bounds.min_y + title_h + 2.0 * pad)
+    let name: Option<str> = if model.acc_title is .Some(t) { .Some(scene.decode_entities(t)) } else if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let out = scene.Scene { kind: "wardley", width: total_w, height: total_h, title: name, descr }
+    for item in s.items { out.items.push(translate_item(item.clone(), tx, ty)) }
+    if title.height > 0.0 {
+        out.open(scene.Group { class: "title" })
+        scene.put(mut out, title, tx + plot_w / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+        out.close()
+    }
+    out
+}

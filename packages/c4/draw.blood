@@ -1,0 +1,1371 @@
+/// C4 diagram measuring, layout and drawing.
+namespace c4
+
+priv const STUB: f64 = 8.0
+priv const MARGIN_EDGE: f64 = 0.5
+priv const LINE_GAP: f64 = 2.0
+priv const BOUND_PAD_BOTTOM: f64 = 24.0
+priv const ROUTE_BUDGET: u64 = 1_500_000
+
+pub struct Conf {
+    pub base: f64,
+    pub tiny: f64,
+    pub small: f64,
+    pub shape_w: f64,
+    pub wrap: f64,
+    pub gap_x: f64,
+    pub gap_y: f64,
+    pub bgap_x: f64,
+    pub bgap_y: f64,
+    pub bpad: f64,
+    pub header_wrap: f64,
+    pub pad_out: f64,
+}
+
+priv fn make_conf(options: scene.Options, tight: bool, avail: Option<f64>, shape_cols: u64) -> Conf {
+    let base = if std.f64.is_finite(options.font_size) && options.font_size >= 4.0 && options.font_size <= 200.0 { options.font_size } else { 16.0 }
+    let pad_out = if std.f64.is_finite(options.padding) && options.padding >= 0.0 && options.padding <= 500.0 { options.padding } else { 8.0 }
+    let mut_gap_x = if tight { 32.0 } else { 120.0 }
+    let mut_gap_y = if tight { 26.0 } else { 56.0 }
+    let mut_bgap_x = if tight { 26.0 } else { 56.0 }
+    let mut_bgap_y = if tight { 26.0 } else { 54.0 }
+    let mut_bpad = if tight { 14.0 } else { 24.0 }
+    let mut_shape_w = 216.0
+    if tight {
+        if avail is .Some(w) && std.f64.is_finite(w) && w > 2.0 * pad_out {
+            let cols = std.f64.max(1.0, std.f64.min(shape_cols.to_f64(), 4.0))
+            let target = (w - 2.0 * pad_out - 2.0 * mut_bpad - (cols - 1.0) * mut_gap_x) / cols
+            mut_shape_w = std.f64.clamp(target, 132.0, 216.0)
+        }
+    }
+    let wrap = std.f64.max(60.0, mut_shape_w - 36.0)
+    Conf {
+        base,
+        tiny: std.f64.max(7.0, std.f64.round(base * 0.75)),
+        small: std.f64.max(8.0, std.f64.round(base * 0.8125)),
+        shape_w: mut_shape_w,
+        wrap,
+        gap_x: mut_gap_x, gap_y: mut_gap_y,
+        bgap_x: mut_bgap_x, bgap_y: mut_bgap_y,
+        bpad: mut_bpad,
+        header_wrap: std.f64.max(180.0, mut_shape_w * 1.5),
+        pad_out,
+    }
+}
+
+pub struct ShapeView {
+    pub type_label: scene.Label,
+    pub label: scene.Label,
+    pub techn_label: scene.Label,
+    pub descr_label: scene.Label,
+    pub w: f64,
+    pub h: f64,
+    pub body_y: f64,
+    pub body_h: f64,
+    pub start_y: f64,
+    pub cat: str,
+    pub external: bool,
+}
+
+pub struct BoundView {
+    pub title: scene.Label,
+    pub type_label: scene.Label,
+    pub techn: scene.Label,
+    pub descr: scene.Label,
+    pub header_h: f64,
+    pub header_max_w: f64,
+}
+
+pub struct RelView {
+    pub from_id: str,
+    pub to_id: str,
+    pub edge_id: str,
+    pub points: Vec<flowchart.P>,
+    pub label: scene.Label,
+    pub techn: scene.Label,
+    pub label_rect: Option<scene.Rect>,
+    pub start_arrow: bool,
+    pub end_arrow: bool,
+    pub line_color: scene.Paint,
+    pub text_color: scene.Paint,
+    pub link: Option<str>,
+}
+
+pub struct Built {
+    pub width: f64,
+    pub height: f64,
+    pub title_name: Option<str>,
+    pub descr: Option<str>,
+    pub title_label: scene.Label,
+    pub pad: f64,
+    pub views: Vec<ShapeView>,
+    pub bviews: Vec<BoundView>,
+    pub shape_rects: Vec<scene.Rect>,
+    pub boundary_rects: Vec<scene.Rect>,
+    pub hidden_shape: Vec<bool>,
+    pub hidden_bound: Vec<bool>,
+    pub rels: Vec<RelView>,
+    pub ox: f64,
+    pub oy: f64,
+}
+
+priv fn stack_height(a: scene.Label, b: scene.Label, c: scene.Label, d: scene.Label) -> f64 {
+    let total = 0.0
+    let n: u64 = 0
+    if a.height > 0.0 { if n > 0 { total += LINE_GAP }; total += a.height; n += 1 }
+    if b.height > 0.0 { if n > 0 { total += LINE_GAP }; total += b.height; n += 1 }
+    if c.height > 0.0 { if n > 0 { total += LINE_GAP }; total += c.height; n += 1 }
+    if d.height > 0.0 { if n > 0 { total += LINE_GAP }; total += d.height; n += 1 }
+    total
+}
+
+priv fn kind_base(kind: str) -> str {
+    if kind.ends_with("_ext") { kind[0..kind.len() - 4].clone() } else { kind.clone() }
+}
+
+priv fn kind_external(kind: str) -> bool { kind.ends_with("_ext") }
+
+priv fn kind_spaced(base: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < base.len() {
+        if base.byte(i) == 95 { out.push(" "); i += 1 }
+        else {
+            let cl = std.text.cluster_at(base, i)
+            let end = std.num.max(cl.end, i + 1)
+            out.push(base[i..end].clone())
+            i = end
+        }
+    }
+    out
+}
+
+priv fn kind_display(kind: str) -> str {
+    let base = kind_base(kind)
+    let spaced = kind_spaced(base)
+    if kind_external(kind) { "external $spaced" } else { spaced }
+}
+
+priv fn base_category(kind: str) -> str {
+    let b = kind_base(kind)
+    if b == "person" { return "person" }
+    if b.ends_with("_db") { return "db" }
+    if b.ends_with("_queue") { return "queue" }
+    "rect"
+}
+
+priv fn category_of(model: Model, shape: Shape) -> str {
+    let cat = base_category(shape.kind)
+    let tags_low = lower(shape.tags)
+    for part in tags_low.split(",") {
+        let t = part.trim().clone()
+        if t == "cylinder" || t == "database" || t == "db" { cat = "db" }
+        else if t == "queue" { cat = "queue" }
+        else if t == "person" { cat = "person" }
+        else if t == "rect" || t == "rectangle" || t == "box" { cat = "rect" }
+    }
+    let spr = lower(shape.sprite)
+    if spr == "queue" { cat = "queue" }
+    else if spr == "cylinder" || spr == "database" || spr == "db" { cat = "db" }
+    else if spr == "person" { cat = "person" }
+    if model.elem_shape.lookup(shape.alias.clone()) is .Some(ov) {
+        let o = lower(ov)
+        if o.contains("person") { cat = "person" }
+        else if o.contains("cyl") || o.contains("db") || o.contains("database") { cat = "db" }
+        else if o.contains("queue") { cat = "queue" }
+        else if o.contains("rect") || o.contains("box") { cat = "rect" }
+    }
+    cat
+}
+
+struct RelAnchor {
+    pub ax: f64,
+    pub ay: f64,
+    pub bx: f64,
+    pub by: f64,
+    pub dax: f64,
+    pub day: f64,
+    pub dbx: f64,
+    pub dby: f64,
+    pub horiz: bool,
+    pub vert: bool,
+}
+
+priv fn clip_ray(r: scene.Rect, cx: f64, cy: f64, ux: f64, uy: f64) -> (f64, f64) {
+    let tx = if std.f64.abs(ux) > 1.0e-9 { (r.w / 2.0) / std.f64.abs(ux) } else { 1.0e30 }
+    let ty = if std.f64.abs(uy) > 1.0e-9 { (r.h / 2.0) / std.f64.abs(uy) } else { 1.0e30 }
+    let t = std.f64.min(tx, ty)
+    (cx + ux * t, cy + uy * t)
+}
+
+priv fn clip_line_rect(px: f64, py: f64, ux: f64, uy: f64, r: scene.Rect, want_exit: bool) -> Option<(f64, f64)> {
+    let mut_lo = -1.0e30
+    let mut_hi = 1.0e30
+    for axis in 0..2 {
+        let p = if axis == 0 { px } else { py }
+        let d = if axis == 0 { ux } else { uy }
+        let r0 = if axis == 0 { r.x } else { r.y }
+        let r1 = if axis == 0 { r.right() } else { r.bottom() }
+        if std.f64.abs(d) < 1.0e-12 {
+            if p < r0 || p > r1 { return .None }
+        } else {
+            let t1 = (r0 - p) / d
+            let t2 = (r1 - p) / d
+            let a0 = std.f64.min(t1, t2)
+            let a1 = std.f64.max(t1, t2)
+            if a0 > mut_lo { mut_lo = a0 }
+            if a1 < mut_hi { mut_hi = a1 }
+            if mut_lo > mut_hi { return .None }
+        }
+    }
+    if want_exit { return .Some((px + ux * mut_hi, py + uy * mut_hi)) }
+    .Some((px + ux * mut_lo, py + uy * mut_lo))
+}
+
+priv fn rel_anchors(fr: scene.Rect, tr: scene.Rect) -> RelAnchor {
+    let fcx = fr.x + fr.w / 2.0
+    let fcy = fr.y + fr.h / 2.0
+    let tcx = tr.x + tr.w / 2.0
+    let tcy = tr.y + tr.h / 2.0
+    let dx = tcx - fcx
+    let dy = tcy - fcy
+    let ox = std.f64.min(fr.right(), tr.right()) - std.f64.max(fr.x, tr.x)
+    let oy = std.f64.min(fr.bottom(), tr.bottom()) - std.f64.max(fr.y, tr.y)
+    let fr_in_tr = fr.x >= tr.x - 0.5 && fr.y >= tr.y - 0.5 && fr.right() <= tr.right() + 0.5 && fr.bottom() <= tr.bottom() + 0.5
+    let tr_in_fr = tr.x >= fr.x - 0.5 && tr.y >= fr.y - 0.5 && tr.right() <= fr.right() + 0.5 && tr.bottom() <= fr.bottom() + 0.5
+    if fr_in_tr || tr_in_fr {
+        let vx = if fr_in_tr { fcx - tcx } else { tcx - fcx }
+        let vy = if fr_in_tr { fcy - tcy } else { tcy - fcy }
+        let len = std.f64.hypot(vx, vy)
+        let mut_ux = 1.0
+        let mut_uy = 0.0
+        if len > 1.0e-6 { mut_ux = vx / len; mut_uy = vy / len }
+        let ox_u = 0.0 - mut_ux
+        let oy_u = 0.0 - mut_uy
+        if fr_in_tr {
+            let a = clip_ray(fr, fcx, fcy, ox_u, oy_u)
+            let b = clip_ray(tr, tcx, tcy, ox_u, oy_u)
+            return RelAnchor {
+                ax: a.0, ay: a.1, bx: b.0, by: b.1,
+                dax: ox_u, day: oy_u, dbx: mut_ux, dby: mut_uy,
+                horiz: false, vert: false,
+            }
+        }
+        let a = clip_ray(fr, fcx, fcy, ox_u, oy_u)
+        let b = clip_ray(tr, tcx, tcy, ox_u, oy_u)
+        return RelAnchor {
+            ax: a.0, ay: a.1, bx: b.0, by: b.1,
+            dax: mut_ux, day: mut_uy, dbx: ox_u, dby: oy_u,
+            horiz: false, vert: false,
+        }
+    }
+    if ox > 0.0 && oy <= 0.0 {
+        let xlo = std.f64.max(fr.x, tr.x)
+        let xhi = std.f64.min(fr.right(), tr.right())
+        let mx = (xlo + xhi) / 2.0
+        if dy >= 0.0 {
+            return RelAnchor { ax: mx, ay: fr.bottom(), bx: mx, by: tr.y, dax: 0.0, day: 1.0, dbx: 0.0, dby: 0.0 - 1.0, horiz: false, vert: true }
+        }
+        return RelAnchor { ax: mx, ay: fr.y, bx: mx, by: tr.bottom(), dax: 0.0, day: 0.0 - 1.0, dbx: 0.0, dby: 1.0, horiz: false, vert: true }
+    }
+    if oy > 0.0 && ox <= 0.0 {
+        let ylo = std.f64.max(fr.y, tr.y)
+        let yhi = std.f64.min(fr.bottom(), tr.bottom())
+        let my = (ylo + yhi) / 2.0
+        if dx >= 0.0 {
+            return RelAnchor { ax: fr.right(), ay: my, bx: tr.x, by: my, dax: 1.0, day: 0.0, dbx: 0.0 - 1.0, dby: 0.0, horiz: true, vert: false }
+        }
+        return RelAnchor { ax: fr.x, ay: my, bx: tr.right(), by: my, dax: 0.0 - 1.0, day: 0.0, dbx: 1.0, dby: 0.0, horiz: true, vert: false }
+    }
+    // Diagonal: clip the centre-to-centre line to both borders.
+    let len = std.f64.hypot(dx, dy)
+    let mut_ux = 1.0
+    let mut_uy = 0.0
+    if len > 1.0e-6 { mut_ux = dx / len; mut_uy = dy / len }
+    let a = clip_ray(fr, fcx, fcy, mut_ux, mut_uy)
+    let b = clip_ray(tr, tcx, tcy, 0.0 - mut_ux, 0.0 - mut_uy)
+    RelAnchor {
+        ax: a.0, ay: a.1, bx: b.0, by: b.1,
+        dax: mut_ux, day: mut_uy, dbx: 0.0 - mut_ux, dby: 0.0 - mut_uy,
+        horiz: false, vert: false,
+    }
+}
+
+pub fn build<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, tight: bool, m: M) -> Built fails { scene.Error } {
+    let _ = src
+    let ns = model.shapes.len()
+    let nb = model.boundaries.len()
+    let counts: Vec<u64> = Vec.filled(nb + 1, 0u64)
+    for i in 0..ns {
+        let p = if model.shapes[i].parent is .Some(pp) && pp < nb { pp } else { nb }
+        counts[p] += 1
+    }
+    let mut_max_kids: u64 = 0
+    for c in counts { if c > mut_max_kids { mut_max_kids = c } }
+    let mut_shape_cols = model.shape_in_row
+    if mut_max_kids > 0 && mut_shape_cols > mut_max_kids { mut_shape_cols = mut_max_kids }
+    let conf0 = make_conf(options, tight, options.max_width, mut_shape_cols)
+    let mut_gap_x = conf0.gap_x
+    let mut_gap_y = conf0.gap_y
+    let type_font = scene.Font { size: conf0.tiny }
+    let name_font = scene.Font { size: conf0.base, bold: true }
+    let small_font = scene.Font { size: conf0.small }
+    let small_italic = scene.Font { size: conf0.small, italic: true }
+
+    // Reserve room for relation labels in the gaps between boxes.
+    if !tight && model.rels.len() > 0 && model.rels.len() <= 300 {
+        let hwrap0 = std.f64.max(60.0, conf0.gap_x - 16.0)
+        let vwrap0 = std.f64.max(120.0, conf0.shape_w - 16.0)
+        for rel in model.rels {
+            let mut_lraw = rel.label.clone()
+            if lower(model.c4_type) == "c4dynamic" && !mut_lraw.is_empty() {
+                mut_lraw = "99: ${mut_lraw}"
+            }
+            let mut_h = scene.Label {}
+            let mut_v = scene.Label {}
+            if !mut_lraw.is_empty() {
+                mut_h = scene.layout(mut_lraw.clone(), small_font, .Some(hwrap0), false, m)
+                mut_v = scene.layout(mut_lraw, small_font, .Some(vwrap0), false, m)
+            }
+            let mut_th = scene.Label {}
+            let mut_tv = scene.Label {}
+            if !rel.techn.is_empty() {
+                let traw = "[${rel.techn}]"
+                mut_th = scene.layout(traw.clone(), small_italic, .Some(hwrap0), false, m)
+                mut_tv = scene.layout(traw, small_italic, .Some(vwrap0), false, m)
+            }
+            let box_w = std.f64.max(mut_h.width, mut_th.width) + 8.0
+            if box_w + 8.0 > mut_gap_x { mut_gap_x = box_w + 8.0 }
+            let chv = mut_v.height + mut_tv.height
+                + (if mut_v.height > 0.0 && mut_tv.height > 0.0 { 2.0 } else { 0.0 })
+            if chv + 12.0 > mut_gap_y { mut_gap_y = chv + 12.0 }
+        }
+    }
+    let conf = Conf {
+        base: conf0.base,
+        tiny: conf0.tiny,
+        small: conf0.small,
+        shape_w: conf0.shape_w,
+        wrap: conf0.wrap,
+        gap_x: mut_gap_x,
+        gap_y: mut_gap_y,
+        bgap_x: conf0.bgap_x + std.f64.max(0.0, mut_gap_x - conf0.gap_x),
+        bgap_y: conf0.bgap_y + std.f64.max(0.0, mut_gap_y - conf0.gap_y),
+        bpad: conf0.bpad,
+        header_wrap: conf0.header_wrap,
+        pad_out: conf0.pad_out,
+    }
+
+    // Shape views.
+    let views: Vec<ShapeView> = Vec.new()
+    for i in 0..ns {
+        let sh = model.shapes[i]
+        let type_raw = "«${kind_display(sh.kind)}»"
+        let type_label = scene.layout(type_raw, type_font, .None, false, m)
+        let label = if sh.label.is_empty() { scene.Label {} } else { scene.layout(sh.label.clone(), name_font, .Some(conf.wrap), false, m) }
+        let techn_label = if sh.techn.is_empty() { scene.Label {} } else { scene.layout("[${sh.techn}]", small_font, .Some(conf.wrap), false, m) }
+        let descr_label = if sh.descr.is_empty() { scene.Label {} } else { scene.layout(sh.descr.clone(), small_font, .Some(conf.wrap), false, m) }
+        let mut_maxw = type_label.width
+        if label.width > mut_maxw { mut_maxw = label.width }
+        if techn_label.width > mut_maxw { mut_maxw = techn_label.width }
+        if descr_label.width > mut_maxw { mut_maxw = descr_label.width }
+        let w = std.f64.max(conf.shape_w, mut_maxw + 36.0)
+        let mut_content = stack_height(type_label, label, techn_label, descr_label)
+        let cat = category_of(model, sh)
+        let external = kind_external(sh.kind)
+        let body_h: f64 = mut_content + 24.0
+        let mut_h: f64 = body_h
+        let mut_start: f64 = 12.0
+        if cat == "person" {
+            mut_h = 26.0 + body_h
+            mut_start = 38.0
+        } else if cat == "db" {
+            mut_h = body_h + 24.0
+            mut_start = 24.0
+        } else if cat == "queue" {
+            mut_h = body_h + 8.0
+            mut_start = 16.0
+        }
+        let start_y = mut_start
+        let h = mut_h
+        views.push(ShapeView {
+            type_label, label, techn_label, descr_label, w, h,
+            body_y: 0.0, body_h, start_y, cat, external,
+        })
+    }
+
+    // Boundary views and hidden flags.
+    let hidden_bound: Vec<bool> = Vec.filled(nb, false)
+    for i in 0..nb {
+        let bd = model.boundaries[i]
+        let par_hidden = if bd.parent is .Some(p) && p < nb { hidden_bound[p] } else { false }
+        hidden_bound[i] = bd.hidden || par_hidden
+    }
+    let hidden_shape: Vec<bool> = Vec.filled(ns, false)
+    for i in 0..ns {
+        let sh = model.shapes[i]
+        if sh.parent is .Some(p) && p < nb { hidden_shape[i] = hidden_bound[p] }
+    }
+    let bviews: Vec<BoundView> = Vec.new()
+    for i in 0..nb {
+        let bd = model.boundaries[i]
+        let title = if bd.label.is_empty() { scene.Label {} } else { scene.layout(bd.label.clone(), name_font, .Some(conf.header_wrap), false, m) }
+        let mut_type_text = "[${bd.type_label}]"
+        let mut_techn = ""
+        let mut_descr = bd.descr.clone()
+        if bd.is_node {
+            if !bd.techn.is_empty() { mut_type_text = "[${bd.techn}]" } else { mut_type_text = "[node]" }
+            mut_techn = ""
+        } else if !bd.techn.is_empty() {
+            mut_techn = bd.techn.clone()
+            mut_type_text = "[${bd.type_label}]"
+        }
+        let type_label = scene.layout(mut_type_text, type_font, .None, false, m)
+        let techn = if mut_techn.is_empty() { scene.Label {} } else { scene.layout(mut_techn, small_font, .Some(conf.header_wrap), false, m) }
+        let descr = if mut_descr.is_empty() { scene.Label {} } else { scene.layout(mut_descr, small_font, .Some(conf.header_wrap), false, m) }
+        let mut_hw = type_label.width
+        if title.width > mut_hw { mut_hw = title.width }
+        if techn.width > mut_hw { mut_hw = techn.width }
+        if descr.width > mut_hw { mut_hw = descr.width }
+        let mut_ch = stack_height(title, type_label, techn, descr)
+        let header_h = 12.0 + mut_ch + 8.0
+        bviews.push(BoundView { title, type_label, techn, descr, header_h, header_max_w: mut_hw })
+    }
+
+    // Child lists: index nb is the root.
+    let shape_kids: Vec<Vec<u64>> = Vec.filled(nb + 1, Vec.new())
+    let bound_kids: Vec<Vec<u64>> = Vec.filled(nb + 1, Vec.new())
+    for i in 0..ns {
+        if hidden_shape[i] { continue }
+        let sh = model.shapes[i]
+        let c: u64 = if sh.parent is .Some(p) && p < nb { p } else { nb }
+        shape_kids[c].push(i)
+    }
+    for i in 0..nb {
+        if hidden_bound[i] { continue }
+        let bd = model.boundaries[i]
+        let c: u64 = if bd.parent is .Some(p) && p < nb { p } else { nb }
+        bound_kids[c].push(i)
+    }
+    // Sizes.
+    let sw: Vec<f64> = Vec.new()
+    let shh: Vec<f64> = Vec.new()
+    for i in 0..ns { sw.push(views[i].w); shh.push(views[i].h) }
+    let bw: Vec<f64> = Vec.filled(nb, 0.0)
+    let bh: Vec<f64> = Vec.filled(nb, 0.0)
+    let mut_i = nb
+    while mut_i > 0 {
+        mut_i -= 1
+        if hidden_bound[mut_i] { continue }
+        let sg = grid_size(shape_kids[mut_i], model.shape_in_row, sw, shh, conf.gap_x, conf.gap_y)
+        let bg = grid_size(bound_kids[mut_i], model.boundary_in_row, bw, bh, conf.bgap_x, conf.bgap_y)
+        let mut_cw = std.f64.max(sg.0, bg.0)
+        mut_cw = std.f64.max(mut_cw, bviews[mut_i].header_max_w)
+        let mut_ch = sg.1
+        if sg.1 > 0.0 && bg.1 > 0.0 { mut_ch += conf.gap_y }
+        mut_ch += bg.1
+        bw[mut_i] = std.f64.max(mut_cw + 2.0 * conf.bpad, bviews[mut_i].header_max_w + 32.0)
+        bh[mut_i] = bviews[mut_i].header_h + mut_ch + BOUND_PAD_BOTTOM
+    }
+    let rsg = grid_size(shape_kids[nb], model.shape_in_row, sw, shh, conf.gap_x, conf.gap_y)
+    let rbg = grid_size(bound_kids[nb], model.boundary_in_row, bw, bh, conf.bgap_x, conf.bgap_y)
+    let mut_rw = std.f64.max(rsg.0, rbg.0)
+    let mut_rh = rsg.1
+    if rsg.1 > 0.0 && rbg.1 > 0.0 { mut_rh += conf.gap_y }
+    mut_rh += rbg.1
+    if mut_rw < 1.0 { mut_rw = 1.0 }
+    if mut_rh < 1.0 { mut_rh = 1.0 }
+
+    // Placement.
+    let shape_rects: Vec<scene.Rect> = Vec.filled(ns, scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let boundary_rects: Vec<scene.Rect> = Vec.filled(nb, scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let stack: Vec<(u64, scene.Rect)> = Vec.new()
+    stack.push((nb, scene.Rect { x: 0.0, y: 0.0, w: mut_rw, h: mut_rh }))
+    while stack.len() > 0 {
+        let top = stack.pop() ?? (0u64, scene.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })
+        let c = top.0
+        let outer = top.1
+        let mut_ix = outer.x
+        let mut_iy = outer.y
+        if c != nb {
+            boundary_rects[c] = outer
+            mut_ix = outer.x + conf.bpad
+            mut_iy = outer.y + bviews[c].header_h
+        }
+        // Shapes.
+        let kids = shape_kids[c]
+        let mut_after_shapes = mut_iy
+        if kids.len() > 0 {
+            let cols = std.num.max(1, model.shape_in_row)
+            let idx: u64 = 0
+            let row_y = mut_iy
+            while idx < kids.len() {
+                let take = std.num.min(cols, kids.len() - idx)
+                let row_h = row_height_of(kids, idx, take, shh)
+                let row_w = row_width_of(kids, idx, take, sw, conf.gap_x)
+                let mut_x = mut_ix
+                let _ = row_w
+                for j in 0..take {
+                    let k = kids[idx + j]
+                    shape_rects[k] = scene.Rect { x: mut_x, y: row_y, w: sw[k], h: shh[k] }
+                    mut_x += sw[k] + conf.gap_x
+                }
+                row_y += row_h + conf.gap_y
+                idx += take
+            }
+            mut_after_shapes = row_y - conf.gap_y
+        }
+        // Child boundaries below shapes.
+        let bkids = bound_kids[c]
+        if bkids.len() > 0 {
+            let start_y = if kids.len() > 0 { mut_after_shapes + conf.gap_y } else { mut_iy }
+            let cols = std.num.max(1, model.boundary_in_row)
+            let idx: u64 = 0
+            let row_y = start_y
+            while idx < bkids.len() {
+                let take = std.num.min(cols, bkids.len() - idx)
+                let row_h = row_height_of(bkids, idx, take, bh)
+                let row_w = row_width_of(bkids, idx, take, bw, conf.bgap_x)
+                let mut_x = mut_ix
+                let _ = row_w
+                for j in 0..take {
+                    let k = bkids[idx + j]
+                    let r = scene.Rect { x: mut_x, y: row_y, w: bw[k], h: bh[k] }
+                    boundary_rects[k] = r
+                    stack.push((k, r))
+                    mut_x += bw[k] + conf.bgap_x
+                }
+                row_y += row_h + conf.bgap_y
+                idx += take
+            }
+        }
+        let _ = stack.len()
+    }
+
+    // Maps for relation endpoints.
+    let shape_at: Map<str, u64> = Map.new()
+    for i in 0..ns {
+        if hidden_shape[i] { continue }
+        let a = model.shapes[i].alias.clone()
+        if !a.is_empty() && !shape_at.contains(a.clone()) { shape_at.insert(a, i) }
+    }
+    let bound_at: Map<str, u64> = Map.new()
+    for i in 0..nb {
+        if hidden_bound[i] { continue }
+        let a = model.boundaries[i].alias.clone()
+        if !a.is_empty() && !bound_at.contains(a.clone()) { bound_at.insert(a, i) }
+    }
+    // Visible shape obstacles.
+    let obstacles: Vec<scene.Rect> = Vec.new()
+    for i in 0..ns { if !hidden_shape[i] { obstacles.push(shape_rects[i]) } }
+    // Where boundary titles start out, so line labels can keep off them.
+    let headers: Vec<scene.Rect> = Vec.new()
+    for i in 0..nb {
+        if hidden_bound[i] { continue }
+        let r = boundary_rects[i]
+        headers.push(scene.Rect { x: r.x + 16.0, y: r.y, w: std.f64.max(1.0, bviews[i].header_max_w), h: bviews[i].header_h })
+    }
+
+    let nr = model.rels.len()
+    // Group relations between the same two endpoints so they run apart.
+    let pair_idx: Map<str, u64> = Map.new()
+    let pair_counts: Vec<u64> = Vec.new()
+    let rel_pair: Vec<u64> = Vec.filled(nr, 0u64)
+    let pair_from: Vec<str> = Vec.new()
+    for i in 0..nr {
+        let rel = model.rels[i]
+        let k1 = "${rel.from}->${rel.to}"
+        let k2 = "${rel.to}->${rel.from}"
+        let pi = pair_idx.lookup(k1) ?? pair_idx.lookup(k2) ?? std.u64.MAX
+        if pi == std.u64.MAX {
+            let idx = pair_counts.len()
+            pair_idx.insert(k1, idx)
+            pair_idx.insert(k2, idx)
+            pair_counts.push(1)
+            pair_from.push(rel.from.clone())
+            rel_pair[i] = idx
+        } else {
+            pair_counts[pi] += 1
+            rel_pair[i] = pi
+        }
+    }
+    let pair_pos: Vec<u64> = Vec.filled(pair_counts.len(), 0u64)
+    let budget = graph.work(ROUTE_BUDGET)
+    let rel_views: Vec<RelView> = Vec.new()
+    let taken_labels: Vec<scene.Rect> = Vec.new()
+    let is_dynamic = lower(model.c4_type) == "c4dynamic"
+    let gobs: Vec<graph.Rect> = Vec.new()
+    for o in obstacles { gobs.push(graph.Rect { x: o.x, y: o.y, w: o.w, h: o.h }) }
+    for i in 0..nr {
+        let rel = model.rels[i]
+        let mut_pi = rel_pair[i]
+        let pk = pair_pos[mut_pi]
+        pair_pos[mut_pi] = pk + 1
+        let pc = pair_counts[mut_pi]
+        let spacing = if pc == 2 { 46.0 } else { 18.0 }
+        let poff = (pk.to_f64() - (pc - 1).to_f64() / 2.0) * spacing
+        let mut_fr = scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let mut_src_shape: Option<u64> = .None
+        if shape_at.lookup(rel.from.clone()) is .Some(fi) {
+            mut_fr = shape_rects[fi]
+            mut_src_shape = .Some(fi)
+        } else if bound_at.lookup(rel.from.clone()) is .Some(fi) {
+            mut_fr = boundary_rects[fi]
+        } else {
+            fail .Syntax { line: rel.line, message: "C4 rel \"${rel.from}\" -> \"${rel.to}\" references an unknown shape or boundary." }
+        }
+        let mut_tr = scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let mut_dst_shape: Option<u64> = .None
+        if shape_at.lookup(rel.to.clone()) is .Some(ti) {
+            mut_tr = shape_rects[ti]
+            mut_dst_shape = .Some(ti)
+        } else if bound_at.lookup(rel.to.clone()) is .Some(fi) {
+            mut_tr = boundary_rects[fi]
+        } else {
+            fail .Syntax { line: rel.line, message: "C4 rel \"${rel.from}\" -> \"${rel.to}\" references an unknown shape or boundary." }
+        }
+        let self_rel = rel.from == rel.to
+        let pts: Vec<flowchart.P> = Vec.new()
+        let mut_straight = false
+        let mut_anchor = RelAnchor {
+            ax: 0.0, ay: 0.0, bx: 0.0, by: 0.0,
+            dax: 1.0, day: 0.0, dbx: 0.0 - 1.0, dby: 0.0,
+            horiz: false, vert: false,
+        }
+        let mut_self_out = 20.0 + pk.to_f64() * 14.0
+        if self_rel {
+            let ry = std.f64.min(10.0, mut_fr.h * 0.25)
+            let cy = mut_fr.y + mut_fr.h / 2.0
+            let x0 = mut_fr.right()
+            let x1 = x0 + mut_self_out
+            pts.push(flowchart.P { x: x0, y: cy - ry })
+            pts.push(flowchart.P { x: x1, y: cy - ry })
+            pts.push(flowchart.P { x: x1, y: cy + ry })
+            pts.push(flowchart.P { x: x0, y: cy + ry })
+        } else {
+            let mut_anch = rel_anchors(mut_fr, mut_tr)
+            if mut_anch.horiz {
+                mut_anch.ay = std.f64.clamp(mut_anch.ay + poff, mut_fr.y + 4.0, mut_fr.bottom() - 4.0)
+                mut_anch.by = std.f64.clamp(mut_anch.by + poff, mut_tr.y + 4.0, mut_tr.bottom() - 4.0)
+            } else if mut_anch.vert {
+                mut_anch.ax = std.f64.clamp(mut_anch.ax + poff, mut_fr.x + 4.0, mut_fr.right() - 4.0)
+                mut_anch.bx = std.f64.clamp(mut_anch.bx + poff, mut_tr.x + 4.0, mut_tr.right() - 4.0)
+            } else if poff != 0.0 {
+                let contained = (mut_fr.x >= mut_tr.x - 0.5 && mut_fr.y >= mut_tr.y - 0.5 && mut_fr.right() <= mut_tr.right() + 0.5 && mut_fr.bottom() <= mut_tr.bottom() + 0.5)
+                    || (mut_tr.x >= mut_fr.x - 0.5 && mut_tr.y >= mut_fr.y - 0.5 && mut_tr.right() <= mut_fr.right() + 0.5 && mut_tr.bottom() <= mut_fr.bottom() + 0.5)
+                if !contained {
+                    let fcx0 = mut_fr.x + mut_fr.w / 2.0
+                    let fcy0 = mut_fr.y + mut_fr.h / 2.0
+                    let tcx0 = mut_tr.x + mut_tr.w / 2.0
+                    let tcy0 = mut_tr.y + mut_tr.h / 2.0
+                    let len = std.f64.hypot(tcx0 - fcx0, tcy0 - fcy0)
+                    if len > 1.0e-6 {
+                        let ux0 = (tcx0 - fcx0) / len
+                        let uy0 = (tcy0 - fcy0) / len
+                        let nx = 0.0 - uy0
+                        let ny = ux0
+                        let eff = if rel.from == pair_from[mut_pi] { poff } else { 0.0 - poff }
+                        let p0x = fcx0 + nx * eff
+                        let p0y = fcy0 + ny * eff
+                        let out_f = clip_line_rect(p0x, p0y, ux0, uy0, mut_fr, true)
+                        let out_t = clip_line_rect(p0x, p0y, ux0, uy0, mut_tr, false)
+                        if out_f is .Some(a) && out_t is .Some(b) {
+                            mut_anch.ax = a.0; mut_anch.ay = a.1
+                            mut_anch.bx = b.0; mut_anch.by = b.1
+                            mut_anch.dax = ux0; mut_anch.day = uy0
+                            mut_anch.dbx = 0.0 - ux0; mut_anch.dby = 0.0 - uy0
+                        }
+                    }
+                }
+            }
+            mut_anchor = mut_anch
+            let straight = if graph.spent(budget) {
+                true
+            } else if graph.charge(mut budget, obstacles.len() + 8) {
+                let gp_a = graph.Point { x: mut_anch.ax, y: mut_anch.ay }
+                let gp_b = graph.Point { x: mut_anch.bx, y: mut_anch.by }
+                let hit = for k in 0..ns {
+                    if hidden_shape[k] { continue }
+                    if mut_src_shape is .Some(si) && si == k { continue }
+                    if mut_dst_shape is .Some(si) && si == k { continue }
+                    let sr = shape_rects[k]
+                    if graph.hits(gp_a, gp_b, graph.Rect { x: sr.x, y: sr.y, w: sr.w, h: sr.h }) { break true }
+                } else { false }
+                !hit
+            } else {
+                true
+            }
+            if straight {
+                pts.push(flowchart.P { x: mut_anch.ax, y: mut_anch.ay })
+                pts.push(flowchart.P { x: mut_anch.bx, y: mut_anch.by })
+                mut_straight = true
+            } else {
+                let fcx = mut_fr.x + mut_fr.w / 2.0
+                let fcy = mut_fr.y + mut_fr.h / 2.0
+                let tcx = mut_tr.x + mut_tr.w / 2.0
+                let tcy = mut_tr.y + mut_tr.h / 2.0
+                let mut_ra = flowchart.P { x: mut_anch.ax, y: mut_anch.ay }
+                let mut_rb = flowchart.P { x: mut_anch.bx, y: mut_anch.by }
+                let mut_rdax = mut_anch.dax
+                let mut_rday = mut_anch.day
+                let mut_rdbx = mut_anch.dbx
+                let mut_rdby = mut_anch.dby
+                if mut_anch.horiz {
+                    // Go around the row below rather than squeezing between boxes.
+                    mut_ra = flowchart.P { x: fcx, y: mut_fr.bottom() }
+                    mut_rb = flowchart.P { x: tcx, y: mut_tr.bottom() }
+                    mut_rdax = 0.0; mut_rday = 1.0; mut_rdbx = 0.0; mut_rdby = 1.0
+                } else if mut_anch.vert {
+                    mut_ra = flowchart.P { x: mut_fr.right(), y: fcy }
+                    mut_rb = flowchart.P { x: mut_tr.right(), y: tcy }
+                    mut_rdax = 1.0; mut_rday = 0.0; mut_rdbx = 1.0; mut_rdby = 0.0
+                }
+                let routed = graph.route(
+                    graph.Point { x: mut_ra.x, y: mut_ra.y },
+                    graph.Point { x: mut_rdax, y: mut_rday },
+                    graph.Point { x: mut_rb.x, y: mut_rb.y },
+                    graph.Point { x: mut_rdbx, y: mut_rdby },
+                    gobs, STUB, MARGIN_EDGE, mut budget,
+                )
+                for p in routed { pts.push(flowchart.P { x: p.x, y: p.y }) }
+            }
+        }
+        let mut_lraw = rel.label.clone()
+        if is_dynamic && !mut_lraw.is_empty() {
+            mut_lraw = "${i + 1}: ${mut_lraw}"
+        }
+        let rwrap = if mut_straight && mut_anchor.horiz { std.f64.max(60.0, conf.gap_x - 16.0) }
+            else { std.f64.max(120.0, conf.shape_w - 16.0) }
+        let label = if mut_lraw.is_empty() { scene.Label {} }
+            else { scene.layout(mut_lraw, small_font, .Some(rwrap), false, m) }
+        let mut_traw = ""
+        if !rel.techn.is_empty() { mut_traw = "[${rel.techn}]" }
+        let techn = if mut_traw.is_empty() { scene.Label {} }
+            else { scene.layout(mut_traw, small_italic, .Some(rwrap), false, m) }
+        let key = key_for(rel.from, rel.to)
+        let line_color: scene.Paint = if model.rel_line.lookup(key.clone()) is .Some(c) { flowchart.style_paint_color(c) } else { .Line }
+        let text_color: scene.Paint = if model.rel_text.lookup(key.clone()) is .Some(c) { flowchart.style_paint_color(c) } else { .Ink }
+        let mut_lr: Option<scene.Rect> = .None
+        if (label.height > 0.0 || techn.height > 0.0) && pts.len() >= 2 {
+            let maxw = std.f64.max(label.width, techn.width)
+            let ch = label.height + techn.height + (if label.height > 0.0 && techn.height > 0.0 { 2.0 } else { 0.0 })
+            let bw = maxw + 8.0
+            let bh = ch + 4.0
+            let mut_bi: u64 = 0
+            let mut_bl = 0.0
+            for sgi in 0..pts.len() {
+                if sgi + 1 >= pts.len() { break }
+                let l = std.f64.hypot(pts[sgi + 1].x - pts[sgi].x, pts[sgi + 1].y - pts[sgi].y)
+                if l > mut_bl { mut_bl = l; mut_bi = sgi }
+            }
+            let pa = pts[mut_bi]
+            let pb = pts[mut_bi + 1]
+            let mx = (pa.x + pb.x) / 2.0
+            let my = (pa.y + pb.y) / 2.0
+            let base = scene.Rect { x: mx - bw / 2.0, y: my - bh / 2.0, w: bw, h: bh }
+            let mut_cand = base
+            let ox = model.rel_ox.lookup(key.clone()) ?? 0.0
+            let oy = model.rel_oy.lookup(key.clone()) ?? 0.0
+            if ox != 0.0 || oy != 0.0 {
+                let cand = scene.Rect { x: base.x + ox, y: base.y + oy, w: base.w, h: base.h }
+                let hit = false
+                for o in obstacles { if o.grow(1.0).overlaps(cand) { hit = true } }
+                if !hit { mut_cand = cand }
+            }
+            // An offset asked for in the diagram wins, unless it would cover a box or another label.
+            let covered = for o in taken_labels { if o.grow(1.0).overlaps(mut_cand) { break true } } else {
+                for o in obstacles { if o.grow(1.0).overlaps(mut_cand) { break true } } else { false }
+            }
+            if covered || (ox == 0.0 && oy == 0.0) {
+                mut_cand = best_label_spot(pts, base, mut_bi, obstacles, taken_labels, headers, mut budget)
+            }
+            mut_lr = .Some(mut_cand)
+            taken_labels.push(mut_cand)
+        }
+        rel_views.push(RelView {
+            from_id: rel.from.clone(), to_id: rel.to.clone(), edge_id: "${rel.from}-${rel.to}",
+            points: pts, label, techn, label_rect: mut_lr,
+            start_arrow: rel.start_arrow, end_arrow: rel.end_arrow,
+            line_color, text_color, link: rel.link.clone(),
+        })
+    }
+
+    // Bounds and canvas.
+    let mut_x0 = std.f64.INFINITY
+    let mut_y0 = std.f64.INFINITY
+    let mut_x1 = -std.f64.INFINITY
+    let mut_y1 = -std.f64.INFINITY
+    let mut_any = false
+    for i in 0..ns {
+        if hidden_shape[i] { continue }
+        let r = shape_rects[i]
+        mut_x0 = std.f64.min(mut_x0, r.x); mut_y0 = std.f64.min(mut_y0, r.y)
+        mut_x1 = std.f64.max(mut_x1, r.right()); mut_y1 = std.f64.max(mut_y1, r.bottom())
+        mut_any = true
+    }
+    for i in 0..nb {
+        if hidden_bound[i] { continue }
+        let r = boundary_rects[i]
+        mut_x0 = std.f64.min(mut_x0, r.x); mut_y0 = std.f64.min(mut_y0, r.y)
+        mut_x1 = std.f64.max(mut_x1, r.right()); mut_y1 = std.f64.max(mut_y1, r.bottom())
+        mut_any = true
+    }
+    for rv in rel_views {
+        for p in rv.points {
+            mut_x0 = std.f64.min(mut_x0, p.x); mut_y0 = std.f64.min(mut_y0, p.y)
+            mut_x1 = std.f64.max(mut_x1, p.x); mut_y1 = std.f64.max(mut_y1, p.y)
+            mut_any = true
+        }
+        if rv.label_rect is .Some(lr) {
+            mut_x0 = std.f64.min(mut_x0, lr.x); mut_y0 = std.f64.min(mut_y0, lr.y)
+            mut_x1 = std.f64.max(mut_x1, lr.right()); mut_y1 = std.f64.max(mut_y1, lr.bottom())
+            mut_any = true
+        }
+    }
+    if !mut_any {
+        mut_x0 = 0.0; mut_y0 = 0.0; mut_x1 = 1.0; mut_y1 = 1.0
+    }
+    mut_x0 -= 14.0; mut_y0 -= 14.0; mut_x1 += 14.0; mut_y1 += 14.0
+    let title_font = scene.Font { size: conf.base, bold: true }
+    let title_wrap = if options.max_width is .Some(w) && std.f64.is_finite(w) { std.f64.max(40.0, w - 2.0 * conf.pad_out) } else { 4000.0 }
+    let title_label = if model.title is .Some(t) && !t.is_empty() {
+        scene.layout(t.clone(), title_font, .Some(title_wrap), false, m)
+    } else if model.acc_title is .Some(t) && !t.is_empty() {
+        scene.layout(t.clone(), title_font, .Some(title_wrap), false, m)
+    } else { scene.Label {} }
+    let title_h = if title_label.height > 0.0 { title_label.height + 12.0 } else { 0.0 }
+    let cw = std.f64.max(mut_x1 - mut_x0, 1.0)
+    let ch = std.f64.max(mut_y1 - mut_y0, 1.0)
+    let inner_w = std.f64.max(cw, title_label.width)
+    let width = std.f64.ceil(inner_w + 2.0 * conf.pad_out)
+    let height = std.f64.ceil(ch + title_h + 2.0 * conf.pad_out)
+    let ox = conf.pad_out + (inner_w - cw) / 2.0 - mut_x0
+    let oy = conf.pad_out + title_h - mut_y0
+    let name: Option<str> = if model.acc_title is .Some(t) { .Some(scene.decode_entities(t)) }
+        else if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    Built {
+        width, height, title_name: name, descr, title_label,
+        pad: conf.pad_out, views, bviews, shape_rects, boundary_rects,
+        hidden_shape, hidden_bound, rels: rel_views, ox, oy,
+    }
+}
+
+priv fn max_width_of(kids: [u64], ws: [f64]) -> f64 {
+    let m = 1.0
+    for k in kids {
+        let w = ws[k]
+        if w > m { m = w }
+    }
+    m
+}
+
+priv fn row_height_of(kids: [u64], start: u64, take: u64, hs: [f64]) -> f64 {
+    let m = 0.0
+    for j in 0..take {
+        let h = hs[kids[start + j]]
+        if h > m { m = h }
+    }
+    m
+}
+
+/// Returns the grid width and height for children with per-item sizes.
+priv fn row_width_of(kids: [u64], start: u64, take: u64, ws: [f64], gap_x: f64) -> f64 {
+    let total = 0.0
+    for j in 0..take {
+        total += ws[kids[start + j]]
+        if j + 1 < take { total += gap_x }
+    }
+    total
+}
+
+priv fn grid_size(kids: [u64], columns: u64, ws: [f64], hs: [f64], gap_x: f64, gap_y: f64) -> (f64, f64) {
+    if kids.len() == 0 { return (0.0, 0.0) }
+    let cols = std.num.max(1, columns)
+    let idx: u64 = 0
+    let total_h = 0.0
+    let max_w = 0.0
+    let first = true
+    while idx < kids.len() {
+        let take = std.num.min(cols, kids.len() - idx)
+        let rh = row_height_of(kids, idx, take, hs)
+        let rw = row_width_of(kids, idx, take, ws, gap_x)
+        if rw > max_w { max_w = rw }
+        if !first { total_h += gap_y }
+        total_h += rh
+        first = false
+        idx += take
+    }
+    (max_w, total_h)
+}
+
+priv fn side_vec(side: u8) -> (f64, f64) {
+    match side {
+        0 => (-1.0, 0.0),
+        1 => (1.0, 0.0),
+        2 => (0.0, -1.0),
+        _ => (0.0, 1.0),
+    }
+}
+
+priv fn pick_sides(fr: scene.Rect, tr: scene.Rect) -> (u8, u8) {
+    let fcx = fr.x + fr.w / 2.0
+    let fcy = fr.y + fr.h / 2.0
+    let tcx = tr.x + tr.w / 2.0
+    let tcy = tr.y + tr.h / 2.0
+    let dx = tcx - fcx
+    let dy = tcy - fcy
+    let ox = std.f64.min(fr.right(), tr.right()) - std.f64.max(fr.x, tr.x)
+    let oy = std.f64.min(fr.bottom(), tr.bottom()) - std.f64.max(fr.y, tr.y)
+    let mut_fs: u8 = 0
+    if ox > 1.0 && oy <= 1.0 {
+        if dy >= 0.0 { mut_fs = 3 } else { mut_fs = 2 }
+    } else if oy > 1.0 && ox <= 1.0 {
+        if dx >= 0.0 { mut_fs = 1 } else { mut_fs = 0 }
+    } else if std.f64.abs(dy) < 0.75 && std.f64.abs(dx) >= 0.75 {
+        if dx >= 0.0 { mut_fs = 1 } else { mut_fs = 0 }
+    } else if std.f64.abs(dx) < 0.75 && std.f64.abs(dy) >= 0.75 {
+        if dy >= 0.0 { mut_fs = 3 } else { mut_fs = 2 }
+    } else if std.f64.abs(dx) >= std.f64.abs(dy) {
+        if dx >= 0.0 { mut_fs = 1 } else { mut_fs = 0 }
+    } else {
+        if dy >= 0.0 { mut_fs = 3 } else { mut_fs = 2 }
+    }
+    let ts: u8 = match mut_fs { 0 => 1, 1 => 0, 2 => 3, _ => 2 }
+    (mut_fs, ts)
+}
+
+@derive(Copy)
+struct PortItem {
+    rel: u64,
+    is_start: bool,
+    other: f64,
+    rect: scene.Rect,
+    side: u8,
+}
+
+struct PortGroup {
+    key: str,
+    items: Vec<PortItem>,
+}
+
+priv fn other_coord(rect: scene.Rect, other: scene.Rect, side: u8) -> f64 {
+    let _ = rect
+    if side <= 1 { other.y + other.h / 2.0 } else { other.x + other.w / 2.0 }
+}
+
+priv fn add_port(mut groups: Vec<PortGroup>, key: str, rel: u64, is_start: bool, rect: scene.Rect, side: u8, other: f64) {
+    let found: i64 = -1
+    for i in 0..groups.len() {
+        if groups[i].key == key { found = i.to_i64() }
+    }
+    let item = PortItem { rel, is_start, other, rect, side }
+    if found >= 0 {
+        groups[found.to_u64()].items.push(item)
+    } else {
+        let items: Vec<PortItem> = Vec.new()
+        items.push(item)
+        groups.push(PortGroup { key: key.clone(), items })
+    }
+}
+
+priv fn sort_ports(mut items: Vec<PortItem>) {
+    let i: u64 = 1
+    while i < items.len() {
+        let cur = items[i]
+        let mut_j = i
+        while mut_j > 0 && items[mut_j - 1].other > cur.other {
+            items[mut_j] = items[mut_j - 1]
+            mut_j -= 1
+        }
+        items[mut_j] = cur
+        i += 1
+    }
+}
+
+priv fn side_point(rect: scene.Rect, side: u8, off: f64) -> flowchart.P {
+    let cx = rect.x + rect.w / 2.0
+    let cy = rect.y + rect.h / 2.0
+    if side == 0 || side == 1 {
+        let mut_y = cy + off
+        if rect.h > 10.0 { mut_y = std.f64.clamp(mut_y, rect.y + 4.0, rect.bottom() - 4.0) }
+        if side == 0 { return flowchart.P { x: rect.x, y: mut_y } }
+        return flowchart.P { x: rect.right(), y: mut_y }
+    }
+    let mut_x = cx + off
+    if rect.w > 10.0 { mut_x = std.f64.clamp(mut_x, rect.x + 4.0, rect.right() - 4.0) }
+    if side == 2 { return flowchart.P { x: mut_x, y: rect.y } }
+    flowchart.P { x: mut_x, y: rect.bottom() }
+}
+
+priv fn contrast_ink(rgba: u32) -> scene.Paint {
+    let r = ((rgba >> 24) & 0xff).to_f64()
+    let g = ((rgba >> 16) & 0xff).to_f64()
+    let b = ((rgba >> 8) & 0xff).to_f64()
+    if 0.299 * r + 0.587 * g + 0.114 * b > 140.0 { .Fixed(0x1f1f1fff) } else { .Fixed(0xffffffff) }
+}
+
+priv fn shape_paints(model: Model, alias: str) -> (scene.Paint, scene.Paint) {
+    if model.elem_font.lookup(alias.clone()) is .Some(c) {
+        let p = flowchart.style_paint_color(c)
+        return (p, p)
+    }
+    if model.elem_bg.lookup(alias.clone()) is .Some(c) {
+        let p = contrast_ink(c)
+        return (p, p)
+    }
+    (.Ink, .Muted)
+}
+
+priv fn boundary_paints(model: Model, alias: str) -> (scene.Paint, scene.Paint) {
+    if model.elem_font.lookup(alias.clone()) is .Some(c) {
+        let p = flowchart.style_paint_color(c)
+        return (p, p)
+    }
+    if model.elem_bg.lookup(alias.clone()) is .Some(c) {
+        let p = contrast_ink(c)
+        return (p, p)
+    }
+    (.Ink, .Muted)
+}
+
+priv fn add_arrow(mut s: scene.Scene, tip: flowchart.P, away: flowchart.P, paint: scene.Paint) {
+    let len = std.f64.hypot(away.x, away.y)
+    if len < 0.0001 { return }
+    let ux = away.x / len
+    let uy = away.y / len
+    let px = -uy
+    let py = ux
+    let bx = tip.x + ux * 9.0
+    let by = tip.y + uy * 9.0
+    let a = flowchart.P { x: bx + px * 4.0, y: by + py * 4.0 }
+    let b = flowchart.P { x: bx - px * 4.0, y: by - py * 4.0 }
+    let segs: Vec<scene.Seg> = [.Move { x: tip.x, y: tip.y }, .Line { x: a.x, y: a.y }, .Line { x: b.x, y: b.y }, .Close]
+    s.shape(scene.Shape { geom: .Path { segs }, fill: paint, stroke: .None })
+}
+
+priv fn rounded_path(pts: Vec<flowchart.P>) -> Vec<scene.Seg> {
+    let out: Vec<scene.Seg> = Vec.new()
+    if pts.len() == 0 { return out }
+    out.push(.Move { x: pts[0].x, y: pts[0].y })
+    if pts.len() == 2 {
+        out.push(.Line { x: pts[1].x, y: pts[1].y })
+        return out
+    }
+    let n = pts.len()
+    for i in 1..n {
+        if i + 1 >= n {
+            out.push(.Line { x: pts[i].x, y: pts[i].y })
+            break
+        }
+        let a = pts[i - 1]
+        let b = pts[i]
+        let c = pts[i + 1]
+        let lin = std.f64.hypot(b.x - a.x, b.y - a.y)
+        let lout = std.f64.hypot(c.x - b.x, c.y - b.y)
+        if lin < 0.001 || lout < 0.001 {
+            out.push(.Line { x: b.x, y: b.y })
+            continue
+        }
+        let r = std.f64.min(7.0, std.f64.min(lin / 2.0, lout / 2.0))
+        let ix = b.x - (b.x - a.x) / lin * r
+        let iy = b.y - (b.y - a.y) / lin * r
+        let ox = b.x + (c.x - b.x) / lout * r
+        let oy = b.y + (c.y - b.y) / lout * r
+        out.push(.Line { x: ix, y: iy })
+        if std.f64.hypot(ix - ox, iy - oy) < 0.001 {
+            out.push(.Line { x: ox, y: oy })
+        } else {
+            out.push(.Quad { cx: b.x, cy: b.y, x: ox, y: oy })
+        }
+    }
+    out
+}
+
+priv fn path_segs(pts: Vec<flowchart.P>) -> Vec<scene.Seg> {
+    let out: Vec<scene.Seg> = Vec.new()
+    if pts.len() == 0 { return out }
+    out.push(.Move { x: pts[0].x, y: pts[0].y })
+    for i in 1..pts.len() { out.push(.Line { x: pts[i].x, y: pts[i].y }) }
+    out
+}
+
+priv fn draw_shape_body(mut s: scene.Scene, v: ShapeView, sr: scene.Rect, fill: scene.Paint, stroke: scene.Paint, width: f64, dash: scene.Dash) {
+    let cx = sr.x + sr.w / 2.0
+    if v.cat == "person" {
+        let body = scene.Rect { x: sr.x, y: sr.y + 26.0, w: sr.w, h: std.f64.max(1.0, sr.h - 26.0) }
+        s.shape(scene.Shape { geom: .Box { rect: body, radius: 12.0 }, fill, stroke, width, dash })
+        s.shape(scene.Shape { geom: .Ellipse { cx, cy: sr.y + 13.0, rx: 13.0, ry: 13.0 }, fill, stroke, width, dash })
+        return
+    }
+    if v.cat == "db" {
+        let ry = std.f64.min(12.0, sr.h / 4.0)
+        let top = sr.y
+        let bot = sr.bottom()
+        let segs: Vec<scene.Seg> = [
+            .Move { x: sr.x, y: top + ry },
+            .Arc { rx: sr.w / 2.0, ry, large: false, sweep: true, x: sr.right(), y: top + ry },
+            .Line { x: sr.right(), y: bot - ry },
+            .Arc { rx: sr.w / 2.0, ry, large: false, sweep: true, x: sr.x, y: bot - ry },
+            .Close,
+        ]
+        s.shape(scene.Shape { geom: .Path { segs }, fill, stroke, width, dash })
+        let lid: Vec<scene.Seg> = [
+            .Move { x: sr.x, y: top + ry },
+            .Arc { rx: sr.w / 2.0, ry, large: false, sweep: false, x: sr.right(), y: top + ry },
+        ]
+        s.shape(scene.Shape { geom: .Path { segs: lid }, fill: .None, stroke, width, dash })
+        return
+    }
+    if v.cat == "queue" {
+        let cap = std.f64.min(12.0, sr.w / 4.0)
+        let x0 = sr.x + cap
+        let x1 = sr.right() - cap
+        let ry = sr.h / 2.0
+        let segs: Vec<scene.Seg> = [
+            .Move { x: x0, y: sr.y },
+            .Line { x: x1, y: sr.y },
+            .Arc { rx: cap, ry, large: false, sweep: true, x: x1, y: sr.bottom() },
+            .Line { x: x0, y: sr.bottom() },
+            .Arc { rx: cap, ry, large: false, sweep: true, x: x0, y: sr.y },
+            .Close,
+        ]
+        s.shape(scene.Shape { geom: .Path { segs }, fill, stroke, width, dash })
+        let inner: Vec<scene.Seg> = [
+            .Move { x: x1, y: sr.y },
+            .Arc { rx: cap, ry, large: false, sweep: false, x: x1, y: sr.bottom() },
+        ]
+        s.shape(scene.Shape { geom: .Path { segs: inner }, fill: .None, stroke, width, dash })
+        return
+    }
+    s.shape(scene.Shape { geom: .Box { rect: sr, radius: 4.0 }, fill, stroke, width, dash })
+}
+
+pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let natural = build(model, src, options, false, m)?
+    if options.max_width is .None { return draw_built(model, natural, options, src) }
+    let avail = options.max_width ?? 0.0
+    if !std.f64.is_finite(avail) || avail <= 0.0 || natural.width <= avail { return draw_built(model, natural, options, src) }
+    let tight = build(model, src, options, true, m)?
+    if tight.width < natural.width { return draw_built(model, tight, options, src) }
+    draw_built(model, natural, options, src)
+}
+
+/// How much of `r` lies over `o`, with any contact counting for something.
+priv fn hidden_share(o: scene.Rect, r: scene.Rect) -> f64 {
+    if !o.grow(1.0).overlaps(r) { return 0.0 }
+    let w = std.f64.min(o.right(), r.right()) - std.f64.max(o.x, r.x)
+    let h = std.f64.min(o.bottom(), r.bottom()) - std.f64.max(o.y, r.y)
+    0.1 + std.f64.max(w, 0.0) * std.f64.max(h, 0.0) / std.f64.max(r.w * r.h, 1.0)
+}
+
+/// The place along a line where its label hides least, looking outwards from the middle.
+priv fn best_label_spot(pts: [flowchart.P], base: scene.Rect, longest: u64, boxes: [scene.Rect], labels: [scene.Rect], headers: [scene.Rect], mut budget: graph.Work) -> scene.Rect {
+    let best = base
+    let least: f64 = 1.0e18
+    for turn in 0..pts.len() {
+        // The longest stretch first, then the others in order.
+        let i = if turn == 0 { longest } else if turn <= longest { turn - 1 } else { turn }
+        if i + 1 >= pts.len() { continue }
+        let a = pts[i]
+        let b = pts[i + 1]
+        let len = std.f64.hypot(b.x - a.x, b.y - a.y)
+        if len < 1.0 { continue }
+        for step in 0..61 {
+            let off = ((step + 1) / 2).to_f64() * 10.0
+            let at = len / 2.0 + if step % 2 == 1 { off } else { -off }
+            if at < 0.0 || at > len { continue }
+            if !graph.charge(mut budget, boxes.len() + labels.len() + headers.len()) { return best }
+            let r = scene.Rect { x: a.x + (b.x - a.x) * at / len - base.w / 2.0, y: a.y + (b.y - a.y) * at / len - base.h / 2.0, w: base.w, h: base.h }
+            let cost = off / 1000.0 + if turn == 0 { 0.0 } else { 0.5 }
+            for o in labels { cost += 200.0 * hidden_share(o, r) }
+            for o in boxes { cost += 100.0 * hidden_share(o, r) }
+            for o in headers { if o.overlaps(r) { cost += 10.0 } }
+            if cost < least { least = cost; best = r }
+            if cost < 0.5 { return best }
+        }
+    }
+    best
+}
+
+priv fn any_rel_hits(rels: [RelView], r: scene.Rect) -> bool {
+    let gr = graph.Rect { x: r.x, y: r.y, w: r.w, h: r.h }
+    for rv in rels {
+        for i in 0..rv.points.len() {
+            if i + 1 >= rv.points.len() { break }
+            let a = graph.Point { x: rv.points[i].x, y: rv.points[i].y }
+            let b = graph.Point { x: rv.points[i + 1].x, y: rv.points[i + 1].y }
+            if graph.hits(a, b, gr) { return true }
+        }
+        if rv.label_rect is .Some(lr) {
+            if lr.grow(2.0).overlaps(r) { return true }
+        }
+    }
+    false
+}
+
+priv fn draw_built(model: Model, b: Built, options: scene.Options, src: scene.Source) -> scene.Scene {
+    let _ = options
+    let _ = src
+    let s = scene.Scene {
+        kind: "c4", width: b.width, height: b.height,
+        title: b.title_name.clone(), descr: b.descr.clone(),
+    }
+    let ox = b.ox
+    let oy = b.oy
+    if b.title_label.height > 0.0 {
+        scene.put(mut s, scene.copy_label(b.title_label), b.width / 2.0, b.pad + b.title_label.height / 2.0, .Middle, .Ink)
+    }
+    let nb = model.boundaries.len()
+    let header_x: Vec<f64> = Vec.filled(nb, 0.0)
+    for i in 0..nb {
+        if b.hidden_bound[i] { continue }
+        let r = b.boundary_rects[i]
+        if r.w <= 0.0 || r.h <= 0.0 { continue }
+        let v = b.bviews[i]
+        let maxw = std.f64.max(1.0, v.header_max_w)
+        let hh = v.header_h
+        let x0 = r.x + 16.0
+        let mut_hx = x0
+        let hbox = scene.Rect { x: x0, y: r.y, w: maxw, h: hh }
+        if any_rel_hits(b.rels, hbox) {
+            let mut_found = false
+            let cx = r.x + (r.w - maxw) / 2.0
+            if cx > r.x + 16.0 && !any_rel_hits(b.rels, scene.Rect { x: cx, y: r.y, w: maxw, h: hh }) {
+                mut_hx = cx
+                mut_found = true
+            }
+            if !mut_found {
+                let mut_tx = x0 + 16.0
+                let max_x = r.right() - 16.0 - maxw
+                while mut_tx <= max_x {
+                    if !any_rel_hits(b.rels, scene.Rect { x: mut_tx, y: r.y, w: maxw, h: hh }) {
+                        mut_hx = mut_tx
+                        mut_found = true
+                        break
+                    }
+                    mut_tx += 16.0
+                }
+            }
+            if !mut_found {
+                let rx = r.right() - 16.0 - maxw
+                if rx > r.x + 16.0 { mut_hx = rx }
+            }
+        }
+        header_x[i] = mut_hx
+    }
+    // Boundaries.
+    for i in 0..model.boundaries.len() {
+        if b.hidden_bound[i] { continue }
+        let r0 = b.boundary_rects[i]
+        if r0.w <= 0.0 || r0.h <= 0.0 { continue }
+        let r = scene.Rect { x: r0.x + ox, y: r0.y + oy, w: r0.w, h: r0.h }
+        let bd = model.boundaries[i]
+        let bid = if bd.alias.is_empty() { "boundary-${i}" } else { bd.alias.clone() }
+        let cls = if bd.is_node { "cluster c4-node" } else { "cluster c4-boundary" }
+        s.open(scene.Group { role: .Cluster, class: cls, id: bid, bounds: .Some(r), href: bd.link.clone() })
+        let fill: scene.Paint = if model.elem_bg.lookup(bd.alias.clone()) is .Some(c) { flowchart.style_paint_color(c) } else { .None }
+        let stroke: scene.Paint = if model.elem_border.lookup(bd.alias.clone()) is .Some(c) { flowchart.style_paint_color(c) } else { .Border }
+        let dash: scene.Dash = if bd.is_node { .Solid } else { .Dashed }
+        s.shape(scene.Shape { geom: .Box { rect: r, radius: 6.0 }, fill, stroke, width: 1.2, dash })
+        let paints = boundary_paints(model, bd.alias)
+        let ink = paints.0
+        let muted = paints.1
+        let v = b.bviews[i]
+        let mut_y = r.y + 12.0
+        let mut_first = true
+        // Title, type, techn, descr in order.
+        if v.title.height > 0.0 {
+            let cy = mut_y + v.title.height / 2.0
+            scene.put(mut s, scene.copy_label(v.title), header_x[i] + ox, cy, .Start, ink)
+            mut_y += v.title.height + LINE_GAP; mut_first = false
+        }
+        if v.type_label.height > 0.0 {
+            let cy = if mut_first { mut_y + v.type_label.height / 2.0 } else { mut_y + v.type_label.height / 2.0 }
+            scene.put(mut s, scene.copy_label(v.type_label), header_x[i] + ox, cy, .Start, muted)
+            mut_y += v.type_label.height + LINE_GAP; mut_first = false
+        }
+        if v.techn.height > 0.0 {
+            scene.put(mut s, scene.copy_label(v.techn), header_x[i] + ox, mut_y + v.techn.height / 2.0, .Start, muted)
+            mut_y += v.techn.height + LINE_GAP
+        }
+        if v.descr.height > 0.0 {
+            scene.put(mut s, scene.copy_label(v.descr), header_x[i] + ox, mut_y + v.descr.height / 2.0, .Start, muted)
+        }
+        s.close()
+    }
+    // Edges.
+    for rv in b.rels {
+        if rv.points.len() < 2 { continue }
+        let pts: Vec<flowchart.P> = Vec.new()
+        for p in rv.points { pts.push(flowchart.P { x: p.x + ox, y: p.y + oy }) }
+        s.open(scene.Group { role: .Edge, class: "edge", id: rv.edge_id.clone(), from: rv.from_id.clone(), to: rv.to_id.clone() })
+        s.shape(scene.Shape { geom: .Path { segs: rounded_path(pts) }, fill: .None, stroke: rv.line_color, width: 1.2 })
+        if rv.start_arrow {
+            let a = pts[0]; let c = pts[1]
+            add_arrow(mut s, a, flowchart.P { x: c.x - a.x, y: c.y - a.y }, rv.line_color)
+        }
+        if rv.end_arrow {
+            let n = pts.len()
+            let a = pts[n - 1]; let c = pts[n - 2]
+            add_arrow(mut s, a, flowchart.P { x: c.x - a.x, y: c.y - a.y }, rv.line_color)
+        }
+        s.close()
+    }
+    // Shapes.
+    for i in 0..model.shapes.len() {
+        if b.hidden_shape[i] { continue }
+        let r0 = b.shape_rects[i]
+        if r0.w <= 0.0 || r0.h <= 0.0 { continue }
+        let v = b.views[i]
+        let sr = scene.Rect { x: r0.x + ox, y: r0.y + oy, w: r0.w, h: r0.h }
+        let sh = model.shapes[i]
+        let sid = if sh.alias.is_empty() { "shape-${i}" } else { sh.alias.clone() }
+        let ext_cls = if v.external { " c4-external" } else { "" }
+        let cls = "node shape-${v.cat}${ext_cls}"
+        let fill: scene.Paint = if model.elem_bg.lookup(sh.alias.clone()) is .Some(c) { flowchart.style_paint_color(c) }
+            else if v.external { .Background } else { .Surface }
+        let stroke: scene.Paint = if model.elem_border.lookup(sh.alias.clone()) is .Some(c) { flowchart.style_paint_color(c) } else { .Border }
+        let dash: scene.Dash = if v.external { .Dashed } else { .Solid }
+        s.open(scene.Group { role: .Node, class: cls, id: sid, bounds: .Some(sr), href: sh.link.clone() })
+        draw_shape_body(mut s, v, sr, fill, stroke, 1.2, dash)
+        let paints = shape_paints(model, sh.alias)
+        let ink = paints.0
+        let muted = paints.1
+        let mut_y = sr.y + v.start_y
+        if v.type_label.height > 0.0 {
+            scene.put(mut s, scene.copy_label(v.type_label), sr.x + sr.w / 2.0, mut_y + v.type_label.height / 2.0, .Middle, muted)
+            mut_y += v.type_label.height + LINE_GAP
+        }
+        if v.label.height > 0.0 {
+            scene.put(mut s, scene.copy_label(v.label), sr.x + sr.w / 2.0, mut_y + v.label.height / 2.0, .Middle, ink)
+            mut_y += v.label.height + LINE_GAP
+        }
+        if v.techn_label.height > 0.0 {
+            scene.put(mut s, scene.copy_label(v.techn_label), sr.x + sr.w / 2.0, mut_y + v.techn_label.height / 2.0, .Middle, muted)
+            mut_y += v.techn_label.height + LINE_GAP
+        }
+        if v.descr_label.height > 0.0 {
+            scene.put(mut s, scene.copy_label(v.descr_label), sr.x + sr.w / 2.0, mut_y + v.descr_label.height / 2.0, .Middle, muted)
+        }
+        s.close()
+    }
+    // Edge labels.
+    for rv in b.rels {
+        if rv.label_rect is .None { continue }
+        let lr0 = rv.label_rect ?? scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let lr = scene.Rect { x: lr0.x + ox, y: lr0.y + oy, w: lr0.w, h: lr0.h }
+        s.open(scene.Group { role: .Label, class: "edge-label", id: rv.edge_id.clone(), bounds: .Some(lr), href: rv.link.clone() })
+        s.shape(scene.Shape { geom: .Box { rect: lr, radius: 3.0 }, fill: .Background, stroke: .None })
+        let mut_y = lr.y + 2.0
+        if rv.label.height > 0.0 {
+            scene.put(mut s, scene.copy_label(rv.label), lr.x + lr.w / 2.0, mut_y + rv.label.height / 2.0, .Middle, rv.text_color)
+            mut_y += rv.label.height + LINE_GAP
+        }
+        if rv.techn.height > 0.0 {
+            scene.put(mut s, scene.copy_label(rv.techn), lr.x + lr.w / 2.0, mut_y + rv.techn.height / 2.0, .Middle, rv.text_color)
+        }
+        s.close()
+    }
+    s
+}

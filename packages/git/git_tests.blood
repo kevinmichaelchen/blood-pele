@@ -1,0 +1,371 @@
+namespace git
+
+priv fn drawn_git<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)
+}
+
+priv fn drawn(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn_git(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_class(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.class == class { n += 1 } }
+    n
+}
+
+priv fn has_text(s: scene.Scene, needle: str) -> bool {
+    for item in s.items { if item is .Text(t) && t.text.contains(needle) { return true } }
+    false
+}
+
+priv fn corpus_git_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("---\ntitle: Example Git diagram\n---\ngitGraph\n   commit\n   commit\n   branch develop\n   checkout develop\n   commit\n   commit\n   checkout main\n   merge develop\n   commit\n   commit\n")
+    out.push("    gitGraph\n       commit\n       commit\n       commit\n")
+    out.push("    gitGraph\n       commit id: \"Alpha\"\n       commit id: \"Beta\"\n       commit id: \"Gamma\"\n")
+    out.push("    gitGraph\n       commit id: \"Normal\"\n       commit\n       commit id: \"Reverse\" type: REVERSE\n       commit\n       commit id: \"Highlight\" type: HIGHLIGHT\n       commit\n")
+    out.push("    gitGraph\n       commit\n       commit id: \"Normal\" tag: \"v1.0.0\"\n       commit\n       commit id: \"Reverse\" type: REVERSE tag: \"RC_1\"\n       commit\n       commit id: \"Highlight\" type: HIGHLIGHT tag: \"8.8.4\"\n       commit\n")
+    out.push("    gitGraph\n       commit\n       commit\n       branch develop\n       commit\n       commit\n       commit\n")
+    out.push("    gitGraph\n       commit\n       commit\n       branch develop\n       commit\n       commit\n       commit\n       checkout main\n       commit\n       commit\n")
+    out.push("    gitGraph\n       commit\n       commit\n       branch develop\n       commit\n       commit\n       commit\n       checkout main\n       commit\n       commit\n       merge develop\n       commit\n       commit\n")
+    out.push("    gitGraph\n       commit id: \"1\"\n       commit id: \"2\"\n       branch nice_feature\n       checkout nice_feature\n       commit id: \"3\"\n       checkout main\n       commit id: \"4\"\n       checkout nice_feature\n       branch very_nice_feature\n       checkout very_nice_feature\n       commit id: \"5\"\n       checkout main\n       commit id: \"6\"\n       checkout nice_feature\n       commit id: \"7\"\n       checkout main\n       merge nice_feature id: \"customID\" tag: \"customTag\" type: REVERSE\n       checkout very_nice_feature\n       commit id: \"8\"\n       checkout main\n       commit id: \"9\"\n")
+    out.push("    gitGraph\n        commit id: \"ZERO\"\n        branch develop\n        branch release\n        commit id:\"A\"\n        checkout main\n        commit id:\"ONE\"\n        checkout develop\n        commit id:\"B\"\n        checkout main\n        merge develop id:\"MERGE\"\n        commit id:\"TWO\"\n        checkout release\n        cherry-pick id:\"MERGE\" parent:\"B\"\n        commit id:\"THREE\"\n        checkout develop\n        commit id:\"C\"\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'base'\n  gitGraph:\n    showBranches: false\n---\n      gitGraph\n        commit\n        branch hotfix\n        checkout hotfix\n        commit\n        branch develop\n        checkout develop\n        commit id:\"ash\" tag:\"abc\"\n        branch featureB\n        checkout featureB\n        commit type:HIGHLIGHT\n        checkout main\n        checkout hotfix\n        commit type:NORMAL\n        checkout develop\n        commit type:REVERSE\n        checkout featureB\n        commit\n        checkout main\n        merge hotfix\n        checkout featureB\n        commit\n        checkout develop\n        branch featureA\n        commit\n        checkout develop\n        merge hotfix\n        checkout featureA\n        commit\n        checkout featureB\n        commit\n        checkout develop\n        merge featureA\n        branch release\n        checkout release\n        commit\n        checkout main\n        commit\n        checkout release\n        merge main\n        checkout develop\n        merge release\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'base'\n  gitGraph:\n    rotateCommitLabel: true\n---\ngitGraph\n  commit id: \"feat(api): ...\"\n  commit id: \"a\"\n  commit id: \"b\"\n  commit id: \"fix(client): .extra long label..\"\n  branch c2\n  commit id: \"feat(modules): ...\"\n  commit id: \"test(client): ...\"\n  checkout main\n  commit id: \"fix(api): ...\"\n  commit id: \"ci: ...\"\n  branch b1\n  commit\n  branch b2\n  commit\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'base'\n  gitGraph:\n    rotateCommitLabel: false\n---\ngitGraph\n  commit id: \"feat(api): ...\"\n  commit id: \"a\"\n  commit id: \"b\"\n  commit id: \"fix(client): .extra long label..\"\n  branch c2\n  commit id: \"feat(modules): ...\"\n  commit id: \"test(client): ...\"\n  checkout main\n  commit id: \"fix(api): ...\"\n  commit id: \"ci: ...\"\n  branch b1\n  commit\n  branch b2\n  commit\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'base'\n  gitGraph:\n    showBranches: false\n    showCommitLabel: false\n---\n      gitGraph\n        commit\n        branch hotfix\n        checkout hotfix\n        commit\n        branch develop\n        checkout develop\n        commit id:\"ash\"\n        branch featureB\n        checkout featureB\n        commit type:HIGHLIGHT\n        checkout main\n        checkout hotfix\n        commit type:NORMAL\n        checkout develop\n        commit type:REVERSE\n        checkout featureB\n        commit\n        checkout main\n        merge hotfix\n        checkout featureB\n        commit\n        checkout develop\n        branch featureA\n        commit\n        checkout develop\n        merge hotfix\n        checkout featureA\n        commit\n        checkout featureB\n        commit\n        checkout develop\n        merge featureA\n        branch release\n        checkout release\n        commit\n        checkout main\n        commit\n        checkout release\n        merge main\n        checkout develop\n        merge release\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'base'\n  gitGraph:\n    showBranches: true\n    showCommitLabel: true\n    mainBranchName: 'MetroLine1'\n---\n      gitGraph\n        commit id:\"NewYork\"\n        commit id:\"Dallas\"\n        branch MetroLine2\n        commit id:\"LosAngeles\"\n        commit id:\"Chicago\"\n        commit id:\"Houston\"\n        branch MetroLine3\n        commit id:\"Phoenix\"\n        commit type: HIGHLIGHT id:\"Denver\"\n        commit id:\"Boston\"\n        checkout MetroLine1\n        commit id:\"Atlanta\"\n        merge MetroLine3\n        commit id:\"Miami\"\n        commit id:\"Washington\"\n        merge MetroLine2 tag:\"MY JUNCTION\"\n        commit id:\"Boston\"\n        commit id:\"Detroit\"\n        commit type:REVERSE id:\"SanFrancisco\"\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'base'\n  gitGraph:\n    showBranches: true\n    showCommitLabel: true\n---\n      gitGraph\n      commit\n      branch test1 order: 3\n      branch test2 order: 2\n      branch test3 order: 1\n\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'base'\n  gitGraph:\n    showBranches: true\n    showCommitLabel: true\n    mainBranchOrder: 2\n---\n      gitGraph\n      commit\n      branch test1 order: 3\n      branch test2\n      branch test3\n      branch test4 order: 1\n\n")
+    out.push("    gitGraph LR:\n       commit\n       commit\n       branch develop\n       commit\n       commit\n       checkout main\n       commit\n       commit\n       merge develop\n       commit\n       commit\n")
+    out.push("    gitGraph TB:\n       commit\n       commit\n       branch develop\n       commit\n       commit\n       checkout main\n       commit\n       commit\n       merge develop\n       commit\n       commit\n")
+    out.push("    gitGraph BT:\n       commit\n       commit\n       branch develop\n       commit\n       commit\n       checkout main\n       commit\n       commit\n       merge develop\n       commit\n       commit\n")
+    out.push("---\nconfig:\n  gitGraph:\n    parallelCommits: false\n---\ngitGraph:\n  commit\n  branch develop\n  commit\n  commit\n  checkout main\n  commit\n  commit\n")
+    out.push("---\nconfig:\n  gitGraph:\n    parallelCommits: true\n---\ngitGraph:\n  commit\n  branch develop\n  commit\n  commit\n  checkout main\n  commit\n  commit\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'base'\n---\n      gitGraph\n        commit\n        branch hotfix\n        checkout hotfix\n        commit\n        branch develop\n        checkout develop\n        commit id:\"ash\" tag:\"abc\"\n        branch featureB\n        checkout featureB\n        commit type:HIGHLIGHT\n        checkout main\n        checkout hotfix\n        commit type:NORMAL\n        checkout develop\n        commit type:REVERSE\n        checkout featureB\n        commit\n        checkout main\n        merge hotfix\n        checkout featureB\n        commit\n        checkout develop\n        branch featureA\n        commit\n        checkout develop\n        merge hotfix\n        checkout featureA\n        commit\n        checkout featureB\n        commit\n        checkout develop\n        merge featureA\n        branch release\n        checkout release\n        commit\n        checkout main\n        commit\n        checkout release\n        merge main\n        checkout develop\n        merge release\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'forest'\n---\n      gitGraph\n        commit\n        branch hotfix\n        checkout hotfix\n        commit\n        branch develop\n        checkout develop\n        commit id:\"ash\" tag:\"abc\"\n        branch featureB\n        checkout featureB\n        commit type:HIGHLIGHT\n        checkout main\n        checkout hotfix\n        commit type:NORMAL\n        checkout develop\n        commit type:REVERSE\n        checkout featureB\n        commit\n        checkout main\n        merge hotfix\n        checkout featureB\n        commit\n        checkout develop\n        branch featureA\n        commit\n        checkout develop\n        merge hotfix\n        checkout featureA\n        commit\n        checkout featureB\n        commit\n        checkout develop\n        merge featureA\n        branch release\n        checkout release\n        commit\n        checkout main\n        commit\n        checkout release\n        merge main\n        checkout develop\n        merge release\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'default'\n---\n      gitGraph\n        commit type:HIGHLIGHT\n        branch hotfix\n        checkout hotfix\n        commit\n        branch develop\n        checkout develop\n        commit id:\"ash\" tag:\"abc\"\n        branch featureB\n        checkout featureB\n        commit type:HIGHLIGHT\n        checkout main\n        checkout hotfix\n        commit type:NORMAL\n        checkout develop\n        commit type:REVERSE\n        checkout featureB\n        commit\n        checkout main\n        merge hotfix\n        checkout featureB\n        commit\n        checkout develop\n        branch featureA\n        commit\n        checkout develop\n        merge hotfix\n        checkout featureA\n        commit\n        checkout featureB\n        commit\n        checkout develop\n        merge featureA\n        branch release\n        checkout release\n        commit\n        checkout main\n        commit\n        checkout release\n        merge main\n        checkout develop\n        merge release\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'dark'\n---\n      gitGraph\n        commit\n        branch hotfix\n        checkout hotfix\n        commit\n        branch develop\n        checkout develop\n        commit id:\"ash\" tag:\"abc\"\n        branch featureB\n        checkout featureB\n        commit type:HIGHLIGHT\n        checkout main\n        checkout hotfix\n        commit type:NORMAL\n        checkout develop\n        commit type:REVERSE\n        checkout featureB\n        commit\n        checkout main\n        merge hotfix\n        checkout featureB\n        commit\n        checkout develop\n        branch featureA\n        commit\n        checkout develop\n        merge hotfix\n        checkout featureA\n        commit\n        checkout featureB\n        commit\n        checkout develop\n        merge featureA\n        branch release\n        checkout release\n        commit\n        checkout main\n        commit\n        checkout release\n        merge main\n        checkout develop\n        merge release\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'neutral'\n---\n      gitGraph\n        commit\n        branch hotfix\n        checkout hotfix\n        commit\n        branch develop\n        checkout develop\n        commit id:\"ash\" tag:\"abc\"\n        branch featureB\n        checkout featureB\n        commit type:HIGHLIGHT\n        checkout main\n        checkout hotfix\n        commit type:NORMAL\n        checkout develop\n        commit type:REVERSE\n        checkout featureB\n        commit\n        checkout main\n        merge hotfix\n        checkout featureB\n        commit\n        checkout develop\n        branch featureA\n        commit\n        checkout develop\n        merge hotfix\n        checkout featureA\n        commit\n        checkout featureB\n        commit\n        checkout develop\n        merge featureA\n        branch release\n        checkout release\n        commit\n        checkout main\n        commit\n        checkout release\n        merge main\n        checkout develop\n        merge release\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'default'\n---\n       gitGraph\n       commit\n       branch develop\n       commit tag:\"v1.0.0\"\n       commit\n       checkout main\n       commit type: HIGHLIGHT\n       commit\n       merge develop\n       commit\n       branch featureA\n       commit\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'default'\n  themeVariables:\n      'git0': '#ff0000'\n      'git1': '#00ff00'\n      'git2': '#0000ff'\n      'git3': '#ff00ff'\n      'git4': '#00ffff'\n      'git5': '#ffff00'\n      'git6': '#ff00ff'\n      'git7': '#00ffff'\n---\n       gitGraph\n       commit\n       branch develop\n       commit tag:\"v1.0.0\"\n       commit\n       checkout main\n       commit type: HIGHLIGHT\n       commit\n       merge develop\n       commit\n       branch featureA\n       commit\n\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'default'\n  themeVariables:\n    'gitBranchLabel0': '#ffffff'\n    'gitBranchLabel1': '#ffffff'\n    'gitBranchLabel2': '#ffffff'\n    'gitBranchLabel3': '#ffffff'\n    'gitBranchLabel4': '#ffffff'\n    'gitBranchLabel5': '#ffffff'\n    'gitBranchLabel6': '#ffffff'\n    'gitBranchLabel7': '#ffffff'\n    'gitBranchLabel8': '#ffffff'\n    'gitBranchLabel9': '#ffffff'\n---\n  gitGraph\n    checkout main\n    branch branch1\n    branch branch2\n    branch branch3\n    branch branch4\n    branch branch5\n    branch branch6\n    branch branch7\n    branch branch8\n    branch branch9\n    checkout branch1\n    commit\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'default'\n  themeVariables:\n    commitLabelColor: '#ff0000'\n    commitLabelBackground: '#00ff00'\n---\n       gitGraph\n       commit\n       branch develop\n       commit tag:\"v1.0.0\"\n       commit\n       checkout main\n       commit type: HIGHLIGHT\n       commit\n       merge develop\n       commit\n       branch featureA\n       commit\n\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'default'\n  themeVariables:\n    commitLabelColor: '#ff0000'\n    commitLabelBackground: '#00ff00'\n    commitLabelFontSize: '16px'\n---\n       gitGraph\n       commit\n       branch develop\n       commit tag:\"v1.0.0\"\n       commit\n       checkout main\n       commit type: HIGHLIGHT\n       commit\n       merge develop\n       commit\n       branch featureA\n       commit\n\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'default'\n  themeVariables:\n    commitLabelColor: '#ff0000'\n    commitLabelBackground: '#00ff00'\n    tagLabelFontSize: '16px'\n---\n       gitGraph\n       commit\n       branch develop\n       commit tag:\"v1.0.0\"\n       commit\n       checkout main\n       commit type: HIGHLIGHT\n       commit\n       merge develop\n       commit\n       branch featureA\n       commit\n\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'default'\n  themeVariables:\n    tagLabelColor: '#ff0000'\n    tagLabelBackground: '#00ff00'\n    tagLabelBorder: '#0000ff'\n---\n       gitGraph\n       commit\n       branch develop\n       commit tag:\"v1.0.0\"\n       commit\n       checkout main\n       commit type: HIGHLIGHT\n       commit\n       merge develop\n       commit\n       branch featureA\n       commit\n\n")
+    out.push("---\nconfig:\n  logLevel: 'debug'\n  theme: 'default'\n  themeVariables:\n    'gitInv0': '#ff0000'\n---\n       gitGraph\n       commit\n       branch develop\n       commit tag:\"v1.0.0\"\n       commit\n       checkout main\n       commit type: HIGHLIGHT\n       commit\n       merge develop\n       commit\n       branch featureA\n       commit\n\n")
+    out
+}
+
+test "every gitGraph corpus example parses, draws and passes the checker" {
+    let inputs = corpus_git_inputs()
+    assert inputs.len() == 35
+    for i in 0..inputs.len() {
+        let s = drawn(inputs[i].clone()) catch {
+            e => { dbg("git corpus $i failed: ${e.message()}"); assert false; scene.Scene { kind: "gitGraph", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("git corpus $i: ${faults[0]}") }
+        assert faults.is_empty()
+    }
+}
+
+priv fn error_line(text: str) -> u64 {
+    try { let _ = model_of(text)?; 0 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+}
+
+priv fn error_msg(text: str) -> str {
+    try { let _ = model_of(text)?; "no error" } catch { scene.Error.Syntax { message, .. } => message, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => "other" }
+}
+
+priv fn mark_at(s: scene.Scene, id: str) -> Option<(f64, f64)> {
+    for item in s.items {
+        if item is .Open(g) && g.role == .Node && g.id == id && g.bounds is .Some(r) { return .Some((r.x, r.y)) }
+    }
+    .None
+}
+
+test "model reads commits, branches, orders, merges, cherry-picks and config" {
+    let m = model_of("gitGraph LR:\ncommit id:\"a\" tag:\"v1\" tag:\"v2\" msg:\"first\" type:HIGHLIGHT\nbranch feature/test-1 order:2\ncheckout main\nswitch feature/test-1\ncommit id:\"b\"\ncheckout main\ncommit id:\"c\"\nmerge feature/test-1 id:\"m\" tag:\"merged\" type:REVERSE\nbranch other order:1\ncommit id:\"d\"\ncherry-pick id:\"m\" parent:\"c\" tag:\"picked\"\n")?
+    assert m.direction == "LR"
+    assert m.commits.len() == 6
+    assert m.commits[0].id == "a" && m.commits[0].kind == 2 && m.commits[0].tags.len() == 2 && m.commits[0].message == "first"
+    let mg = m.commits[3]
+    assert mg.id == "m" && mg.kind == 3 && mg.custom_kind == .Some(1) && mg.custom_id && mg.parents.len() == 2
+    assert mg.tags[0] == "merged"
+    let d = m.commits[4]
+    assert d.id == "d"
+    let cp = m.commits[5]
+    assert cp.kind == 4 && cp.parents.len() == 2 && cp.parents[0] == "d" && cp.parents[1] == "m"
+    // Lane order places main (order 0) first, then other (1), then feature (2).
+    assert m.lanes[0] == "main" && m.lanes[1] == "other" && m.lanes[2] == "feature/test-1"
+    let cfg = model_of("---\nconfig:\n  gitGraph:\n    mainBranchName: 'trunk'\n    mainBranchOrder: 3\n---\ngitGraph TB:\ncommit id:\"x\"\nbranch side order:1\ncommit id:\"y\"\n")?
+    assert cfg.direction == "TB"
+    assert cfg.lanes[0] == "side" && cfg.lanes[1] == "trunk"
+    let extra = model_of("gitGraph\ntitle T\naccTitle: Accessible\naccDescr {\n  One line.\n  Two lines.\n}\ncommit \"hello\"\n")?
+    assert extra.title == .Some("T") && extra.acc_title == .Some("Accessible")
+    assert extra.acc_descr is .Some(d) && d.contains("Two lines.")
+    assert extra.commits[0].message == "hello"
+}
+
+test "random commit ids are deterministic and distinct" {
+    let m1 = model_of("gitGraph\ncommit\ncommit\ncommit\n")?
+    let m2 = model_of("gitGraph\ncommit\ncommit\ncommit\n")?
+    assert m1.commits.len() == 3
+    assert m1.commits[0].id != m1.commits[1].id && m1.commits[1].id != m1.commits[2].id
+    assert m1.commits[0].id == m2.commits[0].id && m1.commits[2].id == m2.commits[2].id
+    let s1 = scene.to_svg(drawn("gitGraph\ncommit\ncommit\n")?)
+    let s2 = scene.to_svg(drawn("gitGraph\ncommit\ncommit\n")?)
+    assert s1 == s2
+    // A custom id does not clash with the generated ones.
+    let m3 = model_of("gitGraph\ncommit id:\"0-x\"\ncommit\n")?
+    assert m3.commits[0].id == "0-x" && m3.commits[1].id != "0-x"
+}
+
+test "commit marks, branch labels, tags and labels are drawn" {
+    let text = "gitGraph\ncommit id:\"Normal\"\ncommit id:\"Reverse\" type: REVERSE\ncommit id:\"Highlight\" type: HIGHLIGHT\nbranch dev\ncommit id:\"B1\" tag:\"v1.0\"\ncheckout main\ncommit id:\"M1\"\nmerge dev id:\"M2\" tag:\"release\"\nbranch side\ncommit id:\"S1\"\ncherry-pick id:\"M2\" parent:\"M1\"\n"
+    let s = drawn(text)?
+    assert count_class(s, "commit commit-normal") == 4
+    assert count_class(s, "commit commit-reverse") == 1
+    assert count_class(s, "commit commit-highlight") == 1
+    assert count_class(s, "commit commit-merge") == 1
+    assert count_class(s, "commit commit-cherry-pick") == 1
+    assert has_text(s, "Normal") && has_text(s, "dev") && has_text(s, "v1.0") && has_text(s, "release")
+    assert scene.check(s).is_empty()
+    // Hiding branches and commit labels removes those texts.
+    let hidden = drawn("---\nconfig:\n  gitGraph:\n    showBranches: false\n    showCommitLabel: false\n---\n${text}")?
+    assert !has_text(hidden, "dev") && !has_text(hidden, "Normal")
+    assert scene.check(hidden).is_empty()
+    // rotateCommitLabel and parallelCommits change the layout.
+    let base = "gitGraph\ncommit id:\"a\"\nbranch b\ncommit id:\"b\"\ncheckout main\ncommit id:\"c\"\n"
+    let flat = scene.to_svg(drawn("---\nconfig:\n  gitGraph:\n    parallelCommits: false\n---\n${base}")?)
+    let par = scene.to_svg(drawn("---\nconfig:\n  gitGraph:\n    parallelCommits: true\n---\n${base}")?)
+    assert flat != par
+    let rot = scene.to_svg(drawn("---\nconfig:\n  gitGraph:\n    rotateCommitLabel: false\n---\n${base}")?)
+    assert rot != scene.to_svg(drawn(base)?)
+}
+
+test "directions place commits along the main axis" {
+    let text = "gitGraph LR:\ncommit id:\"a\"\ncommit id:\"b\"\n"
+    let lr = drawn(text)?
+    let lr_a = mark_at(lr, "a")
+    let lr_b = mark_at(lr, "b")
+    assert lr_a is .Some(_) && lr_b is .Some(_)
+    assert lr_b.unwrap_or((0.0, 0.0)).0 > lr_a.unwrap_or((0.0, 0.0)).0
+    let tb = drawn("gitGraph TB:\ncommit id:\"a\"\ncommit id:\"b\"\n")?
+    let tb_a = mark_at(tb, "a")
+    let tb_b = mark_at(tb, "b")
+    assert tb_b.unwrap_or((0.0, 0.0)).1 > tb_a.unwrap_or((0.0, 0.0)).1
+    let bt = drawn("gitGraph BT:\ncommit id:\"a\"\ncommit id:\"b\"\n")?
+    let bt_a = mark_at(bt, "a")
+    let bt_b = mark_at(bt, "b")
+    assert bt_b.unwrap_or((0.0, 0.0)).1 < bt_a.unwrap_or((0.0, 0.0)).1
+    assert scene.check(lr).is_empty() && scene.check(tb).is_empty() && scene.check(bt).is_empty()
+}
+
+test "palette and config directives colour branches" {
+    let text = "---\nconfig:\n  themeVariables:\n    git0: '#ff0000'\n    git1: '#00ff00'\n---\ngitGraph\ncommit id:\"a\"\nbranch dev\ncommit id:\"b\"\n"
+    let s = drawn(text)?
+    let svg = scene.to_svg(s)
+    assert svg.contains("#ff0000") && svg.contains("#00ff00")
+    let directive = drawn("%%{init: {\"gitGraph\": {\"showBranches\": false}}}%%\ngitGraph\ncommit id:\"a\"\nbranch dev\ncommit id:\"b\"\n")?
+    assert !has_text(directive, "dev")
+    assert scene.check(directive).is_empty()
+}
+
+test "max_width turns a wide git graph to a narrower vertical one" {
+    let text = "gitGraph\ncommit id:\"a very long commit identifier\"\ncommit id:\"another long commit identifier\"\nbranch feature\ncommit id:\"third long identifier\"\ncheckout main\ncommit id:\"fourth long identifier\"\nmerge feature\n"
+    let wide = drawn(text)?
+    let narrow = drawn(text, scene.Options { max_width: .Some(220.0) })?
+    assert narrow.width < wide.width
+    assert scene.check(narrow).is_empty()
+}
+
+test "mistakes Pele rejects give clear errors with line numbers" {
+    assert error_line("gitGraph\nbranch main\n") == 2
+    assert error_line("gitGraph\ncommit\nbranch dev\nbranch dev\n") == 4
+    assert error_line("gitGraph\ncheckout nope\n") == 2
+    assert error_line("gitGraph\ncommit\nmerge main\n") == 3
+    assert error_line("gitGraph\ncommit\nmerge nope\n") == 3
+    assert error_line("gitGraph\ncommit\nbranch dev\ncheckout main\nmerge dev\n") == 5
+    assert error_line("gitGraph\ncommit id:\"a\"\nbranch dev\ncommit id:\"b\"\ncheckout main\nmerge dev id:\"a\"\n") == 6
+    assert error_line("gitGraph\ncommit id:\"a\"\ncherry-pick parent:\"a\"\n") == 3
+    assert error_line("gitGraph\ncommit id:\"a\"\ncherry-pick id:\"z\"\n") == 3
+    assert error_line("gitGraph\ncommit id:\"a\"\ncherry-pick id:\"a\"\n") == 3
+    assert error_line("gitGraph\ncommit foo:\"x\"\n") == 2
+    assert error_line("gitGraph\ncommit id : \"x\"\n") == 2
+    assert error_line("gitGraph LR\ncommit\n") == 1
+    assert error_line("gitGraph\ntitle: colon\ncommit\n") == 2
+    assert error_line("gitGraph\ncommit\nbranch f order:-1\n") == 3
+    assert error_msg("gitGraph\ncommit\nmerge nope\n").contains("does not exist")
+    assert error_msg("gitGraph\ncheckout nope\n").contains("checkout")
+    let merge_np = "gitGraph\ncommit id:\"a\"\nbranch f\ncommit id:\"b\"\ncheckout main\ncommit id:\"c\"\nmerge f id:\"m\"\nbranch g\ncommit id:\"d\"\ncherry-pick id:\"m\"\n"
+    assert error_line(merge_np) == 10
+    let bad_parent = "gitGraph\ncommit id:\"a\"\nbranch f\ncommit id:\"b\"\ncheckout main\ncommit id:\"c\"\nmerge f id:\"m\"\nbranch g\ncommit id:\"d\"\ncherry-pick id:\"m\" parent:\"nope\"\n"
+    assert error_line(bad_parent) == 10
+}
+
+test "duplicate commit ids replace the commit and record a warning" {
+    let m = model_of("gitGraph\ncommit id:\"same\"\ncommit id:\"same\"\n")?
+    assert m.commits.len() == 1
+    assert m.warnings.len() == 1 && m.warnings[0].contains("same")
+}
+
+test "diagram text cannot emit scripts or unsafe links" {
+    let s = drawn("gitGraph\ncommit id:\"<script>alert(1)</script>\" tag:\"<a href=\\\"javascript:alert(1)\\\">x</a>\"\nbranch \"<b>bold</b>\"\ncommit\n")?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<script") && !svg.contains("<a href") && !svg.contains("<b>")
+    assert scene.to_svg(drawn("gitGraph\ncommit id:\"🚀 launch 🚀\" tag:\"🚀 v1\"\n")?).contains("🚀")
+    assert scene.check(s).is_empty()
+}
+
+test "limits are enforced" {
+    let src = scene.read("gitGraph\ncommit\ncommit\n")?
+    let r: u64 = try { let _ = parse(src, scene.Options { max_nodes: 1 })?; 0 } catch { scene.Error.Limit { .. } => 1, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => 2 }
+    assert r == 1
+}
+
+test "random valid git graphs parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let rounds: u64 = 12
+    let iter: u64 = 0
+    while iter < rounds {
+        let dirs = ["", " LR:", " TB:", " BT:"]
+        let text = "gitGraph${dirs[random.pick(dirs.len())]}\n"
+        let branches = ["main", "dev", "feature", "hotfix"]
+        let made: Vec<str> = ["main"]
+        let commits: Vec<str> = []
+        let commit_branch: Vec<str> = []
+        let current = "main"
+        let steps = random.pick(8) + 3
+        let st: u64 = 0
+        while st < steps {
+            let action = random.pick(6)
+            if action <= 2 {
+                let id = "c${iter}_${st}"
+                let kind = random.pick(4)
+                let line = "commit id:\"${id}\""
+                if kind == 1 { line.push(" type: REVERSE") }
+                if kind == 2 { line.push(" type: HIGHLIGHT") }
+                if random.pick(4) == 0 { line.push(" tag:\"v${random.pick(9)}\"") }
+                line.push("\n")
+                text.push(line)
+                commits.push(id)
+                commit_branch.push(current.clone())
+            } else if action == 3 {
+                let name = branches[random.pick(branches.len())].clone()
+                if !made.contains(name.clone()) {
+                    let order = random.pick(4)
+                    text.push("branch ${name}")
+                    if random.pick(2) == 0 { text.push(" order: ${order}") }
+                    text.push("\n")
+                    made.push(name.clone())
+                    current = name
+                    let _ = order;
+                }
+            } else if action == 4 {
+                let name = made[random.pick(made.len())].clone()
+                text.push("checkout ${name}\n")
+                current = name
+            } else {
+                // Merge another branch that has a commit and a different head.
+                let name = made[random.pick(made.len())].clone()
+                if name != current {
+                    let other_has = false
+                    let cur_has = false
+                    let other_id = ""
+                    let cur_id = ""
+                    for ci in 0..commits.len() {
+                        if commit_branch[ci] == name { other_has = true; other_id = commits[ci].clone() }
+                        if commit_branch[ci] == current { cur_has = true; cur_id = commits[ci].clone() }
+                    }
+                    if other_has && cur_has && other_id != cur_id {
+                        text.push("merge ${name}\n")
+                    }
+                }
+            }
+            st += 1
+        }
+        if random.pick(3) == 0 { text.push("checkout main\ncommit id:\"end${iter}\"\n") }
+        if random.pick(3) == 0 {
+            text = "---\nconfig:\n  gitGraph:\n    showBranches: ${if random.pick(2) == 0 { "false" } else { "true" }}\n    rotateCommitLabel: ${if random.pick(2) == 0 { "false" } else { "true" }}\n---\n${text}"
+        }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(200.0 + random.pick(400).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn(text, opts) catch {
+            e => { dbg("random git failed: ${e.message()} for $text"); assert false; scene.Scene { kind: "gitGraph", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("git fault: ${faults[0]} for $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "mutated git text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_git_inputs()
+    let fragments = ["commit ", "branch ", "checkout ", "merge ", "cherry-pick ", "id:\"x\" ", "tag:\"t\" ", "type:", "parent:", "order:", "\n", ":", "\"", "1e308", "LR:", "%%{init:", "}", ";"]
+    let rounds: u64 = 20
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())].clone()
+        let text = base
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(8)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}
+
+test "commit labels tilt away from the branch line" {
+    // Upright names sat on top of the line in top-to-bottom graphs.
+    for (dir, turn) in [("LR", "rotate(-45 "), ("TB", "rotate(-45 "), ("BT", "rotate(45 ")] {
+        let s = drawn("gitGraph $dir:\n  commit id: \"a rather long name\"\n  commit id: \"two\"")?
+        assert scene.check(s).is_empty()
+        assert scene.to_svg(s).contains(turn)
+    }
+}

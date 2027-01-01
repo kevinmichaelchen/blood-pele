@@ -1,0 +1,200 @@
+/// CSS colour parsing for box and rect fills.
+namespace sequence
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return b.to_i64() - 48 }
+    if b >= 97 && b <= 102 { return b.to_i64() - 87 }
+    if b >= 65 && b <= 70 { return b.to_i64() - 55 }
+    -1
+}
+
+priv fn hsl_channel(h: f64, a: f64, l: f64, n: f64) -> u32 {
+    let k = (n + h * 12.0) % 12.0
+    let t = std.f64.clamp(std.f64.min(k - 3.0, std.f64.min(9.0 - k, 1.0)), -1.0, 1.0)
+    color_unit((l - a * t) * 255.0)
+}
+
+priv fn color_unit(x: f64) -> u32 {
+    let v = std.f64.round(std.f64.clamp(x, 0.0, 255.0))
+    v.to_u32()
+}
+
+priv fn parse_hex_color(hex: str) -> Option<u32> {
+    let n = hex.len()
+    let r: u8 = 0
+    let g: u8 = 0
+    let b: u8 = 0
+    let a: u8 = 255
+    if n == 3 || n == 4 {
+        let r1 = hex_val(hex.byte(0))
+        let g1 = hex_val(hex.byte(1))
+        let b1 = hex_val(hex.byte(2))
+        if r1 < 0 || g1 < 0 || b1 < 0 { return .None }
+        r = (r1 * 17).to_u8()
+        g = (g1 * 17).to_u8()
+        b = (b1 * 17).to_u8()
+        if n == 4 {
+            let a1 = hex_val(hex.byte(3))
+            if a1 < 0 { return .None }
+            a = (a1 * 17).to_u8()
+        }
+    } else if n == 6 || n == 8 {
+        let h0 = hex_val(hex.byte(0))
+        let h1 = hex_val(hex.byte(1))
+        let h2 = hex_val(hex.byte(2))
+        let h3 = hex_val(hex.byte(3))
+        let h4 = hex_val(hex.byte(4))
+        let h5 = hex_val(hex.byte(5))
+        if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 || h4 < 0 || h5 < 0 { return .None }
+        r = (h0 * 16 + h1).to_u8()
+        g = (h2 * 16 + h3).to_u8()
+        b = (h4 * 16 + h5).to_u8()
+        if n == 8 {
+            let h6 = hex_val(hex.byte(6))
+            let h7 = hex_val(hex.byte(7))
+            if h6 < 0 || h7 < 0 { return .None }
+            a = (h6 * 16 + h7).to_u8()
+        }
+    } else {
+        return .None
+    }
+    .Some((r.to_u32() << 24) | (g.to_u32() << 16) | (b.to_u32() << 8) | a.to_u32())
+}
+
+priv fn split_color_args(inner: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = inner.len()
+    let at: u64 = 0
+    let start: u64 = 0
+    let commafied = inner.contains(",")
+    while at < n {
+        let b = inner.byte(at)
+        let stop = if commafied { b == 44 } else { b == 32 || b == 47 || b == 9 }
+        if stop {
+            let part = inner[start..at].trim().clone()
+            if !part.is_empty() { out.push(part) }
+            start = at + 1
+        }
+        at += 1
+    }
+    let last = inner[start..n].trim().clone()
+    if !last.is_empty() { out.push(last) }
+    out
+}
+
+priv fn color_number(raw: str, max: f64) -> Option<f64> {
+    let text = raw.trim().clone()
+    if text.ends_with("%") {
+        let body = text[0..text.len() - 1].trim().clone()
+        let v = std.num.parse_f64(body) catch { std.Malformed { .. } => return .None }
+        if !std.f64.is_finite(v) { return .None }
+        return .Some(v / 100.0 * max)
+    }
+    let v = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn parse_function_color(low: str) -> Option<u32> {
+    let open = low.find("(") ?? std.u64.MAX
+    if open == std.u64.MAX || !low.ends_with(")") { return .None }
+    let name = low[0..open].trim().clone()
+    let inner = low[open + 1..low.len() - 1].trim().clone()
+    if name == "rgb" || name == "rgba" {
+        let parts = split_color_args(inner)
+        if parts.len() < 3 || parts.len() > 4 { return .None }
+        let r = color_number(parts[0], 255.0) ?? return .None
+        let g = color_number(parts[1], 255.0) ?? return .None
+        let b = color_number(parts[2], 255.0) ?? return .None
+        let a: f64 = if parts.len() == 4 {
+            let raw = parts[3].trim().clone()
+            if raw.ends_with("%") {
+                let body = raw[0..raw.len() - 1].trim().clone()
+                (std.num.parse_f64(body) catch { std.Malformed { .. } => 1.0 }) / 100.0
+            } else {
+                std.num.parse_f64(raw) catch { std.Malformed { .. } => 1.0 }
+            }
+        } else { 1.0 }
+        let alpha = std.f64.clamp(a, 0.0, 1.0) * 255.0
+        return .Some((color_unit(r) << 24) | (color_unit(g) << 16) | (color_unit(b) << 8) | color_unit(alpha))
+    }
+    if name == "hsl" || name == "hsla" {
+        let parts = split_color_args(inner)
+        if parts.len() < 3 || parts.len() > 4 { return .None }
+        let hs = parts[0].trim().clone()
+        if hs.ends_with("deg") { hs = hs[0..hs.len() - 3].trim().clone() }
+        let h0 = std.num.parse_f64(hs) catch { std.Malformed { .. } => return .None }
+        let s0 = color_number(parts[1], 100.0) ?? return .None
+        let l0 = color_number(parts[2], 100.0) ?? return .None
+        let h = (((h0 % 360.0) + 360.0) % 360.0) / 360.0
+        let s = std.f64.clamp(s0 / 100.0, 0.0, 1.0)
+        let l = std.f64.clamp(l0 / 100.0, 0.0, 1.0)
+        let a = s * std.f64.min(l, 1.0 - l)
+
+        let alpha = if parts.len() == 4 {
+            let raw = parts[3].trim().clone()
+            if raw.ends_with("%") {
+                let body = raw[0..raw.len() - 1].trim().clone()
+                std.f64.clamp((std.num.parse_f64(body) catch { std.Malformed { .. } => 100.0 }) / 100.0, 0.0, 1.0)
+            } else {
+                std.f64.clamp(std.num.parse_f64(raw) catch { std.Malformed { .. } => 1.0 }, 0.0, 1.0)
+            }
+        } else { 1.0 }
+        return .Some((hsl_channel(h, a, l, 0.0) << 24) | (hsl_channel(h, a, l, 8.0) << 16) | (hsl_channel(h, a, l, 4.0) << 8) | color_unit(alpha * 255.0))
+    }
+    .None
+}
+
+/// The fixed colour for a CSS value, or none when it is transparent or unknown.
+pub fn parse_color(raw: str) -> Option<u32> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low.is_empty() || low == "transparent" || low == "none" || low == "inherit" || low == "currentcolor" { return .None }
+    if low.starts_with("#") { return parse_hex_color(low[1..low.len()].clone()) }
+    if low.contains("(") { return parse_function_color(low) }
+    if low == "purple" { return .Some(0x800080ff) }
+    if low == "aqua" || low == "cyan" { return .Some(0x00ffffff) }
+    if low == "red" { return .Some(0xff0000ff) }
+    if low == "green" { return .Some(0x008000ff) }
+    if low == "lime" { return .Some(0x00ff00ff) }
+    if low == "blue" { return .Some(0x0000ffff) }
+    if low == "black" { return .Some(0x000000ff) }
+    if low == "white" { return .Some(0xffffffff) }
+    if low == "yellow" { return .Some(0xffff00ff) }
+    if low == "orange" { return .Some(0xffa500ff) }
+    if low == "gray" || low == "grey" { return .Some(0x808080ff) }
+    if low == "silver" { return .Some(0xc0c0c0ff) }
+    if low == "navy" { return .Some(0x000080ff) }
+    if low == "teal" { return .Some(0x008080ff) }
+    if low == "maroon" { return .Some(0x800000ff) }
+    if low == "olive" { return .Some(0x808000ff) }
+    if low == "fuchsia" || low == "magenta" { return .Some(0xff00ffff) }
+    if low == "pink" { return .Some(0xffc0cbff) }
+    if low == "lightblue" { return .Some(0xadd8e6ff) }
+    if low == "gold" { return .Some(0xffd700ff) }
+    if low == "brown" { return .Some(0xa52a2aff) }
+    if low == "coral" { return .Some(0xff7f50ff) }
+    if low == "violet" { return .Some(0xee82eeff) }
+    if low == "indigo" { return .Some(0x4b0082ff) }
+    if low == "beige" { return .Some(0xf5f5dcff) }
+    if low == "ivory" { return .Some(0xfffff0ff) }
+    if low == "khaki" { return .Some(0xf0e68cff) }
+    if low == "lavender" { return .Some(0xe6e6faff) }
+    if low == "salmon" { return .Some(0xfa8072ff) }
+    if low == "tan" { return .Some(0xd2b48cff) }
+    if low == "turquoise" { return .Some(0x40e0d0ff) }
+    if low == "wheat" { return .Some(0xf5deb3ff) }
+    .None
+}
+
+priv fn luminance(rgba: u32) -> f64 {
+    let r = ((rgba >> 24) & 0xff).to_f64() / 255.0
+    let g = ((rgba >> 16) & 0xff).to_f64() / 255.0
+    let b = ((rgba >> 8) & 0xff).to_f64() / 255.0
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
+/// Text and arrow colour that stays readable on `rgba`.
+priv fn contrast_paint(rgba: u32) -> scene.Paint {
+    let alpha = rgba & 0xff
+    if alpha < 128 { return .Ink }
+    if luminance(rgba) > 0.58 { .Fixed(0x1f1f1fff) } else { .Fixed(0xffffffff) }
+}

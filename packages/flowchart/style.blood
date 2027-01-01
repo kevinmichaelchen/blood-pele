@@ -1,0 +1,335 @@
+/// Safe subset of `style`, `classDef` and `linkStyle` declarations.
+namespace flowchart
+
+@derive(Copy, Eq, Show)
+pub struct Style {
+    pub fill: Option<u32> = .None
+    pub stroke: Option<u32> = .None
+    pub color: Option<u32> = .None
+    pub stroke_width: Option<f64> = .None
+    pub dash: Option<scene.Dash> = .None
+    pub bold: Option<bool> = .None
+    pub italic: Option<bool> = .None
+    pub font_size: Option<f64> = .None
+}
+
+pub fn empty_style() -> Style { Style {} }
+
+pub fn merge_style(base: Style, over: Style) -> Style {
+    let out = base
+    if over.fill is .Some(v) { out.fill = .Some(v) }
+    if over.stroke is .Some(v) { out.stroke = .Some(v) }
+    if over.color is .Some(v) { out.color = .Some(v) }
+    if over.stroke_width is .Some(v) { out.stroke_width = .Some(v) }
+    if over.dash is .Some(v) { out.dash = .Some(v) }
+    if over.bold is .Some(v) { out.bold = .Some(v) }
+    if over.italic is .Some(v) { out.italic = .Some(v) }
+    if over.font_size is .Some(v) { out.font_size = .Some(v) }
+    out
+}
+
+pub fn style_font(base: scene.Font, st: Style) -> scene.Font {
+    let f = base
+    if st.font_size is .Some(v) { f.size = v }
+    if st.bold is .Some(v) { f.bold = v }
+    if st.italic is .Some(v) { f.italic = v }
+    f
+}
+
+pub fn style_paint_color(rgba: u32) -> scene.Paint {
+    if rgba & 0xff == 0 { .None } else { .Fixed(rgba) }
+}
+
+priv fn luminance(rgba: u32) -> f64 {
+    let r = ((rgba >> 24) & 0xff).to_f64() / 255.0
+    let g = ((rgba >> 16) & 0xff).to_f64() / 255.0
+    let b = ((rgba >> 8) & 0xff).to_f64() / 255.0
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
+/// Label colour that stays readable on the fill, or the theme ink when there is no fill.
+pub fn style_ink(st: Style, has_fill: bool) -> scene.Paint {
+    if st.color is .Some(c) {
+        if c & 0xff != 0 { return .Fixed(c) }
+    }
+    if st.fill is .Some(f) && f & 0xff != 0 {
+        if has_fill {
+            if luminance(f) > 0.58 { return .Fixed(0x1f1f1fff) }
+            return .Fixed(0xffffffff)
+        }
+    }
+    .Ink
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return b.to_i64() - 48 }
+    if b >= 97 && b <= 102 { return b.to_i64() - 87 }
+    if b >= 65 && b <= 70 { return b.to_i64() - 55 }
+    -1
+}
+
+priv fn hex_color(hex: str) -> Option<u32> {
+    let n = hex.len()
+    if n != 3 && n != 4 && n != 6 && n != 8 { return .None }
+    let out: u64 = 0
+    for i in 0..n {
+        let d = hex_val(hex.byte(i))
+        if d < 0 { return .None }
+        out = out * 16 + d.to_u64()
+    }
+    if n == 3 || n == 4 {
+        let r = hex_val(hex.byte(0))
+        let g = hex_val(hex.byte(1))
+        let b = hex_val(hex.byte(2))
+        let a = if n == 4 { hex_val(hex.byte(3)) } else { 15 }
+        return .Some(((r * 17).to_u32() << 24) | ((g * 17).to_u32() << 16) | ((b * 17).to_u32() << 8) | (a * 17).to_u32())
+    }
+    if n == 6 {
+        .Some(((out << 8) | 255).to_u32())
+    } else {
+        .Some(out.to_u32())
+    }
+}
+
+priv fn split_args(inner: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = inner.len()
+    let commafied = inner.contains(",")
+    let start = 0
+    let at: u64 = 0
+    while at < n {
+        let b = inner.byte(at)
+        let stop = if commafied { b == 44 } else { b == 32 || b == 47 || b == 9 }
+        if stop {
+            let part = inner[start..at].trim().clone()
+            if !part.is_empty() { out.push(move part) }
+            start = at + 1
+        }
+        at += 1
+    }
+    let last = inner[start..n].trim().clone()
+    if !last.is_empty() { out.push(move last) }
+    out
+}
+
+priv fn chan(raw: str, max: f64) -> Option<f64> {
+    let text = raw.trim().clone()
+    if text.ends_with("%") {
+        let body = text[0..text.len() - 1].trim().clone()
+        let v = std.num.parse_f64(body) catch { std.Malformed { .. } => return .None }
+        if !std.f64.is_finite(v) { return .None }
+        return .Some(v / 100.0 * max)
+    }
+    let v = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn unit8(x: f64) -> u32 {
+    std.f64.round(std.f64.clamp(x, 0.0, 255.0)).to_u32()
+}
+
+priv fn alpha_of(raw: str) -> f64 {
+    let text = raw.trim().clone()
+    let v = if text.ends_with("%") {
+        let body = text[0..text.len() - 1].trim().clone()
+        (std.num.parse_f64(body) catch { std.Malformed { .. } => 100.0 }) / 100.0
+    } else {
+        std.num.parse_f64(text) catch { std.Malformed { .. } => 1.0 }
+    }
+    std.f64.clamp(v, 0.0, 1.0)
+}
+
+priv fn hsl_chan(h: f64, s: f64, l: f64, n: f64) -> u32 {
+    let k = (n + h * 12.0) % 12.0
+    let t = std.f64.clamp(std.f64.min(k - 3.0, std.f64.min(9.0 - k, 1.0)), -1.0, 1.0)
+    unit8((l - s * t) * 255.0)
+}
+
+priv fn fn_color(low: str) -> Option<u32> {
+    let open = low.find("(") ?? return .None
+    if !low.ends_with(")") { return .None }
+    let name = low[0..open].trim().clone()
+    let inner = low[open + 1..low.len() - 1].trim().clone()
+    let parts = split_args(inner)
+    if name == "rgb" || name == "rgba" {
+        if parts.len() < 3 || parts.len() > 4 { return .None }
+        let r = chan(parts[0], 255.0) ?? return .None
+        let g = chan(parts[1], 255.0) ?? return .None
+        let b = chan(parts[2], 255.0) ?? return .None
+        let a = if parts.len() == 4 { alpha_of(parts[3]) } else { 1.0 }
+        return .Some((unit8(r) << 24) | (unit8(g) << 16) | (unit8(b) << 8) | unit8(a * 255.0))
+    }
+    if name == "hsl" || name == "hsla" {
+        if parts.len() < 3 || parts.len() > 4 { return .None }
+        let hs = parts[0].trim().clone()
+        let htxt = if hs.ends_with("deg") { hs[0..hs.len() - 3].trim().clone() } else { hs }
+        let h0 = std.num.parse_f64(htxt) catch { std.Malformed { .. } => return .None }
+        let s0 = chan(parts[1], 100.0) ?? return .None
+        let l0 = chan(parts[2], 100.0) ?? return .None
+        let h = (((h0 % 360.0) + 360.0) % 360.0) / 360.0
+        let s = std.f64.clamp(s0 / 100.0, 0.0, 1.0)
+        let l = std.f64.clamp(l0 / 100.0, 0.0, 1.0)
+        let a = s * std.f64.min(l, 1.0 - l)
+        let alpha = if parts.len() == 4 { alpha_of(parts[3]) } else { 1.0 }
+        return .Some((hsl_chan(h, a, l, 0.0) << 24) | (hsl_chan(h, a, l, 8.0) << 16) | (hsl_chan(h, a, l, 4.0) << 8) | unit8(alpha * 255.0))
+    }
+    .None
+}
+
+/// The colour for a validated CSS colour value, or none when it is not one.
+pub fn parse_color(raw: str) -> Option<u32> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low.is_empty() { return .None }
+    if low == "transparent" || low == "none" { return .Some(0) }
+    if low.starts_with("#") { return hex_color(low[1..low.len()].clone()) }
+    if low.contains("(") { return fn_color(low) }
+    match low {
+        "black" => .Some(0x000000ff), "white" => .Some(0xffffffff), "red" => .Some(0xff0000ff),
+        "green" => .Some(0x008000ff), "lime" => .Some(0x00ff00ff), "blue" => .Some(0x0000ffff),
+        "yellow" => .Some(0xffff00ff), "cyan" | "aqua" => .Some(0x00ffffff), "magenta" | "fuchsia" => .Some(0xff00ffff),
+        "gray" | "grey" => .Some(0x808080ff), "silver" => .Some(0xc0c0c0ff), "maroon" => .Some(0x800000ff),
+        "olive" => .Some(0x808000ff), "navy" => .Some(0x000080ff), "purple" => .Some(0x800080ff),
+        "teal" => .Some(0x008080ff), "orange" => .Some(0xffa500ff), "pink" => .Some(0xffc0cbff),
+        "brown" => .Some(0xa52a2aff), "gold" => .Some(0xffd700ff), "coral" => .Some(0xff7f50ff),
+        "violet" => .Some(0xee82eeff), "indigo" => .Some(0x4b0082ff), "beige" => .Some(0xf5f5dcff),
+        "ivory" => .Some(0xfffff0ff), "khaki" => .Some(0xf0e68cff), "lavender" => .Some(0xe6e6faff),
+        "salmon" => .Some(0xfa8072ff), "tan" => .Some(0xd2b48cff), "turquoise" => .Some(0x40e0d0ff),
+        "wheat" => .Some(0xf5deb3ff), "lightblue" => .Some(0xadd8e6ff),
+        _ => .None,
+    }
+}
+
+priv fn is_key_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 45 || b == 95
+}
+
+priv fn skip_decl_ws(raw: str, at: u64) -> u64 {
+    let i = at
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b != 32 && b != 9 && b != 10 && b != 13 { break }
+        i += 1
+    }
+    i
+}
+
+/// Whether a declaration starts at `at`, as in `fill:` after a comma in a value.
+priv fn decl_ahead(raw: str, at: u64) -> bool {
+    let i = skip_decl_ws(raw, at)
+    let start = i
+    while i < raw.len() && is_key_byte(raw.byte(i)) { i += 1 }
+    if i == start { return false }
+    let j = skip_decl_ws(raw, i)
+    j < raw.len() && raw.byte(j) == 58
+}
+
+priv fn units_ok(text: str) -> (f64, bool) {
+    let core = if text.ends_with("px") { text[0..text.len() - 2].trim().clone() } else { text.trim().clone() }
+    let v = std.num.parse_f64(core) catch { std.Malformed { .. } => return (0.0, false) }
+    if !std.f64.is_finite(v) { return (0.0, false) }
+    (v, true)
+}
+
+priv fn dash_value(text: str) -> Option<scene.Dash> {
+    let low = std.text.ascii_lower_str(text.trim())
+    if low == "none" { return .Some(.Solid) }
+    let spaced = low.replace(",", " ")
+    let parts = spaced.split(" ")
+    let any = false
+    let first: f64 = 0.0
+    for p in parts {
+        let piece = p.trim().clone()
+        if piece.is_empty() { continue }
+        let v = std.num.parse_f64(piece) catch { std.Malformed { .. } => return .None }
+        if !std.f64.is_finite(v) || v < 0.0 || v > 100.0 { return .None }
+        if !any { first = v; any = true }
+    }
+    if !any { return .None }
+    if first <= 2.0 { .Some(.Dotted) } else { .Some(.Dashed) }
+}
+
+priv fn apply_decl(mut st: Style, key: str, value: str) {
+    let low_key = std.text.ascii_lower_str(key.trim())
+    let val = value.trim().clone()
+    if val.is_empty() || val.contains("!") || val.contains("url(") || val.contains("var(") { return }
+    match low_key {
+        "fill" => if parse_color(val) is .Some(c) { st.fill = .Some(c) }
+        "stroke" => if parse_color(val) is .Some(c) { st.stroke = .Some(c) }
+        "color" => if parse_color(val) is .Some(c) { st.color = .Some(c) }
+        "stroke-width" => {
+            let (v, ok) = units_ok(val)
+            if ok && v >= 0.0 && v <= 20.0 { st.stroke_width = .Some(v) }
+        }
+        "stroke-dasharray" => if dash_value(val) is .Some(d) { st.dash = .Some(d) }
+        "font-weight" => {
+            let low = std.text.ascii_lower_str(val)
+            if low == "bold" || low == "bolder" {
+                st.bold = .Some(true)
+            } else if low == "normal" || low == "lighter" {
+                st.bold = .Some(false)
+            } else {
+                let weight = std.num.parse_u64(low) ?? 0
+                if weight >= 600 && weight <= 900 { st.bold = .Some(true) }
+                if weight >= 100 && weight < 600 { st.bold = .Some(false) }
+            }
+        }
+        "font-style" => {
+            let low = std.text.ascii_lower_str(val)
+            if low == "italic" || low == "oblique" { st.italic = .Some(true) }
+            if low == "normal" { st.italic = .Some(false) }
+        }
+        "font-size" => {
+            let (v, ok) = units_ok(val)
+            if ok && v >= 4.0 && v <= 200.0 { st.font_size = .Some(v) }
+        }
+        _ => {}
+    }
+}
+
+/// Reads a comma- or semicolon-separated style declaration list, keeping only safe properties.
+pub fn parse_decls(raw: str) -> Style {
+    let out = Style {}
+    let n = raw.len()
+    let at = 0
+    while at < n {
+        while at < n {
+            let b = raw.byte(at)
+            if b == 44 || b == 59 || b == 32 || b == 9 { at += 1 } else { break }
+        }
+        if at >= n { break }
+        let ks = at
+        while at < n && is_key_byte(raw.byte(at)) { at += 1 }
+        let key = raw[ks..at].trim().clone()
+        at = skip_decl_ws(raw, at)
+        if at >= n || raw.byte(at) != 58 {
+            // Skip a malformed piece up to the next separator.
+            while at < n && raw.byte(at) != 44 && raw.byte(at) != 59 { at += 1 }
+            continue
+        }
+        at += 1
+        let vs = skip_decl_ws(raw, at)
+        let start = vs
+        at = vs
+        let depth: u64 = 0
+        let done = false
+        while at < n && !done {
+            let b = raw.byte(at)
+            if b == 40 { depth += 1; at += 1; continue }
+            if b == 41 { if depth > 0 { depth -= 1 }; at += 1; continue }
+            if depth == 0 && (b == 44 || b == 59 || b == 10) {
+                if b == 10 || b == 59 || decl_ahead(raw, at + 1) {
+                    done = true
+                } else {
+                    at += 1
+                    continue
+                }
+            } else {
+                at += 1
+            }
+        }
+        let value = raw[start..at].trim().clone()
+        if !key.is_empty() { apply_decl(mut out, key, value) }
+        if at < n { at += 1 }
+    }
+    out
+}

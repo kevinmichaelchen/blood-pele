@@ -1,0 +1,8 @@
+/// Mermaid info diagrams.
+Package {
+    name: "info"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scene" }]
+}

@@ -1,0 +1,264 @@
+namespace kanban
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, scene.TableMeasure {})
+}
+
+priv fn model_of(text: str) -> Kanban fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn corpus_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("kanban\n  column1[Column Title]\n    task1[Task Description]\n")
+    out.push("kanban\ntodo[Todo]\n  id3[Update Database Function]@{ ticket: MC-2037, assigned: 'knsv', priority: 'High' }\n")
+    out.push("---\nconfig:\n  kanban:\n    ticketBaseUrl: 'https://mermaidchart.atlassian.net/browse/#TICKET#'\n---\nkanban\n  Todo\n    [Create Documentation]\n    docs[Create Blog about the new diagram]\n  [In progress]\n    id6[Create renderer so that it works in all cases. We also add some extra text here for testing purposes. And some more just for the extra flare.]\n  id9[Ready for deploy]\n    id8[Design grammar]@{ assigned: 'knsv' }\n  id10[Ready for test]\n    id4[Create parsing tests]@{ ticket: MC-2038, assigned: 'K.Sveidqvist', priority: 'High' }\n    id66[last item]@{ priority: 'Very Low', assigned: 'knsv' }\n  id11[Done]\n    id5[define getData]\n    id2[Title of diagram is more than 100 chars when user duplicates diagram with 100 char]@{ ticket: MC-2036, priority: 'Very High'}\n    id3[Update DB function]@{ ticket: MC-2037, assigned: knsv, priority: 'High' }\n\n  id12[Can't reproduce]\n    id3[Weird flickering in Firefox]\n")
+    out
+}
+
+test "every corpus example renders and passes the checker" {
+    let inputs = corpus_inputs()
+    assert inputs.len() == 3
+    let n: u64 = 0
+    for text in inputs {
+        let s = drawn_table(text) catch {
+            e => { dbg("corpus $n failed: ${e.message()}"); assert false; scene.Scene { kind: "kanban", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        for f in faults { dbg("corpus $n fault: $f") }
+        assert faults.is_empty()
+        n += 1
+    }
+    assert n == 3
+}
+
+test "columns and cards come from indentation and brackets" {
+    let m = model_of("kanban\n  Todo\n    [Create Documentation]\n    docs[Create Blog]\n  [In progress]\n    id6[Long task]\n")?
+    assert m.sections.len() == 2
+    assert m.sections[0].id == "Todo" && m.sections[0].label == "Todo"
+    assert m.sections[0].items.len() == 2
+    assert m.sections[0].items[0].label == "Create Documentation"
+    assert m.sections[0].items[1].id == "docs" && m.sections[0].items[1].label == "Create Blog"
+    assert m.sections[1].id == "In progress"
+    let s = drawn_table("kanban\n  Todo\n    [Create Documentation]\n    docs[Create Blog]\n  [In progress]\n    id6[Long task]\n")?
+    assert s.kind == "kanban"
+    assert count_role(s, .Cluster) == 2
+    assert count_role(s, .Node) == 3
+    assert scene.check(s).is_empty()
+}
+
+test "metadata reads ticket, assigned, priority, label and icon" {
+    let src = "kanban\ntodo[Todo]\n  id3[Update DB]@{ ticket: MC-2037, assigned: 'knsv', priority: 'High', label: 'Shown', icon: fa:fa-x }\n"
+    let m = model_of(src)?
+    let c = m.sections[0].items[0]
+    assert c.id == "id3"
+    assert c.label == "Shown"
+    assert c.ticket == .Some("MC-2037")
+    assert c.assigned == .Some("knsv")
+    assert c.priority == .Some("High")
+    assert c.icon == .Some("fa:fa-x")
+    let s = drawn_table(src)?
+    let svg = scene.to_svg(s)
+    assert svg.contains("Shown")
+    assert svg.contains("MC-2037")
+    assert svg.contains("knsv")
+    assert svg.contains("priority-high")
+    assert scene.check(s).is_empty()
+}
+
+test "multiline metadata and decorations parse" {
+    let src = "kanban\n col\n  c[Task]@{ ticket: T1,\n    assigned: Bob, priority: Very Low }\n  d[Other]\n   :::urgent\n   ::icon(fa fa-x)\n"
+    let m = model_of(src)?
+    let c = m.sections[0].items[0]
+    assert c.ticket == .Some("T1") && c.assigned == .Some("Bob") && c.priority == .Some("Very Low")
+    assert m.sections[0].items[1].css_class == "urgent"
+    assert m.sections[0].items[1].icon == .Some("fa fa-x")
+    let s = drawn_table(src)?
+    assert scene.to_svg(s).contains("urgent")
+    assert scene.check(s).is_empty()
+}
+
+test "ticket links use ticketBaseUrl and block unsafe schemes" {
+    let text = "---\nconfig:\n  kanban:\n    ticketBaseUrl: 'https://example.test/browse/#TICKET#'\n---\nkanban\n col\n  c[Task]@{ ticket: MC-2037 }\n"
+    let s = drawn_table(text)?
+    let svg = scene.to_svg(s)
+    assert svg.contains("<a href=\"https://example.test/browse/MC-2037\"")
+    assert scene.safe_link("https://example.test/browse/MC-2037")
+    let init = "%%{init: {\"kanban\": {\"ticketBaseUrl\": \"https://example.test/browse/#TICKET#\"}}}%%\nkanban\n col\n  c[Task]@{ ticket: T2 }\n"
+    assert scene.to_svg(drawn_table(init)?).contains("https://example.test/browse/T2")
+    let bad = "---\nconfig:\n  kanban:\n    ticketBaseUrl: 'javascript:alert(1)#TICKET#'\n---\nkanban\n col\n  c[Task]@{ ticket: T1 }\n"
+    let bad_svg = scene.to_svg(drawn_table(bad)?)
+    assert !bad_svg.contains("<a ") && !bad_svg.contains("javascript")
+    let enc = "---\nconfig:\n  kanban:\n    ticketBaseUrl: 'https://example.test/view/#TICKET#'\n---\nkanban\n col\n  c[Task]@{ ticket: 'A B<c>' }\n"
+    let enc_svg = scene.to_svg(drawn_table(enc)?)
+    assert enc_svg.contains("A%20B%3Cc%3E")
+}
+
+test "long text wraps in cards and long words break" {
+    let text = "kanban\n  Todo\n    verylongwordwithoutanyspacesaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa[This is a very long card description that should wrap over several lines inside the card]\n"
+    let s = drawn_table(text)?
+    assert s.height > 105.0
+    assert scene.check(s).is_empty()
+}
+
+test "narrow width folds columns into rows and respects max width" {
+    let text = "kanban\n  One\n    a[Task one]\n  Two\n    b[Task two]\n  Three\n    c[Task three]\n  Four\n    d[Task four]\n"
+    let wide = drawn_table(text)?
+    let narrow = drawn_table(text, scene.Options { max_width: .Some(320.0) })?
+    assert narrow.width <= 320.0
+    assert narrow.height > wide.height
+    assert scene.check(narrow).is_empty()
+    let title = drawn_table("---\ntitle: A long board title that needs wrapping in a small spot\n---\nkanban\n col\n  a[Task]\n", scene.Options { max_width: .Some(180.0) })?
+    assert title.width <= 180.0
+    assert scene.check(title).is_empty()
+}
+
+test "priority colours match Pele names" {
+    let text = "kanban\n col\n  a[One]@{ priority: 'Very High' }\n  b[Two]@{ priority: 'Low' }\n  c[Three]@{ priority: Medium }\n"
+    let svg = scene.to_svg(drawn_table(text)?)
+    assert svg.contains("priority-very-high")
+    assert svg.contains("priority-low")
+    assert !svg.contains("priority-medium")
+    assert svg.contains("#e45756")
+    assert scene.check(drawn_table(text)?).is_empty()
+}
+
+test "errors carry their line numbers" {
+    assert_syntax_err("kanban\n col\n  c[Task]@{ shape: ROUND }\n", 3)
+    assert_syntax_err("kanban\n col\n  c[Task]@{ shape: bad_shape }\n", 3)
+    assert_syntax_err("kanban\n col\n  c[Task]@{ ticket: [ }\n", 3)
+    assert_syntax_err("kanban\n col\n  c[]\n", 3)
+    assert_syntax_err("kanban\n col\n  c[Task]@{ ticket: T\n", 3)
+    assert_syntax_err("kanban\n col\n  c[Task]\nmisplaced\nlater\n", 5)
+    assert_syntax_err("kanban\n col\n  c[Task] trailing\n", 3)
+    assert_syntax_err("kanban\n col\n  c[Task]\n  ::icon(fa fa-x\n", 4)
+    assert_syntax_err("kanban\n col\n  c[Task\n  d[Other]\n", 3)
+}
+
+test "front matter title and empty kanban" {
+    let s = drawn_table("---\ntitle: Board\n---\nkanban\n")?
+    assert s.title == .Some("Board")
+    assert s.width > 0.0 && s.height > 0.0
+    assert scene.check(s).is_empty()
+    let empty = drawn_table("kanban")?
+    assert empty.width == 16.0 && empty.height == 16.0
+    assert scene.check(empty).is_empty()
+}
+
+test "Pele issue 123, 145 and 124 card labels stay inside" {
+    let text = "kanban\n col\n  a[\"<del>gone</del>\"]\n  b[主人读草稿后采纳（成为新版本）]\n  c[✅✅✅✅]\n"
+    let s = drawn_table(text, scene.Options { max_width: .Some(160.0) })?
+    let svg = scene.to_svg(s)
+    assert svg.contains("line-through")
+    assert svg.contains("主人读草稿")
+    assert s.height > 105.0
+    assert scene.check(s).is_empty()
+}
+
+priv fn random_kanban_text(mut random: std.Tape) -> str {
+    let words = ["Task", "Long card description here", "Fix bug", "主人读草稿", "🚀 launch", "A", "one two three four"]
+    let text = "kanban\n"
+    let cols = random.pick(5) + 1
+    for ci in 0..cols {
+        let col = words[random.pick(words.len())]
+        if random.pick(2) == 0 { text.push(" col$ci[$col $ci]\n") } else { text.push(" col$ci\n") }
+        let cards = random.pick(4)
+        for ji in 0..cards {
+            let card = words[random.pick(words.len())]
+            let indent = if random.pick(5) == 0 { "    " } else { "  " }
+            let label = if random.pick(3) == 0 { "$card $ci-$ji".clone() } else { "c$ci$ji[$card $ci $ji]".clone() }
+            text.push("$indent$label")
+            if random.pick(2) == 0 {
+                let pr = ["High", "Low", "Very High", "Medium", "Very Low"][random.pick(5)]
+                text.push("@{ ticket: T$ci$ji, assigned: 'user$ji', priority: '$pr' }")
+            }
+            text.push("\n")
+        }
+    }
+    text
+}
+
+test "random valid kanban boards pass the checker" (seed: u64, mut random: std.Tape) {
+    let iter: u64 = 0
+    while iter < 25 {
+        let text = random_kanban_text(mut random)
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(150.0 + random.pick(500).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            e => { dbg("random kanban failed: ${e.message()} for $text"); assert false; scene.Scene { kind: "kanban", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        for f in faults { dbg("random kanban fault: $f for $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "mutated kanban text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = [
+        "kanban\n  Todo\n    docs[Create Blog]@{ ticket: T1, priority: High }\n  Done\n    a[One]\n",
+        "kanban\ntodo[Todo]\n  id3[Update DB]@{ ticket: MC-2037, assigned: 'knsv', priority: 'High' }\n",
+        "kanban\n col\n  c[Task]\n   :::urgent\n   ::icon(fa fa-x)\n",
+    ]
+    let fragments = ["", "\n", "  ", "    ", "[", "]", "(", ")", "{{", "}}", "@{", "}", "\"", "'", ":", ",", "ticket: ", "\\\\", "%%", "---", ":::", "::icon(", "🚀", " "]
+    let iter: u64 = 0
+    while iter < 40 {
+        let text = bases[random.pick(bases.len())].clone()
+        let edits = random.pick(4) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            if kind == 0 {
+                next.push(text[0..cut].clone())
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            } else if kind == 1 {
+                next.push(text[0..cut].clone())
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

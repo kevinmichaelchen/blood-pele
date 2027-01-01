@@ -1,0 +1,157 @@
+/// Timeline diagrams: syntax, model and parser.
+namespace timeline
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Lr, Td }
+
+pub struct Period {
+    pub text: str
+    pub events: Vec<str> = []
+    /// -1 when the period comes before the first section.
+    pub section_index: i64 = -1
+}
+
+pub struct Timeline {
+    pub title: Option<str> = .None
+    pub acc_title: Option<str> = .None
+    pub acc_descr: Option<str> = .None
+    pub direction: Direction = .Lr
+    pub sections: Vec<str> = []
+    pub periods: Vec<Period> = []
+}
+
+priv fn is_space(b: u8) -> bool { b == 32 || b == 9 }
+
+priv fn after_word(line: str, word: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(line)
+    let want = std.text.ascii_lower_str(word)
+    if !low.starts_with(want) { return .None }
+    if low.len() == want.len() { return .Some("") }
+    if !is_space(low.byte(want.len())) { return .None }
+    .Some(line[want.len()..line.len()].trim().clone())
+}
+
+priv fn labelled(line: str, word: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(line)
+    let want = std.text.ascii_lower_str(word)
+    if !low.starts_with(want) { return .None }
+    let rest = line[want.len()..line.len()].trim().clone()
+    if rest.starts_with(":") { .Some(rest[1..rest.len()].trim().clone()) } else { .None }
+}
+
+/// Splits text on colons that are followed by whitespace.
+priv fn split_events(text: str, line: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < n {
+        if text.byte(at) == 58 {
+            if at + 1 < n && is_space(text.byte(at + 1)) {
+                let piece = text[start..at].trim().clone()
+                if !piece.is_empty() { out.push(piece) }
+                start = at + 1
+            } else if at + 1 == n {
+                let piece = text[start..at].trim().clone()
+                if !piece.is_empty() { out.push(piece) }
+                start = at + 1
+            }
+        }
+        at += 1
+    }
+    let piece = text[start..n].trim().clone()
+    if !piece.is_empty() { out.push(piece) }
+    out
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Timeline fails { scene.Error } {
+    let m = Timeline { title: src.title.clone() }
+    let head = src.lines[0].text.clone()
+    let rest_head = head[src.header.len()..head.len()].trim().clone()
+    if !rest_head.is_empty() {
+        if std.text.eq_ignore_ascii_case(rest_head, "LR") { m.direction = .Lr }
+        else if std.text.eq_ignore_ascii_case(rest_head, "TD") { m.direction = .Td }
+        else { fail .Syntax { line: src.lines[0].at, message: "Unexpected text after timeline: $rest_head" } }
+    }
+    let total_events: u64 = 0
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        i += 1
+        let text = line.text.clone()
+        if after_word(text, "title") is .Some(v) {
+            if !v.is_empty() { m.title = .Some(v) }
+        } else if labelled(text, "accTitle") is .Some(v) {
+            m.acc_title = .Some(v)
+        } else if labelled(text, "accDescr") is .Some(v) {
+            m.acc_descr = .Some(v)
+        } else if std.text.ascii_lower_str(text).starts_with("accdescr") && text.ends_with("{") {
+            let parts: Vec<str> = []
+            let start_line = line.at
+            while i < src.lines.len() && src.lines[i].text != "}" {
+                parts.push(src.lines[i].text.clone())
+                i += 1
+            }
+            if i == src.lines.len() { fail .Syntax { line: start_line, message: "accDescr has no closing brace." } }
+            i += 1
+            m.acc_descr = .Some(std.text.join(parts, "\n"))
+        } else if after_word(text, "accTitle") is .Some(v) {
+            m.acc_title = .Some(v)
+        } else if after_word(text, "accDescr") is .Some(v) {
+            m.acc_descr = .Some(v)
+        } else if after_word(text, "section") is .Some(v) {
+            if v.is_empty() { fail .Syntax { line: line.at, message: "section needs a name." } }
+            m.sections.push(v.trim().clone())
+            if m.sections.len() > options.max_nodes { fail .Limit { what: "sections", max: options.max_nodes } }
+        } else if text.starts_with(":") {
+            if text.len() == 1 || !is_space(text.byte(1)) {
+                fail .Syntax { line: line.at, message: "An event needs a space after its colon." }
+            }
+            if m.periods.is_empty() {
+                fail .Syntax { line: line.at, message: "An event needs a time period before it." }
+            }
+            let evs = split_events(text[1..text.len()].trim().clone(), line.at)
+            for ev in evs {
+                m.periods[m.periods.len() - 1].events.push(ev.clone())
+                total_events += 1
+            }
+        } else {
+            // A period line, or a period followed by one or more events.
+            let n = text.len()
+            let colon_at: u64 = 0
+            let has_colon = false;
+            let c: u64 = 0
+            while c < n {
+                if text.byte(c) == 58 {
+                    if c + 1 >= n || !is_space(text.byte(c + 1)) {
+                        fail .Syntax { line: line.at, message: "A colon inside timeline text must be followed by a space." }
+                    }
+                    colon_at = c
+                    has_colon = true
+                    break
+                }
+                c += 1
+            }
+            let period_text = if has_colon { text[0..colon_at].trim().clone() } else { text.trim().clone() }
+            if period_text.is_empty() {
+                fail .Syntax { line: line.at, message: "A period needs a name." }
+            }
+            let sec_idx: i64 = if m.sections.is_empty() { -1 } else { (m.sections.len() - 1).to_i64() }
+            let p = Period { text: period_text, section_index: sec_idx }
+            if has_colon {
+                let tail = text[colon_at + 1..text.len()].trim().clone()
+                if !tail.is_empty() {
+                    let evs = split_events(tail, line.at)
+                    for ev in evs {
+                        p.events.push(ev.clone())
+                        total_events += 1
+                    }
+                }
+            }
+            m.periods.push(p)
+            if m.periods.len() > options.max_nodes { fail .Limit { what: "periods", max: options.max_nodes } }
+            if total_events > options.max_nodes { fail .Limit { what: "events", max: options.max_nodes } }
+        }
+    }
+    m
+}

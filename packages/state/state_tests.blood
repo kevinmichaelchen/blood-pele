@@ -1,0 +1,604 @@
+namespace state
+
+priv fn drawn<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)?
+}
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn count_class(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.class == class { n += 1 } }
+    n
+}
+
+priv fn count_sub(hay: str, pat: str) -> u64 {
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos <= hay.len() {
+        let at = hay.find_from(pat, pos) catch { NotFound => break }
+        n += 1
+        pos = at + pat.len()
+    }
+    n
+}
+
+priv fn rect_of(s: scene.Scene, id: str) -> scene.Rect {
+    let out = scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for item in s.items {
+        if item is .Open(g) && g.id == id && g.bounds is .Some(r) { out = r }
+    }
+    out
+}
+
+priv fn has_state(model: Model, id: str) -> bool {
+    for st in model.states { if st.id == id { return true } }
+    false
+}
+
+priv fn state_index(model: Model, id: str) -> u64 {
+    let i: u64 = 0
+    while i < model.states.len() {
+        if model.states[i].id == id { return i }
+        i += 1
+    }
+    0
+}
+
+priv fn count_kind(model: Model, kind: Kind) -> u64 {
+    let n: u64 = 0
+    for st in model.states { if st.kind == kind { n += 1 } }
+    n
+}
+
+priv fn count_containers_where(model: Model, regions: bool) -> u64 {
+    let n: u64 = 0
+    for c in model.containers {
+        if regions { if c.region_of is .Some(_) { n += 1 } }
+        else { if c.region_of is .None { n += 1 } }
+    }
+    n
+}
+
+priv fn max_text_width(s: scene.Scene) -> f64 {
+    let w: f64 = 0.0
+    for item in s.items { if item is .Text(t) { w = std.f64.max(w, t.width) } }
+    w
+}
+
+priv fn dashed_lines(s: scene.Scene) -> (u64, u64) {
+    let vertical: u64 = 0
+    let horizontal: u64 = 0
+    for item in s.items {
+        match item {
+            .Shape(sh) => if sh.dash == .Dashed && sh.fill == .None {
+                match sh.geom {
+                    .Path { segs } => if segs.len() >= 2 {
+                        match segs[0] {
+                            .Move { x: mut_x1, y: mut_y1 } => match segs[1] {
+                                .Line { x: mut_x2, y: mut_y2 } => {
+                                    if std.f64.abs(mut_x1 - mut_x2) < 0.01 { vertical += 1 }
+                                    else if std.f64.abs(mut_y1 - mut_y2) < 0.01 { horizontal += 1 }
+                                }
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                    },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    (vertical, horizontal)
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0
+    }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {}) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    let svg = scene.to_svg(s)
+    if svg.contains("<script") || svg.contains("javascript:") || svg.contains("NaN") || svg.contains("Infinity") {
+        return false
+    }
+    !svg.is_empty()
+}
+
+test "both headers parse and directions lay out" {
+    let a = drawn_table("stateDiagram\n a --> b")?
+    let b = drawn_table("stateDiagram-v2\n direction LR\n a --> b")?
+    assert scene.check(a).is_empty() && scene.check(b).is_empty()
+    assert b.width > b.height
+    let down = drawn_table("stateDiagram-v2\n a --> b\n b --> c")?
+    assert down.height > down.width
+    let up = drawn_table("stateDiagram-v2\n direction BT\n a --> b")?
+    assert rect_of(up, "a").y > rect_of(up, "b").y
+    let left = drawn_table("stateDiagram-v2\n direction RL\n a --> b")?
+    assert rect_of(left, "a").x > rect_of(left, "b").x
+    assert model_of("stateDiagram-v2\n direction LR\n a --> b\n direction BT\n b --> c")?.direction == .Bt
+    assert model_of("stateDiagram-v2\n a --> b")?.direction == .Tb
+}
+
+test "state ids and single or multiple descriptions" {
+    let m = model_of("stateDiagram-v2\n state \"A long name\" as s1\n s2 : Other\n s1 : first\n s1 : second")?
+    let i1 = state_index(m, "s1")
+    assert m.states[i1].descr == ["A long name", "first", "second"]
+    let s = drawn_table("stateDiagram-v2\n state \"A long name\" as s1\n s2 : Other\n s1 : first\n s1 : second\n s2 --> s1 : next")?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("A long name") && svg.contains(">Other<")
+    assert svg.contains(">first<") && svg.contains(">second<") && svg.contains(">next<")
+    assert !svg.contains(">s1<")
+    let one = drawn_table("stateDiagram-v2\n s2 : Other")?
+    let many = drawn_table("stateDiagram-v2\n s1 : Title\n s1 : first\n s1 : second")?
+    assert rect_of(many, "s1").h > rect_of(one, "s2").h + 30.0
+}
+
+test "start and end marks are scoped to each composite and region" {
+    let m = model_of("stateDiagram-v2\n [*] --> a\n a --> [*]\n state a {\n [*] --> b\n b --> [*]\n }")?
+    assert count_kind(m, .Start) == 2 && count_kind(m, .End) == 2
+    let s = drawn_table("stateDiagram-v2\n [*] --> a\n a --> [*]\n state a {\n [*] --> b\n b --> [*]\n }")?
+    assert scene.check(s).is_empty()
+    assert count_class(s, "cluster") == 1
+    assert count_class(s, "node") == 5
+    let r = model_of("stateDiagram-v2\n state A {\n [*] --> a1\n --\n [*] --> b1\n }")?
+    assert count_kind(r, .Start) == 2 && count_kind(r, .End) == 0
+    let s2 = drawn_table("stateDiagram-v2\n state A {\n [*] --> a1\n --\n [*] --> b1\n }\n a1 --> b1")?
+    assert scene.check(s2).is_empty()
+    assert rect_of(s2, "a1").y < rect_of(s2, "b1").y
+}
+
+test "transitions carry labels and self transitions loop" {
+    let text = "stateDiagram-v2\n a --> b : go\n b --> b : again\n a --> a"
+    let m = model_of(text)?
+    assert m.edges.len() == 3
+    assert m.edges[0].label == "go" && m.edges[1].label == "again" && m.edges[2].label == ""
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_class(s, "transition") == 3
+    let svg = scene.to_svg(s)
+    assert svg.contains(">go<") && svg.contains(">again<")
+    assert svg.contains("C") || svg.contains("Q")
+}
+
+test "nested composites keep their own direction" {
+    let m = model_of("stateDiagram-v2\n direction LR\n state A {\n a1 --> a2\n }")?
+    assert m.direction == .Lr
+    assert m.containers[m.states[state_index(m, "A")].composite ?? 0].dir == .Some(.Tb)
+    let inner = drawn_table("stateDiagram-v2\n direction LR\n state B {\n direction LR\n a --> b\n }")?
+    assert scene.check(inner).is_empty()
+    assert rect_of(inner, "a").x < rect_of(inner, "b").x
+    assert std.f64.abs(rect_of(inner, "a").y - rect_of(inner, "b").y) < 1.0
+    let around = drawn_table("stateDiagram-v2\n direction LR\n state A {\n a1 --> a2\n }\n A --> z")?
+    assert scene.check(around).is_empty()
+    assert std.f64.abs(rect_of(around, "a1").x - rect_of(around, "a2").x) < 1.0
+    assert rect_of(around, "a1").y < rect_of(around, "a2").y
+    let nested = drawn_table("stateDiagram-v2\n [*] --> First\n state First {\n [*] --> Second\n state Second {\n [*] --> second\n second --> Third\n state Third {\n [*] --> third\n third --> [*]\n }\n }\n }")?
+    assert scene.check(nested).is_empty()
+    assert count_class(nested, "cluster") == 3
+}
+
+test "concurrent regions draw dividers beside or above each other" {
+    let text = "stateDiagram-v2\n state A {\n [*] --> a1\n --\n [*] --> b1\n --\n [*] --> c1\n }"
+    let m = model_of(text)?
+    assert count_containers_where(m, true) == 3
+    assert count_kind(m, .Start) == 3
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert rect_of(s, "a1").x < rect_of(s, "b1").x
+    assert rect_of(s, "b1").x < rect_of(s, "c1").x
+    let (v1, h1) = dashed_lines(s)
+    assert v1 == 2 && h1 == 0
+    let stacked = drawn_table("stateDiagram-v2\n state A {\n a1\n --\n b1\n }\n a1 --> b1")?
+    assert scene.check(stacked).is_empty()
+    let (v2, h2) = dashed_lines(stacked)
+    assert v2 == 0 && h2 == 1
+    assert rect_of(stacked, "a1").y < rect_of(stacked, "b1").y
+}
+
+test "choice fork and join shapes follow the flow" {
+    let body = "state c <<choice>>\n state f <<fork>>\n state j <<join>>\n [*] --> f\n f --> x\n f --> y\n x --> j\n y --> j\n j --> c\n c --> p : yes\n c --> q : no"
+    let m = model_of("stateDiagram-v2\n${body}")?
+    assert m.states[state_index(m, "c")].kind == .Choice
+    assert m.states[state_index(m, "f")].kind == .Fork
+    assert m.states[state_index(m, "j")].kind == .Join
+    let down = drawn_table("stateDiagram-v2\n${body}")?
+    assert scene.check(down).is_empty()
+    let rf = rect_of(down, "f")
+    let rj = rect_of(down, "j")
+    assert rf.w > rf.h * 4.0 && rj.w > rj.h * 4.0
+    let rc = rect_of(down, "c")
+    assert rc.w == 30.0 && rc.h == 30.0
+    let svg = scene.to_svg(down)
+    assert svg.contains(">yes<") && svg.contains(">no<")
+    assert !svg.contains(">c<")
+    let across = drawn_table("stateDiagram-v2\n direction LR\n${body}")?
+    assert scene.check(across).is_empty()
+    let af = rect_of(across, "f")
+    assert af.h > af.w * 4.0
+    let brackets = model_of("stateDiagram-v2\n state f [[fork]]\n state c [[choice]]")?
+    assert brackets.states[state_index(brackets, "f")].kind == .Fork
+    assert brackets.states[state_index(brackets, "c")].kind == .Choice
+}
+
+test "notes sit beside their state in one line and block form" {
+    let text = "stateDiagram-v2\n a --> b\n note right of a : on the right\n note left of b\n first line\n second line\n end note"
+    let m = model_of(text)?
+    assert m.notes.len() == 2
+    assert m.notes[0].owner == "a" && !m.notes[0].left && m.notes[0].text == "on the right"
+    assert m.notes[1].owner == "b" && m.notes[1].left && m.notes[1].text.contains("first line") && m.notes[1].text.contains("second line")
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_class(s, "note") == 2
+    assert count_class(s, "note-edge") == 2
+    let svg = scene.to_svg(s)
+    assert svg.contains("on the right") && svg.contains("first line") && svg.contains("second line")
+    let ra = rect_of(s, "a")
+    let rb = rect_of(s, "b")
+    let rn1 = rect_of(s, "a----note-0")
+    let rn2 = rect_of(s, "b----note-1")
+    assert rn1.x > ra.x + ra.w
+    assert std.f64.abs((rn1.y + rn1.h / 2.0) - (ra.y + ra.h / 2.0)) < 1.0
+    assert rn2.x + rn2.w < rb.x
+    let across = drawn_table("stateDiagram-v2\n direction LR\n a --> b\n note right of a : below\n note left of b : above")?
+    assert scene.check(across).is_empty()
+    let a2 = rect_of(across, "a")
+    let b2 = rect_of(across, "b")
+    let an = rect_of(across, "a----note-0")
+    let bn = rect_of(across, "b----note-1")
+    assert an.y > a2.y + a2.h
+    assert bn.y + bn.h < b2.y
+    let on_comp = drawn_table("stateDiagram-v2\n state A {\n x --> y\n }\n note right of A : about A")?
+    assert scene.check(on_comp).is_empty()
+    assert scene.to_svg(on_comp).contains("about A")
+}
+
+test "classDef class ::: and style apply safely" {
+    let text = "stateDiagram-v2\n classDef hot fill:#f00,color:white,font-weight:bold\n classDef cool stroke:#00f\n a:::cool --> b\n class b hot\n style c fill:#0f0,stroke-width:4px\n b --> c\n state G {\n g1\n }\n class G cool"
+    let m = model_of(text)?
+    assert m.class_defs.lookup("hot").is_some()
+    assert m.styles.lookup("c").is_some()
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("#ff0000") && svg.contains("#0000ff") && svg.contains("#00ff00")
+    assert svg.contains("stroke-width=\"4\"")
+    assert svg.contains("font-weight=\"bold\"")
+    let svg2 = scene.to_svg(drawn_table("stateDiagram-v2\n a --> b\n style a fill:var(--color-red)\n style b fill:rgb(1,2,3)\n classDef bad fill:url(http://x),stroke-width:999px,animation:dash\n class a bad")?)
+    assert !svg2.contains("color-red") && !svg2.contains("var(--color-red)")
+    assert !svg2.contains("url(") && !svg2.contains("999") && !svg2.contains("animation")
+    assert svg2.contains("#010203")
+}
+
+test "click links are safe and internal-link classes become note links" {
+    let text = "stateDiagram-v2\n a --> b\n b --> c\n click a \"https://example.com/x\" \"Go there\"\n click b href \"mailto:a@b.c\"\n click c \"javascript:alert(1)\" \"no\"\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("<a href=\"https://example.com/x\" rel=\"noopener\">")
+    assert svg.contains("<a href=\"mailto:a@b.c\" rel=\"noopener\">")
+    assert !svg.contains("javascript:") && !svg.contains("alert(1)")
+    assert count_sub(svg, "<a href=") == 2
+    let internal = drawn_table("stateDiagram-v2\n state \"Test Link\" as S1\n [*] --> S1\n class S1 internal-link")?
+    let isvg = scene.to_svg(internal)
+    assert scene.check(internal).is_empty()
+    assert isvg.contains("<a href=\"Test Link\" rel=\"noopener\">")
+    let bad = drawn_table("stateDiagram-v2\n state \"javascript:alert(1)\" as S1\n class S1 internal-link")?
+    let bsvg = scene.to_svg(bad)
+    assert !bsvg.contains("<a ") && !bsvg.contains("href=\"javascript")
+    let entities = drawn_table("stateDiagram-v2\n a --> b\n click a \"jav#9;ascript:alert(1)\" \"t\"")?
+    assert !scene.to_svg(entities).contains("javascript:")
+    assert scene.check(entities).is_empty()
+}
+
+test "comments title and accessibility text" {
+    let text = "---\ntitle: <b>Main</b> &amp; More\n---\nstateDiagram-v2\n accTitle: Accessible name\n accDescr {\n   First line\n   Second line\n }\n a --> b %% trailing\n %% whole line\n a --> c # trailing hash\n"
+    let m = model_of(text)?
+    assert m.title == .Some("<b>Main</b> &amp; More")
+    assert m.acc_title == .Some("Accessible name")
+    assert m.acc_descr == .Some("First line\nSecond line")
+    assert m.edges.len() == 2
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("<title>Accessible name</title>")
+    assert svg.contains("<desc>First line\nSecond line</desc>")
+    assert svg.contains("Main") && svg.contains("&amp; More") && svg.contains("font-weight=\"bold\"")
+    let one = drawn_table("stateDiagram-v2\n accTitle: Plain\n accDescr: One line\n a --> b")?
+    let osvg = scene.to_svg(one)
+    assert osvg.contains("<title>Plain</title>") && osvg.contains("<desc>One line</desc>")
+    let comments = drawn_table("stateDiagram-v2\n hide empty description\n scale 350 width\n a --> b %% trailing\n a --> c")?
+    assert scene.check(comments).is_empty()
+    assert count_class(comments, "transition") == 2
+}
+
+test "config keys change wrapping spacing and curves" {
+    let body = "stateDiagram-v2\n a --> b : A fairly long transition label that wraps when narrow\n b --> c\n"
+    let wide = drawn_table("%%{init: {\"state\": {\"wrappingWidth\": 300}}}%%\n${body}")?
+    let narrow = drawn_table("%%{init: {\"state\": {\"wrappingWidth\": 70}}}%%\n${body}")?
+    assert scene.check(wide).is_empty() && scene.check(narrow).is_empty()
+    assert max_text_width(narrow) <= 78.0
+    assert narrow.width < wide.width
+    let near = drawn_table("%%{init: {\"state\": {\"nodeSpacing\": 10, \"rankSpacing\": 10}}}%%\nstateDiagram-v2\n a --> b\n a --> c\n")?
+    let far = drawn_table("%%{init: {\"state\": {\"nodeSpacing\": 200, \"rankSpacing\": 200}}}%%\nstateDiagram-v2\n a --> b\n a --> c\n")?
+    assert near.width < far.width && near.height < far.height
+    let smooth_s = drawn_table("stateDiagram-v2\n a --> b\n a --> c\n b --> d\n c --> d")?
+    let linear_s = drawn_table("%%{init: {\"flowchart\": {\"curve\": \"linear\"}}}%%\nstateDiagram-v2\n a --> b\n a --> c\n b --> d\n c --> d")?
+    assert scene.check(smooth_s).is_empty() && scene.check(linear_s).is_empty()
+    let smooth = scene.to_svg(smooth_s)
+    let linear = scene.to_svg(linear_s)
+    assert smooth.contains("C") || smooth.contains("Q")
+    assert !linear.contains(" C") && !linear.contains(" Q")
+    let unknown = drawn_table("%%{init: {\"flowchart\": {\"curve\": \"nonsense\"}}}%%\nstateDiagram-v2\n a --> b\n a --> c\n b --> d\n c --> d")?
+    assert scene.to_svg(unknown) == smooth
+}
+
+test "max width tightens then turns without clipping" {
+    let wide = "stateDiagram-v2\n direction LR\n A : The first long labelled box\n B : The second long labelled box\n C : The third long labelled box\n A --> B\n B --> C\n"
+    let natural = drawn_table(wide)?
+    let fitted = drawn_table(wide, scene.Options { max_width: .Some(150.0) })?
+    assert fitted.width <= 150.0 && fitted.width < natural.width
+    assert scene.check(fitted).is_empty()
+    let a = rect_of(fitted, "A")
+    let b = rect_of(fitted, "B")
+    assert b.y > a.y
+    let tiny = drawn_table(wide, scene.Options { max_width: .Some(30.0) })?
+    assert tiny.width > 0.0 && scene.check(tiny).is_empty()
+    let text = "stateDiagram-v2\n A : Agent writes the page\n B : Browser draws the widgets and the page\n C : Agent fixes the markup and tries again\n A --> B\n A --> C\n"
+    let s = drawn_table(text, scene.Options { max_width: .Some(342.0) })?
+    assert s.width <= 342.0 && scene.check(s).is_empty()
+}
+
+test "edges across composite borders are visible and safe" {
+    let text = "stateDiagram-v2\n state A {\n in1 --> in2 : inner\n in2 --> in2 : again\n }\n out --> in1 : cross\n A --> A : whole\n A --> in1 : enter\n in2 --> A : leave"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_class(s, "transition") == 6
+    let svg = scene.to_svg(s)
+    for w in ["inner", "again", "cross", "whole", "enter", "leave"] { assert svg.contains(">${w}<") }
+    let enclosed = drawn_table("stateDiagram-v2\n state S {\n N\n N --> S\n }")?
+    assert scene.check(enclosed).is_empty()
+    assert count_class(enclosed, "transition") == 1
+    assert scene.to_svg(enclosed).contains("<path d=\"M")
+}
+
+test "syntax errors name their line" {
+    assert_syntax_err("stateDiagram-v2\n state A {\n x\n", 2)
+    assert_syntax_err("stateDiagram-v2\n state \"unterminated\n", 2)
+    assert_syntax_err("stateDiagram-v2\n direction XX\n a\n", 2)
+    assert_syntax_err("stateDiagram-v2\n --\n a\n", 2)
+    assert_syntax_err("stateDiagram-v2\n note right of a\n text\n", 2)
+    assert_syntax_err("stateDiagram-v2\n accDescr {\n text\n", 2)
+    assert_syntax_err("stateDiagram-v2\n a --> b --> c", 2)
+    assert_syntax_err("stateDiagram-v2\n a -->\n", 2)
+    assert_syntax_err("stateDiagram-v2\n }", 2)
+    assert_syntax_err("stateDiagram-v2\n state two words {\n a\n }", 2)
+    assert_syntax_err("stateDiagram-v2\n a --> b\n click a \"unterminated", 3)
+    assert_syntax_err("stateDiagram-v2\n note bad a : hi", 2)
+    assert_syntax_err("stateDiagram-v2\n scale 350\n a\n", 2)
+    assert_syntax_err("stateDiagram-v2\n classDef\n a\n", 2)
+}
+
+test "hostile input is bounded and inert" {
+    let deep = "stateDiagram-v2\n"
+    for i in 0..70 { deep.push(" state S${i} {\n") }
+    deep.push(" x\n")
+    for _ in 0..70 { deep.push(" }\n") }
+    let limited = false
+    let _ = parse(scene.read(deep)?) catch {
+        scene.Error.Limit { .. } => { limited = true; Model { class_defs: Map.new(), styles: Map.new(), links: Map.new() } }
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => { Model { class_defs: Map.new(), styles: Map.new(), links: Map.new() } }
+    }
+    assert limited
+    let many = "stateDiagram-v2\n N0\n N1\n N2\n N3\n N4\n N5\n"
+    let node_limited = false
+    let _ = parse(scene.read(many)?, scene.Options { max_nodes: 5 }) catch {
+        scene.Error.Limit { .. } => { node_limited = true; Model { class_defs: Map.new(), styles: Map.new(), links: Map.new() } }
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => { Model { class_defs: Map.new(), styles: Map.new(), links: Map.new() } }
+    }
+    assert node_limited
+    let edge_limited = false
+    let _ = parse(scene.read("stateDiagram-v2\n a --> b\n b --> c\n c --> d\n")?, scene.Options { max_edges: 2 }) catch {
+        scene.Error.Limit { .. } => { edge_limited = true; Model { class_defs: Map.new(), styles: Map.new(), links: Map.new() } }
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => { Model { class_defs: Map.new(), styles: Map.new(), links: Map.new() } }
+    }
+    assert edge_limited
+    let huge = "stateDiagram-v2\n a : \""
+    for _ in 0..12000 { huge.push("abcdefghij") }
+    huge.push("\"\n")
+    let hs = drawn_table(huge)?
+    assert hs.width > 0.0 && hs.height > 0.0
+    let big = "stateDiagram-v2\n state \""
+    for _ in 0..12000 { big.push("abcdefghij") }
+    assert_syntax_err(big, 2)
+    let hostile = "stateDiagram-v2\n a : \"<script>alert(1)</script><img src=x onerror=alert(1)>\"\n a --> b\n click a \"javascript:alert(1)\" \"t\"\n style a fill:url(http://x)\n"
+    let s = drawn_table(hostile)?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<script") && !svg.contains("onerror=") && !svg.contains("javascript:") && !svg.contains("url(")
+    assert svg.contains("&lt;") || !svg.contains("<img")
+    let same = "stateDiagram-v2\n a --> b\n b --> c\n"
+    assert scene.to_svg(drawn_table(same)?) == scene.to_svg(drawn_table(same)?)
+}
+
+test "random valid state diagrams parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let words = ["idle", "running", "waiting", "done", "error", "ready", "paused", "checking", "queued"]
+    let dirs = ["TB", "LR", "BT", "RL"]
+    let rounds: u64 = 8
+    let iter: u64 = 0
+    while iter < rounds {
+        let n = random.pick(7) + 2
+        let text = "stateDiagram-v2\n direction ${dirs[random.pick(dirs.len())]}\n"
+        if random.pick(3) == 0 { text.push(" classDef c fill:#eef,stroke:#447\n") }
+        if random.pick(4) == 0 { text.push(" style N0 stroke-width:2px\n") }
+        let comps = random.pick(3)
+        let in_comp: Vec<bool> = Vec.filled(n, false)
+        if comps > 0 {
+            let split = n / 2
+            if split < 1 { split = 1 }
+            text.push(" state C0 {\n direction ${dirs[random.pick(dirs.len())]}\n")
+            for i in 0..split {
+                in_comp[i] = true
+                if random.pick(4) == 0 {
+                    text.push(" state \"${words[random.pick(words.len())]} ${random.pick(99)}\" as N${i}\n")
+                } else {
+                    text.push(" N${i} : ${words[random.pick(words.len())]} ${random.pick(99)}\n")
+                }
+            }
+            if random.pick(2) == 0 {
+                text.push(" --\n")
+                for i in 0..split { if i % 2 == 1 { text.push(" N${i}\n") } }
+            }
+            text.push(" }\n")
+        }
+        for i in 0..n {
+            if !in_comp[i] {
+                let mode = random.pick(5)
+                if mode == 0 { text.push(" N${i} : ${words[random.pick(words.len())]} ${random.pick(99)}\n") }
+                else if mode == 1 { text.push(" N${i} : first line\n N${i} : second line\n") }
+                else { text.push(" N${i}\n") }
+            }
+        }
+        if random.pick(3) == 0 {
+            let k = random.pick(n)
+            if k == 0 { text.push(" state N0 <<choice>>\n") }
+            if random.pick(3) == 0 { text.push(" state N${random.pick(n)} <<fork>>\n") }
+        }
+        if random.pick(4) == 0 { text.push(" C0 --> N${random.pick(n)}\n") }
+        let edge_count = random.pick(9) + 2
+        for _ in 0..edge_count {
+            let a = random.pick(n)
+            let b = random.pick(n)
+            if random.pick(3) == 0 {
+                text.push(" N${a} --> N${b} : ${words[random.pick(words.len())]}\n")
+            } else {
+                text.push(" N${a} --> N${b}\n")
+            }
+        }
+        if random.pick(3) == 0 { text.push(" [*] --> N${random.pick(n)}\n") }
+        if random.pick(3) == 0 { text.push(" N${random.pick(n)} --> [*]\n") }
+        if random.pick(2) == 0 {
+            let note_i = random.pick(n)
+            if random.pick(2) == 0 {
+                text.push(" note right of N${note_i} : ${words[random.pick(words.len())]} note\n")
+            } else {
+                text.push(" note left of N${note_i}\n first line\n second line\n end note\n")
+            }
+        }
+        if random.pick(4) == 0 { text.push(" class N1 c\n") }
+        if random.pick(5) == 0 { text.push(" click N2 \"https://example.com/${iter}\" \"tip\"\n") }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(160.0 + random.pick(280).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => {
+                dbg("random state failed for: $text")
+                assert false
+                scene.Scene { kind: "state", width: 1.0, height: 1.0 }
+            }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("random state faults: ${faults[0]} for: $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+test "mutated state text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_state_inputs()
+    let fragments = ["-->", "--", "[*]", "state ", "state \"", "\" as ", " : ", ":::", "<<fork>>", "<<choice>>", "note right of ", "note left of ", "end note", "\n", "{", "}", "%% x\n", "direction LR\n", "classDef c fill:#f00\n", "class a c\n", "style a fill:#f00\n", "click a \"https://e\" \"t\"\n", "\"", "`", ":", ";", "|", "#quot;", "<br/>"]
+    let rounds: u64 = 10
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(6)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}
+
+test "lines meet on the middle of an end mark" {
+    let g = scene.Rect { x: 40.0, y: 100.0, w: 14.0, h: 14.0 }
+    let from = scene.Rect { x: 20.0, y: 0.0, w: 60.0, h: 30.0 }
+    let pts = [flowchart.P { x: 44.0, y: 30.0 }, flowchart.P { x: 44.0, y: 100.0 }].to_vec()
+    straighten(mut pts, .Simple, from, .End, g)
+    assert pts[0].x == 47.0 && pts[1].x == 47.0
+    let bent = [flowchart.P { x: 90.0, y: 30.0 }, flowchart.P { x: 90.0, y: 60.0 }, flowchart.P { x: 50.0, y: 80.0 }, flowchart.P { x: 50.0, y: 100.0 }].to_vec()
+    settle(mut bent, 3, 2, 1, .End, g)
+    assert bent[3].x == 47.0 && bent[2].x == 47.0 && bent[1].x == 90.0
+}
+
+test "a state keeps all of its notes" {
+    let text = "stateDiagram-v2\n a --> b\n note right of a: one\n note right of a: two\n note left of a: three\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    for w in ["one", "two", "three"] { assert svg.contains(">$w<") }
+}

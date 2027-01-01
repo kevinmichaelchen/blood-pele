@@ -1,0 +1,406 @@
+namespace graph
+
+/// Shared work counter for routing every edge of one drawing.
+pub struct Work {
+    pub left: Vec<u64>,
+}
+
+pub fn work(limit: u64) -> Work {
+    let left: Vec<u64> = Vec.new()
+    left.push(limit)
+    Work { left }
+}
+
+pub fn spent(w: Work) -> bool {
+    w.left.len() == 0 || w.left[0] == 0
+}
+
+priv fn around_spend(mut w: Work, n: u64) -> bool {
+    if w.left.len() == 0 { return false }
+    let left = w.left[0]
+    if left < n || left == 0 {
+        w.left[0] = 0
+        return false
+    }
+    w.left[0] = left - n
+    true
+}
+
+/// Charges shared routing work, returning false when the budget is used up.
+pub fn charge(mut w: Work, n: u64) -> bool {
+    if spent(w) { return false }
+    around_spend(mut w, n)
+}
+
+/// Whether segment a-b enters the open interior of r.
+pub fn hits(a: Point, b: Point, r: Rect) -> bool {
+    if r.w <= 0.0 || r.h <= 0.0 { return false }
+    let eps = 0.01
+    let x0 = r.x + eps
+    let x1 = r.x + r.w - eps
+    let y0 = r.y + eps
+    let y1 = r.y + r.h - eps
+    if x1 <= x0 || y1 <= y0 { return false }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let mut_lo = 0.0
+    let mut_hi = 1.0
+    for axis in 0..2 {
+        let from = if axis == 0 { a.x } else { a.y }
+        let delta = if axis == 0 { dx } else { dy }
+        let lo_b = if axis == 0 { x0 } else { y0 }
+        let hi_b = if axis == 0 { x1 } else { y1 }
+        if std.f64.abs(delta) < 1.0e-12 {
+            if from <= lo_b || from >= hi_b { return false }
+        } else {
+            let t1 = (lo_b - from) / delta
+            let t2 = (hi_b - from) / delta
+            let a0 = std.f64.min(t1, t2)
+            let a1 = std.f64.max(t1, t2)
+            if a0 > mut_lo { mut_lo = a0 }
+            if a1 < mut_hi { mut_hi = a1 }
+            if mut_lo >= mut_hi { return false }
+        }
+    }
+    mut_hi > 0.0 && mut_lo < 1.0 && mut_lo < mut_hi
+}
+
+/// Whether a polyline avoids all obstacle rectangles.
+pub fn clear(pts: [Point], obstacles: [Rect]) -> bool {
+    for i in 0..pts.len() {
+        if i + 1 >= pts.len() { break }
+        for r in obstacles {
+            if hits(pts[i], pts[i + 1], r) { return false }
+        }
+    }
+    true
+}
+
+/// Total length of a polyline.
+pub fn route_length(pts: [Point]) -> f64 {
+    let total = 0.0
+    for i in 0..pts.len() {
+        if i + 1 >= pts.len() { break }
+        total += std.f64.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
+    }
+    total
+}
+
+/// Removes duplicate and collinear middle points.
+pub fn drop_pts(pts: Vec<Point>) -> Vec<Point> {
+    let out: Vec<Point> = Vec.new()
+    for p in pts {
+        if out.len() > 0 {
+            let q = out[out.len() - 1]
+            if std.f64.hypot(p.x - q.x, p.y - q.y) < 0.5 { continue }
+        }
+        out.push(Point { x: p.x, y: p.y })
+    }
+    let clean: Vec<Point> = Vec.new()
+    for i in 0..out.len() {
+        if i > 0 && i + 1 < out.len() {
+            let a = out[i - 1]
+            let b = out[i]
+            let c = out[i + 1]
+            let sx = std.f64.abs(a.x - b.x) < 0.001 && std.f64.abs(b.x - c.x) < 0.001
+            let sy = std.f64.abs(a.y - b.y) < 0.001 && std.f64.abs(b.y - c.y) < 0.001
+            if sx || sy { continue }
+        }
+        let q = out[i]
+        clean.push(Point { x: q.x, y: q.y })
+    }
+    clean
+}
+
+@derive(Copy)
+struct AroundHeapItem { pub f: f64, pub node: u64 }
+
+priv fn around_heap_push(mut h: Vec<AroundHeapItem>, item: AroundHeapItem) {
+    h.push(item)
+    let mut_i = h.len() - 1
+    while mut_i > 0 {
+        let p = (mut_i - 1) / 2
+        if h[p].f <= h[mut_i].f { break }
+        let tmp = h[p]
+        h[p] = h[mut_i]
+        h[mut_i] = tmp
+        mut_i = p
+    }
+}
+
+priv fn around_heap_pop(mut h: Vec<AroundHeapItem>) -> Option<AroundHeapItem> {
+    if h.len() == 0 { return .None }
+    let top = h[0]
+    let last = h.pop() ?? top
+    if h.len() > 0 {
+        h[0] = last
+        let mut_i: u64 = 0
+        let done = false
+        while !done {
+            let l = mut_i * 2 + 1
+            let r = l + 1
+            let mut_small = mut_i
+            if l < h.len() && h[l].f < h[mut_small].f { mut_small = l }
+            if r < h.len() && h[r].f < h[mut_small].f { mut_small = r }
+            if mut_small == mut_i { done = true; break }
+            let tmp = h[mut_i]
+            h[mut_i] = h[mut_small]
+            h[mut_small] = tmp
+            mut_i = mut_small
+        }
+    }
+    .Some(top)
+}
+
+priv fn around_sort_dedup_f64(mut v: Vec<f64>) -> Vec<f64> {
+    let i: u64 = 1
+    while i < v.len() {
+        let cur = v[i]
+        let mut_j = i
+        while mut_j > 0 && v[mut_j - 1] > cur {
+            v[mut_j] = v[mut_j - 1]
+            mut_j -= 1
+        }
+        v[mut_j] = cur
+        i += 1
+    }
+    let out: Vec<f64> = Vec.new()
+    for x in v {
+        if out.len() == 0 || std.f64.abs(out[out.len() - 1] - x) > 1e-5 { out.push(x) }
+    }
+    out
+}
+
+priv fn around_point_blocked(x: f64, y: f64, obstacles: [Rect]) -> bool {
+    for r in obstacles {
+        if x > r.x + 0.01 && x < r.x + r.w - 0.01 && y > r.y + 0.01 && y < r.y + r.h - 0.01 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn around_clear_budget(pts: [Point], obstacles: [Rect], mut w: Work) -> bool {
+    for i in 0..pts.len() {
+        if i + 1 >= pts.len() { break }
+        for r in obstacles {
+            if !around_spend(mut w, 1) { return false }
+            if hits(pts[i], pts[i + 1], r) { return false }
+        }
+    }
+    true
+}
+
+priv fn around_direct(a: Point, b: Point) -> Vec<Point> {
+    let out: Vec<Point> = Vec.new()
+    out.push(Point { x: a.x, y: a.y })
+    out.push(Point { x: b.x, y: b.y })
+    out
+}
+
+/// Orthogonal A* route between two points, bounded by the shared work counter.
+pub fn grid_route(p1: Point, q1: Point, obstacles: [Rect], mut w: Work) -> Vec<Point> {
+    if spent(w) { return around_direct(p1, q1) }
+    if obstacles.len() > 48 { return around_direct(p1, q1) }
+    if !around_spend(mut w, obstacles.len() * 8 + 32) { return around_direct(p1, q1) }
+    let xs: Vec<f64> = Vec.new()
+    let ys: Vec<f64> = Vec.new()
+    xs.push(p1.x); xs.push(q1.x)
+    ys.push(p1.y); ys.push(q1.y)
+    let mut_x0 = std.f64.min(p1.x, q1.x)
+    let mut_x1 = std.f64.max(p1.x, q1.x)
+    let mut_y0 = std.f64.min(p1.y, q1.y)
+    let mut_y1 = std.f64.max(p1.y, q1.y)
+    for r in obstacles {
+        xs.push(r.x - 2.0); xs.push(r.x + r.w + 2.0)
+        xs.push(r.x - 12.0); xs.push(r.x + r.w + 12.0)
+        ys.push(r.y - 2.0); ys.push(r.y + r.h + 2.0)
+        ys.push(r.y - 12.0); ys.push(r.y + r.h + 12.0)
+        mut_x0 = std.f64.min(mut_x0, r.x); mut_x1 = std.f64.max(mut_x1, r.x + r.w)
+        mut_y0 = std.f64.min(mut_y0, r.y); mut_y1 = std.f64.max(mut_y1, r.y + r.h)
+    }
+    xs.push(mut_x0 - 24.0); xs.push(mut_x1 + 24.0)
+    ys.push(mut_y0 - 24.0); ys.push(mut_y1 + 24.0)
+    let sx = around_sort_dedup_f64(mut xs)
+    let sy = around_sort_dedup_f64(mut ys)
+    let nx = sx.len()
+    let ny = sy.len()
+    if nx == 0 || ny == 0 || nx * ny > 40000 { return around_direct(p1, q1) }
+    let mut_sxi = 0u64
+    let mut_syi = 0u64
+    let mut_qxi = 0u64
+    let mut_qyi = 0u64
+    for i in 0..nx {
+        if std.f64.abs(sx[i] - p1.x) < 1e-5 { mut_sxi = i }
+        if std.f64.abs(sx[i] - q1.x) < 1e-5 { mut_qxi = i }
+    }
+    for i in 0..ny {
+        if std.f64.abs(sy[i] - p1.y) < 1e-5 { mut_syi = i }
+        if std.f64.abs(sy[i] - q1.y) < 1e-5 { mut_qyi = i }
+    }
+    let start_node = mut_syi * nx + mut_sxi
+    let goal_node = mut_qyi * nx + mut_qxi
+    let total = nx * ny
+    let dist: Vec<f64> = Vec.filled(total, 1.0e30)
+    let prev: Vec<i64> = Vec.filled(total, -1i64)
+    let closed: Vec<bool> = Vec.filled(total, false)
+    let heap: Vec<AroundHeapItem> = Vec.new()
+    dist[start_node] = 0.0
+    let h0 = std.f64.abs(p1.x - q1.x) + std.f64.abs(p1.y - q1.y)
+    around_heap_push(mut heap, AroundHeapItem { f: h0, node: start_node })
+    let found = false
+    let stopped = false
+    while heap.len() > 0 && !found && !stopped {
+        if !around_spend(mut w, 1) { stopped = true; break }
+        let it = around_heap_pop(mut heap) ?? AroundHeapItem { f: 0.0, node: 0 }
+        let node = it.node
+        if closed[node] { continue }
+        closed[node] = true
+        if node == goal_node { found = true; break }
+        let iy = node / nx
+        let ix = node % nx
+        for dir in 0..4 {
+            if stopped { break }
+            let mut_nx = ix
+            let mut_ny = iy
+            if dir == 0 && ix > 0 { mut_nx = ix - 1 }
+            else if dir == 1 && ix + 1 < nx { mut_nx = ix + 1 }
+            else if dir == 2 && iy > 0 { mut_ny = iy - 1 }
+            else if dir == 3 && iy + 1 < ny { mut_ny = iy + 1 }
+            else { continue }
+            let nb = mut_ny * nx + mut_nx
+            if closed[nb] { continue }
+            if !around_spend(mut w, 1) { stopped = true; break }
+            let ax = sx[ix]; let ay = sy[iy]
+            let bx = sx[mut_nx]; let by = sy[mut_ny]
+            if around_point_blocked(bx, by, obstacles) { continue }
+            let seg: Vec<Point> = Vec.new()
+            seg.push(Point { x: ax, y: ay })
+            seg.push(Point { x: bx, y: by })
+            if !around_clear_budget(seg, obstacles, mut w) {
+                if spent(w) { stopped = true; break }
+                continue
+            }
+            let ng = dist[node] + std.f64.abs(bx - ax) + std.f64.abs(by - ay)
+            if ng < dist[nb] {
+                dist[nb] = ng
+                prev[nb] = node.to_i64()
+                let hv = std.f64.abs(bx - q1.x) + std.f64.abs(by - q1.y)
+                around_heap_push(mut heap, AroundHeapItem { f: ng + hv, node: nb })
+            }
+        }
+    }
+    if !found || stopped { return around_direct(p1, q1) }
+    let rev: Vec<Point> = Vec.new()
+    let cur = goal_node.to_i64()
+    let mut_k: u64 = 0
+    while cur >= 0 && mut_k < total + 2 {
+        let u = cur.to_u64()
+        let uy = u / nx
+        let ux = u % nx
+        rev.push(Point { x: sx[ux], y: sy[uy] })
+        if u == start_node { break }
+        cur = prev[u]
+        mut_k += 1
+    }
+    let pts: Vec<Point> = Vec.new()
+    let i = rev.len()
+    while i > 0 {
+        let p = rev[i - 1]
+        pts.push(Point { x: p.x, y: p.y })
+        i -= 1
+    }
+    pts
+}
+
+/// Route from a border point outward and into another, avoiding rectangles.
+pub fn route(
+    start: Point,
+    start_dir: Point,
+    end: Point,
+    end_dir: Point,
+    obstacles: [Rect],
+    stub: f64,
+    margin: f64,
+    mut w: Work,
+) -> Vec<Point> {
+    if spent(w) { return around_direct(start, end) }
+    let p1 = Point { x: start.x + start_dir.x * stub, y: start.y + start_dir.y * stub }
+    let q1 = Point { x: end.x + end_dir.x * stub, y: end.y + end_dir.y * stub }
+    if !around_spend(mut w, obstacles.len() + 4) { return around_direct(start, end) }
+    let grown: Vec<Rect> = Vec.new()
+    for r in obstacles {
+        grown.push(Rect { x: r.x - margin, y: r.y - margin, w: r.w + 2.0 * margin, h: r.h + 2.0 * margin })
+    }
+    let best: Vec<Point> = Vec.new()
+    let mut_has = false
+    if std.f64.abs(p1.x - q1.x) < 0.001 || std.f64.abs(p1.y - q1.y) < 0.001 {
+        let c = around_direct(p1, q1)
+        if around_clear_budget(c, grown, mut w) { best = c; mut_has = true }
+        else if spent(w) { return around_direct(start, end) }
+    }
+    if !mut_has && !spent(w) {
+        let hv: Vec<Point> = Vec.new()
+        hv.push(Point { x: p1.x, y: p1.y })
+        hv.push(Point { x: q1.x, y: p1.y })
+        hv.push(Point { x: q1.x, y: q1.y })
+        if around_clear_budget(hv, grown, mut w) {
+            best = hv; mut_has = true
+        } else if spent(w) { return around_direct(start, end) }
+    }
+    if !mut_has && !spent(w) {
+        let vh: Vec<Point> = Vec.new()
+        vh.push(Point { x: p1.x, y: p1.y })
+        vh.push(Point { x: p1.x, y: q1.y })
+        vh.push(Point { x: q1.x, y: q1.y })
+        if around_clear_budget(vh, grown, mut w) {
+            best = vh; mut_has = true
+        } else if spent(w) { return around_direct(start, end) }
+    }
+    if !mut_has && !spent(w) {
+        // Try simple lanes outside the whole obstacle field, preferring the
+        // right and bottom sides, before the full grid search.
+        let mut_gx0 = std.f64.INFINITY
+        let mut_gy0 = std.f64.INFINITY
+        let mut_gx1 = -std.f64.INFINITY
+        let mut_gy1 = -std.f64.INFINITY
+        for r in grown {
+            mut_gx0 = std.f64.min(mut_gx0, r.x)
+            mut_gy0 = std.f64.min(mut_gy0, r.y)
+            mut_gx1 = std.f64.max(mut_gx1, r.x + r.w)
+            mut_gy1 = std.f64.max(mut_gy1, r.y + r.h)
+        }
+        for my in [mut_gy1 + 12.0, mut_gy0 - 12.0] {
+            if mut_has || spent(w) { break }
+            let c: Vec<Point> = Vec.new()
+            c.push(Point { x: p1.x, y: p1.y })
+            c.push(Point { x: p1.x, y: my })
+            c.push(Point { x: q1.x, y: my })
+            c.push(Point { x: q1.x, y: q1.y })
+            if around_clear_budget(c, grown, mut w) { best = c; mut_has = true }
+        }
+        for mx in [mut_gx1 + 12.0, mut_gx0 - 12.0] {
+            if mut_has || spent(w) { break }
+            let c: Vec<Point> = Vec.new()
+            c.push(Point { x: p1.x, y: p1.y })
+            c.push(Point { x: mx, y: p1.y })
+            c.push(Point { x: mx, y: q1.y })
+            c.push(Point { x: q1.x, y: q1.y })
+            if around_clear_budget(c, grown, mut w) { best = c; mut_has = true }
+        }
+    }
+    if !mut_has && !spent(w) {
+        let g = grid_route(p1, q1, grown, mut w)
+        if !spent(w) { best = g; mut_has = true }
+        else { return around_direct(start, end) }
+    }
+    if !mut_has {
+        let d = around_direct(p1, q1)
+        best = d
+    }
+    let full: Vec<Point> = Vec.new()
+    full.push(Point { x: start.x, y: start.y })
+    for p in best { full.push(Point { x: p.x, y: p.y }) }
+    full.push(Point { x: end.x, y: end.y })
+    drop_pts(full)
+}

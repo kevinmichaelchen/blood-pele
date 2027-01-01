@@ -1,0 +1,262 @@
+/// Kanban layout and drawing.
+namespace kanban
+
+priv const COLUMN_GAP: f64 = 12.0
+priv const COLUMN_PAD: f64 = 8.0
+priv const CARD_PAD: f64 = 10.0
+priv const CARD_GAP: f64 = 8.0
+priv const META_GAP: f64 = 4.0
+
+struct CardView {
+    label: scene.Label,
+    ticket: scene.Label,
+    assigned: scene.Label,
+    meta: f64,
+    height: f64,
+    card_index: u64,
+}
+
+struct SectionView {
+    label: scene.Label,
+    cards: Vec<CardView>,
+    body_height: f64,
+}
+
+priv fn fit_label<M: scene.Measure>(raw: str, markdown: bool, font: scene.Font, max_w: f64, m: M) -> scene.Label {
+    if raw.is_empty() { return scene.Label {} }
+    let safe = std.f64.max(max_w, 8.0)
+    let l = scene.layout(raw, font, .Some(safe), markdown, m)
+    if l.width > safe { return scene.shorten(l, safe, m) }
+    l
+}
+
+priv fn put_top(mut s: scene.Scene, label: scene.Label, x: f64, top: f64, anchor: scene.Anchor, paint: scene.Paint) {
+    if label.width <= 0.0 && label.height <= 0.0 { return }
+    scene.put(mut s, label, x, top + label.height / 2.0, anchor, paint)
+}
+
+priv fn title_room(options: scene.Options) -> f64 {
+    if options.max_width is .Some(w) && std.f64.is_finite(w) && w > 0.0 {
+        std.f64.max(80.0, w - 2.0 * options.padding)
+    } else { 4000.0 }
+}
+
+priv fn hex_digit_char(v: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    digits[v..v + 1].clone()
+}
+
+priv fn encode_component(raw: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        let safe = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            b == 45 || b == 46 || b == 95 || b == 126
+        if safe {
+            out.push(raw[i..i + 1].clone())
+        } else {
+            out.push("%")
+            out.push(hex_digit_char((b >> 4).to_u64()))
+            out.push(hex_digit_char((b & 15).to_u64()))
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn priority_stripe(priority: str) -> Option<scene.Paint> {
+    let p = std.text.ascii_lower_str(priority.trim().clone())
+    if p == "very high" { return .Some(.Critical) }
+    if p == "high" { return .Some(.Fixed(0xe4575680)) }
+    if p == "low" { return .Some(.Fixed(0x6e6e6e80)) }
+    if p == "very low" { return .Some(.Muted) }
+    .None
+}
+
+pub fn draw<M: scene.Measure>(model: Kanban, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let base = options.font_size
+    let small = std.f64.round(base * 0.875)
+    let line = std.f64.round(base * 1.5)
+    let small_line = std.f64.round(small * 1.5)
+    let pad = options.padding
+    let bold_font = scene.Font { size: base, bold: true }
+    let small_font = scene.Font { size: small }
+
+    let own_width = if src.number("kanban.sectionWidth") is .Some(v) && std.f64.is_finite(v) && v > 0.0 {
+        std.f64.clamp(v, 80.0, 2000.0)
+    } else { 200.0 }
+    let room = if options.max_width is .Some(w) && std.f64.is_finite(w) && w > 0.0 {
+        w - 2.0 * pad
+    } else { std.f64.INFINITY }
+    let count = model.sections.len()
+    let fits = count.to_f64() * (own_width + COLUMN_GAP) - COLUMN_GAP <= room
+    let per_row: u64 = if fits {
+        std.num.max(count, 1)
+    } else {
+        let r = std.f64.max(room, 1.0)
+        std.num.max(1, std.f64.floor((r + COLUMN_GAP) / (own_width + COLUMN_GAP)).to_u64())
+    }
+    let column_width = if fits {
+        own_width
+    } else {
+        let r = std.f64.max(room, 20.0)
+        let shared = std.f64.floor((r + COLUMN_GAP) / per_row.to_f64()) - COLUMN_GAP
+        let w = std.f64.max(std.f64.min(own_width, r), std.f64.min(shared, own_width * 2.0))
+        std.f64.max(w, 44.0)
+    }
+    let card_width = std.f64.max(column_width - 2.0 * COLUMN_PAD, 20.0)
+    let text_width = std.f64.max(card_width - 2.0 * CARD_PAD, 8.0)
+
+    let count_widths: Vec<f64> = Vec.new()
+    let sections: Vec<SectionView> = Vec.new()
+    let head_height = line
+    let head_extra = 0.0
+    let body_heights: Vec<f64> = Vec.new()
+    for si in 0..count {
+        let section = model.sections[si]
+        let count_text = "${section.items.len()}"
+        let count_w = m.width(count_text, small_font)
+        let reserved = count_w + 12.0
+        let title = fit_label(section.label.clone(), true, bold_font, card_width - 8.0 - reserved, m)
+        head_extra = std.f64.max(head_extra, title.height)
+        count_widths.push(count_w)
+        let cards: Vec<CardView> = Vec.new()
+        let height = 0.0
+        for ci in 0..section.items.len() {
+            let item = section.items[ci]
+            let label = fit_label(item.label.clone(), true, small_font, text_width, m)
+            let ticket_raw = if item.ticket is .Some(t) { t.clone() } else { "" }
+            let assigned_raw = if item.assigned is .Some(a) { a.clone() } else { "" }
+            let ticket = fit_label(ticket_raw, false, small_font, text_width, m)
+            let assigned = fit_label(assigned_raw, false, small_font, text_width, m)
+            let meta = if ticket.width + assigned.width + 8.0 > text_width {
+                ticket.height + assigned.height
+            } else {
+                std.f64.max(ticket.height, assigned.height)
+            }
+            let card_height = 2.0 * CARD_PAD + std.f64.max(label.height, small_line) +
+                if meta > 0.0 { META_GAP + meta } else { 0.0 }
+            cards.push(CardView { label, ticket, assigned, meta, height: card_height, card_index: ci })
+            height = height + card_height + CARD_GAP
+        }
+        sections.push(SectionView { label: title, cards, body_height: height })
+        body_heights.push(height)
+    }
+    let head_height_total = std.f64.max(head_height, head_extra) + 2.0 * COLUMN_PAD
+    let row_heights: Vec<f64> = Vec.new()
+    let row_tops: Vec<f64> = Vec.new()
+    let y = 0.0
+    let first: u64 = 0
+    while first < count {
+        let tallest = CARD_GAP
+        let last = std.num.min(first + per_row, count)
+        for i in first..last { tallest = std.f64.max(tallest, body_heights[i]) }
+        row_tops.push(y)
+        let rh = head_height_total + tallest
+        row_heights.push(rh)
+        y = y + rh + COLUMN_GAP
+        first += per_row
+    }
+    let board_height = if row_heights.len() > 0 {
+        row_tops[row_tops.len() - 1] + row_heights[row_heights.len() - 1]
+    } else { 0.0 }
+    let title = if model.title is .Some(t) && !t.is_empty() {
+        scene.layout(t, bold_font, .Some(title_room(options)), false, m)
+    } else { scene.Label {} }
+    let title_height = if title.height > 0.0 { title.height + 16.0 } else { 0.0 }
+    let cols_in_row = std.num.min(count, per_row)
+    let board_width = if count > 0 {
+        cols_in_row.to_f64() * (column_width + COLUMN_GAP) - COLUMN_GAP
+    } else { 0.0 }
+    let width_inner = std.f64.max(board_width, title.width)
+    let total_width = std.f64.ceil(width_inner + 2.0 * pad)
+    let total_height = std.f64.ceil(board_height + title_height + 2.0 * pad)
+    let left = pad + (width_inner - board_width) / 2.0
+    let edge = column_width - COLUMN_PAD - 4.0
+    let name: Option<str> = if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let s = scene.Scene { kind: "kanban", width: total_width, height: total_height, title: name }
+    if title.width > 0.0 {
+        s.open(scene.Group { role: .Plain, class: "title" })
+        scene.put(mut s, title, total_width / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+        s.close()
+    }
+    let base_url_raw = src.text("kanban.ticketBaseUrl") ?? ""
+    let base_url = scene.decode_entities(base_url_raw)
+    for si in 0..count {
+        let section = model.sections[si]
+        let view = sections[si]
+        let row = si / per_row
+        let col = si % per_row
+        let sx = left + col.to_f64() * (column_width + COLUMN_GAP)
+        let sy = pad + title_height + row_tops[row]
+        let col_rect = scene.Rect { x: sx, y: sy, w: column_width, h: row_heights[row] }
+        let klass = if section.css_class.is_empty() { "cluster column" } else { "cluster column ${section.css_class}" }
+        s.open(scene.Group { role: .Cluster, class: klass, id: section.id.clone(), bounds: .Some(col_rect) })
+        s.shape(scene.Shape { geom: .Box { rect: col_rect, radius: 4.0 }, fill: .Surface })
+        put_top(mut s, view.label, sx + COLUMN_PAD + 4.0, sy + COLUMN_PAD, .Start, .Ink)
+        let count_text = "${section.items.len()}"
+        let count_cy = sy + COLUMN_PAD + line / 2.0
+        s.text(scene.Text {
+            text: count_text, x: sx + edge, y: small_font.baseline(count_cy),
+            width: count_widths[si], font: small_font, anchor: .End, paint: .Muted,
+        })
+        let card_y = sy + head_height_total
+        for ci in 0..view.cards.len() {
+            let card = view.cards[ci]
+            let item = section.items[ci]
+            let cx = sx + COLUMN_PAD
+            let crect = scene.Rect { x: cx, y: card_y, w: card_width, h: card.height }
+            let priority_text = if item.priority is .Some(p) { p.clone() } else { "" }
+            let stripe = priority_stripe(priority_text)
+            let pclass = if stripe is .Some(_) {
+                let slug = std.text.ascii_lower_str(priority_text.trim().clone()).replace(" ", "-")
+                " priority-$slug".clone()
+            } else { "" }
+            let cclass = if item.css_class.is_empty() {
+                "node card$pclass".clone()
+            } else {
+                "node card$pclass ${item.css_class}"
+            }
+            s.open(scene.Group { role: .Node, class: cclass, id: item.id.clone(), bounds: .Some(crect) })
+            s.shape(scene.Shape { geom: .Box { rect: crect, radius: 4.0 }, fill: .Background, stroke: .Border })
+            if stripe is .Some(p) {
+                s.shape(scene.Shape {
+                    geom: .Path { segs: [
+                        .Move { x: cx + 2.5, y: card_y + 5.0 },
+                        .Line { x: cx + 2.5, y: card_y + card.height - 5.0 },
+                    ] },
+                    stroke: p, width: 3.0,
+                })
+            }
+            put_top(mut s, card.label, cx + CARD_PAD, card_y + CARD_PAD, .Start, .Ink)
+            let bottom = card_y + card.height - CARD_PAD
+            let ticket_raw = if item.ticket is .Some(t) { t.clone() } else { "" }
+            if !ticket_raw.is_empty() && card.ticket.height > 0.0 {
+                let top = bottom - card.meta
+                let href: Option<str> = if !base_url.is_empty() {
+                    let t = scene.decode_entities(ticket_raw)
+                    let encoded = encode_component(t)
+                    let full = base_url.replace("#TICKET#", encoded)
+                    if scene.safe_link(full) { .Some(full.trim().clone()) } else { .None }
+                } else { .None }
+                if href is .Some(h) {
+                    s.open(scene.Group { role: .Plain, class: "ticket", href: .Some(h) })
+                    put_top(mut s, card.ticket, cx + CARD_PAD, top, .Start, .Accent)
+                    s.close()
+                } else {
+                    put_top(mut s, card.ticket, cx + CARD_PAD, top, .Start, .Muted)
+                }
+            }
+            let assigned_raw = if item.assigned is .Some(a) { a.clone() } else { "" }
+            if !assigned_raw.is_empty() && card.assigned.height > 0.0 {
+                put_top(mut s, card.assigned, cx + card_width - CARD_PAD, bottom - card.assigned.height, .End, .Muted)
+            }
+            s.close()
+            card_y = card_y + card.height + CARD_GAP
+        }
+        s.close()
+    }
+    s
+}

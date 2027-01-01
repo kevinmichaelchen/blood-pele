@@ -1,0 +1,757 @@
+/// Gantt chart layout and drawing.
+namespace gantt
+
+priv const WIDTH: f64 = 800.0
+priv const LABEL_GAP: f64 = 8.0
+priv const MIN_PLOT: f64 = 20.0
+
+priv fn cfg_num(src: scene.Source, key: str, lo: f64, hi: f64) -> Option<f64> {
+    if src.number("gantt.$key") is .Some(v) {
+        if std.f64.is_finite(v) { return .Some(std.f64.clamp(v, lo, hi)) }
+    }
+    .None
+}
+
+priv fn is_br_at(raw: str, at: u64) -> Option<u64> {
+    let n = raw.len()
+    if at + 3 > n || raw.byte(at) != 60 { return .None }
+    let b1 = raw.byte(at + 1) | 32
+    let b2 = raw.byte(at + 2) | 32
+    if b1 != 98 || b2 != 114 { return .None }
+    let i = at + 3
+    let j = i
+    while j < n && (raw.byte(j) == 32 || raw.byte(j) == 9) { j += 1 }
+    let k = if j < n && raw.byte(j) == 47 { j + 1 } else { j }
+    let m = k
+    while m < n && (raw.byte(m) == 32 || raw.byte(m) == 9) { m += 1 }
+    if m < n && raw.byte(m) == 62 { return .Some(m + 1) }
+    .None
+}
+
+/// Task labels sit on one row: `<br>` and backslash-n become spaces.
+priv fn one_line(raw: str) -> str {
+    let out = ""
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == 60 {
+            if is_br_at(raw, i) is .Some(end) {
+                out.push(" ")
+                i = end
+                continue
+            }
+        }
+        if b == 92 && i + 1 < n && raw.byte(i + 1) == 110 {
+            out.push(" ")
+            i += 2
+            continue
+        }
+        let d = std.text.decode_char(raw, i)
+        std.text.push_char(mut out, d.c)
+        i += d.len
+    }
+    out.trim().clone()
+}
+
+priv fn fitted<M: scene.Measure>(raw: str, font: scene.Font, room: f64, m: M) -> scene.Label {
+    let safe = std.f64.max(room, 4.0)
+    scene.shorten(scene.layout(raw, font, .None, false, m), safe, m)
+}
+
+priv fn wrapped<M: scene.Measure>(raw: str, font: scene.Font, room: f64, m: M) -> scene.Label {
+    let safe = std.f64.max(room, 8.0)
+    scene.shorten(scene.layout(raw, font, .Some(safe), false, m), safe, m)
+}
+
+priv fn label_bounds<M: scene.Measure>(l: scene.Label, x: f64, cy: f64, anchor: scene.Anchor, m: M) -> scene.Rect {
+    let left = match anchor { .Start => x, .Middle => x - l.width / 2.0, .End => x - l.width }
+    let top = cy - l.height / 2.0
+    let _ = m
+    scene.Rect { x: left, y: top, w: std.f64.max(l.width, 1.0), h: std.f64.max(l.height, l.font.size) }
+}
+
+priv fn label_paint(inside: bool, done: bool, active: bool) -> scene.Paint {
+    if inside {
+        if done || active { .Ink } else { .Background }
+    } else if done {
+        .Muted
+    } else {
+        .Ink
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TickUnitKind { Ms, Sec, Min, Hour, Day, Week, Month, Year }
+
+priv struct Bar {
+    task: u64,
+    row: u64,
+    label: scene.Label,
+    x0: f64 = 0.0,
+    x1: f64 = 0.0,
+    fell: bool = false,
+    inside: bool = false,
+    show_label: bool = true,
+    label_x: f64 = 0.0,
+    anchor: scene.Anchor = .Middle,
+    label_w: f64 = 0.0,
+    pos: u64 = 0,
+}
+
+priv struct TickMark { t: i64, x: f64, label: str, width: f64 }
+
+priv struct VertLabel { task: u64, x: f64, cx: f64, cy: f64, label: scene.Label, w: f64 }
+
+priv fn sort_task_ids(mut ids: Vec<u64>, m: Gantt) {
+    // Stable insertion sort; compact groups are small and this stays deterministic.
+    let i: u64 = 1
+    while i < ids.len() {
+        let cur = ids[i]
+        let cur_start = m.tasks[cur].start_ms.unwrap_or(0)
+        let cur_order = m.tasks[cur].order
+        let j = i
+        while j > 0 {
+            let prev = ids[j - 1]
+            let prev_start = m.tasks[prev].start_ms.unwrap_or(0)
+            let prev_order = m.tasks[prev].order
+            if prev_start < cur_start || (prev_start == cur_start && prev_order <= cur_order) { break }
+            ids[j] = ids[j - 1]
+            j -= 1
+        }
+        ids[j] = cur
+        i += 1
+    }
+}
+
+priv fn sort_bars_by_x(mut ids: Vec<u64>, bars: Vec<Bar>) {
+    let i: u64 = 1
+    while i < ids.len() {
+        let cur = ids[i]
+        let cur_x = bars[cur].x0
+        let j = i
+        while j > 0 {
+            if bars[ids[j - 1]].x0 <= cur_x { break }
+            ids[j] = ids[j - 1]
+            j -= 1
+        }
+        ids[j] = cur
+        i += 1
+    }
+}
+
+priv fn invalid_day(ex: Excl, excl_set: Set<i64>, incl_set: Set<i64>, day: i64) -> bool {
+    if incl_set.contains(day) { return false }
+    let wd = floor_mod(day + 4, 7).to_u64()
+    if ex.weekday[wd] { return true }
+    excl_set.contains(day)
+}
+
+priv fn x_at(t: i64, start: i64, stop: i64, scale: f64, plot_x0: f64, plot_w: f64) -> f64 {
+    if stop <= start || scale == 0.0 { plot_x0 + plot_w / 2.0 } else { plot_x0 + (t - start).to_f64() * scale }
+}
+
+pub fn draw<M: scene.Measure>(model: Gantt, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let base = options.font_size
+    let label_size = cfg_num(src, "fontSize", 4.0, 72.0) ?? std.f64.round(base * 0.8125)
+    let section_size = cfg_num(src, "sectionFontSize", 4.0, 72.0) ?? label_size
+    let tick_size = std.f64.round(base * 0.75)
+    let bar_height = cfg_num(src, "barHeight", 4.0, 400.0) ?? std.f64.round(label_size * 1.85)
+    let bar_gap = cfg_num(src, "barGap", 0.0, 400.0) ?? std.f64.round(bar_height / 4.0)
+    let section_styles = std.f64.round(cfg_num(src, "numberSectionStyles", 1.0, 1000.0) ?? 4.0).to_u64()
+    let compact = model.display_mode == "compact"
+    let top_axis = model.top_axis || (src.flag("gantt.topAxis") ?? false)
+
+    let pad_opt = options.max_width;
+    let pad = options.padding
+    if pad_opt is .Some(w) {
+        if std.f64.is_finite(w) && w > 0.0 { pad = std.f64.min(pad, std.f64.max(1.0, w * 0.04)) }
+    }
+    let use_width = cfg_num(src, "useWidth", 100.0, 20000.0) ?? WIDTH
+    let target = use_width
+    if pad_opt is .Some(w) {
+        if std.f64.is_finite(w) && w > 0.0 { target = w }
+    }
+    let has_max = pad_opt is .Some(w) && std.f64.is_finite(w) && w > 0.0
+    if target < 40.0 && !has_max { target = 40.0 }
+    if target < 1.0 { target = 1.0 }
+
+    let title_font = scene.Font { size: base, bold: true }
+    let label_font = scene.Font { size: label_size }
+    let section_font = scene.Font { size: section_size }
+    let tick_font = scene.Font { size: tick_size }
+
+    // Scheduled span.
+    let start: i64 = std.i64.MAX
+    let stop: i64 = std.i64.MIN
+    for t in model.tasks {
+        if t.start_ms is .Some(s) && t.drawn_end is .Some(e) {
+            if s < start { start = s }
+            if e > stop { stop = e }
+            if e < s && e < stop { stop = s }
+            if s > stop { stop = s }
+        }
+    }
+    // Recompute the extremes carefully in case an end was before its start.
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    for t in model.tasks {
+        if t.start_ms is .Some(s) && t.drawn_end is .Some(e) {
+            let a = std.num.min(s, e)
+            let b = std.num.max(s, e)
+            if a < lo { lo = a }
+            if b > hi { hi = b }
+        }
+    }
+    let has_plot = lo <= hi && hi != std.i64.MIN
+    let start = lo
+    let stop = hi
+
+    let inner = std.f64.max(target - 2.0 * pad, 1.0)
+    let title_room = std.f64.max(inner, 1.0)
+    let title_label = if model.title is .Some(t) && !t.is_empty() {
+        wrapped(t, title_font, title_room, m)
+    } else { scene.Label {} }
+    let title_h = if title_label.height > 0.0 && title_label.width > 0.0 { title_label.height + 16.0 } else { 0.0 }
+
+    if !has_plot {
+        let width = std.f64.ceil(std.f64.max(title_label.width, 1.0) + 2.0 * pad)
+        if pad_opt is .Some(w) { if std.f64.is_finite(w) && w > 0.0 { width = std.f64.min(width, w) } }
+        let height = std.f64.ceil(std.f64.max(title_label.height, 1.0) + 2.0 * pad)
+        let name: Option<str> = if model.acc_title is .Some(t) {
+            .Some(scene.decode_entities(t))
+        } else if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+        let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+        let sc = scene.Scene { kind: "gantt", width, height, title: name, descr }
+        if title_label.width > 0.0 {
+            scene.put(mut sc, title_label, width / 2.0, pad + title_label.height / 2.0, .Middle, .Ink)
+        }
+        return sc
+    }
+
+    let axis_fmt = if !model.axis_format.is_empty() {
+        model.axis_format.clone()
+    } else if src.text("gantt.axisFormat") is .Some(v) && !v.is_empty() {
+        v.clone()
+    } else if model.date_format == "D" {
+        "%d"
+    } else {
+        "%Y-%m-%d"
+    }
+
+    // Rows and sections.
+    let row_tasks: Vec<u64> = []
+    let row_section: Vec<str> = []
+    let task_row: Vec<i64> = Vec.filled(model.tasks.len(), -1)
+    for ti in 0..model.tasks.len() {
+        if model.tasks[ti].flags.vert { continue }
+        row_tasks.push(ti)
+    }
+    let names: Vec<str> = []
+    let cat: Map<str, u64> = Map.new<str, u64>()
+    for ti in row_tasks {
+        let sec = model.tasks[ti].section.trim().clone()
+        if cat.lookup(sec) is .None {
+            let idx = names.len()
+            cat.insert(sec.clone(), idx)
+            names.push(sec)
+        }
+    }
+    if compact {
+        let offset: u64 = 0
+        for si in 0..names.len() {
+            let sec = names[si].clone()
+            let group: Vec<u64> = []
+            for ti in row_tasks {
+                if model.tasks[ti].section.trim() == sec { group.push(ti) }
+            }
+            sort_task_ids(mut group, model)
+            let free: Vec<i64> = []
+            let assigned: Vec<u64> = Vec.filled(group.len(), 0)
+            for gi in 0..group.len() {
+                let ti = group[gi]
+                if model.tasks[ti].start_ms is .Some(s) && model.tasks[ti].drawn_end is .Some(e) {
+                    let r: u64 = 0
+                    while r < free.len() && (s < free[r] || s == free[r]) { r += 1 }
+                    if r == free.len() { free.push(e) } else { free[r] = e }
+                    assigned[gi] = offset + r
+                    task_row[ti] = (offset + r).to_i64()
+                }
+            }
+            let rows = std.f64.max(free.len().to_f64(), 1.0).to_u64()
+            let used = free.len()
+            for gi in 0..group.len() {
+                let ti = group[gi]
+                if task_row[ti] < 0 {
+                    let r = offset + used
+                    used += 1
+                    task_row[ti] = r.to_i64()
+                }
+            }
+            let total_rows = std.num.max(rows, used)
+            for _ in 0..total_rows { row_section.push(sec.clone()) }
+            offset += total_rows
+            let _ = assigned
+        }
+    } else {
+        for ti in row_tasks {
+            let row = row_section.len()
+            task_row[ti] = row.to_i64()
+            row_section.push(model.tasks[ti].section.trim().clone())
+        }
+    }
+    let row_count = row_section.len();
+
+    // Section labels and side room.
+    let pre_labels: Vec<scene.Label> = []
+    let sec_w: f64 = 0.0
+    for name in names {
+        let l = wrapped(name, section_font, 180.0, m)
+        sec_w = std.f64.max(sec_w, l.width)
+        pre_labels.push(l)
+    }
+    let l_start = format_axis(start, axis_fmt)
+    let l_stop = format_axis(stop, axis_fmt)
+    let sample_w = std.f64.max(m.width(l_start, tick_font), m.width(l_stop, tick_font))
+    let left_cfg = cfg_num(src, "leftPadding", 0.0, 2000.0)
+    let right_cfg = cfg_num(src, "rightPadding", 0.0, 2000.0)
+    let left_area = if left_cfg is .Some(v) {
+        std.f64.min(v, inner * 0.8)
+    } else {
+        let want = std.f64.max(if sec_w > 0.0 { sec_w + 24.0 } else { 0.0 }, sample_w / 2.0)
+        std.f64.min(want, inner * 0.45)
+    }
+    let right_area = if right_cfg is .Some(v) {
+        std.f64.min(v, inner * 0.25)
+    } else {
+        std.f64.min(std.f64.max(16.0, sample_w / 2.0), inner * 0.15)
+    }
+    let min_plot = std.f64.min(MIN_PLOT, inner);
+    if inner - left_area - right_area < min_plot {
+        let scale = inner / (left_area + right_area + min_plot)
+        left_area *= scale
+        right_area *= scale
+    }
+    let plot_x0 = pad + left_area
+    let plot_x1 = pad + inner - right_area
+    let plot_w = std.f64.max(plot_x1 - plot_x0, min_plot)
+
+    // Re-wrap section labels into the room they really have.
+    let section_labels: Vec<scene.Label> = []
+    let max_sec_h: f64 = 0.0
+    let sec_room = std.f64.max(left_area - 16.0, 12.0)
+    for i in 0..names.len() {
+        let l = if pre_labels[i].width > sec_room {
+            wrapped(names[i], section_font, sec_room, m)
+        } else {
+            scene.copy_label(pre_labels[i])
+        }
+        max_sec_h = std.f64.max(max_sec_h, l.height)
+        section_labels.push(l)
+    }
+    let row_height = std.f64.max(bar_height + bar_gap, max_sec_h + 6.0)
+    let tick_height = std.f64.round(tick_size * 1.75)
+    let top_padding = cfg_num(src, "topPadding", 0.0, 2000.0)
+    let grid_start = cfg_num(src, "gridLineStartPadding", 0.0, 2000.0)
+    let head_height = pad + title_h + if top_axis { tick_height } else { 0.0 }
+    let plot_top = std.f64.max(head_height, top_padding ?? 0.0)
+    let grid_lead = if top_padding is .Some(tp) && grid_start is .Some(gs) {
+        std.f64.max(0.0, std.f64.min(tp - gs, plot_top - head_height))
+    } else { 0.0 }
+    let plot_height = std.f64.max(row_count.to_f64(), 1.0) * row_height
+    let plot_bottom = plot_top + plot_height
+
+    let scale = if stop > start { plot_w / (stop - start).to_f64() } else { 0.0 }
+
+    // Ticks.
+    let interval = if model.tick_interval is .Some(v) {
+        v
+    } else {
+        src.text("gantt.tickInterval") ?? ""
+    }
+    let weekday_name = if model.weekday is .Some(v) {
+        v
+    } else {
+        src.text("gantt.weekday") ?? "sunday"
+    }
+    let count_f = std.f64.clamp(std.f64.floor(plot_w / (sample_w + 24.0)), 2.0, 10.0)
+    let count_u = count_f.to_u64()
+    let limit = std.f64.max(std.f64.ceil(plot_w / 3.0), 2.0).to_u64()
+    let ticks_ms: Vec<i64> = []
+    if interval_ticks(interval, weekday_name, start, stop, limit) is .Some(v) {
+        ticks_ms = v
+    } else {
+        ticks_ms = auto_ticks(start, stop, count_u)
+    }
+    let ticks: Vec<TickMark> = []
+    let last_right: f64 = -1.0e30
+    let last_label = ""
+    for t in ticks_ms {
+        let tx = x_at(t, start, stop, scale, plot_x0, plot_w)
+        let label = format_axis(t, axis_fmt)
+        let w = m.width(label, tick_font)
+        if tx - w / 2.0 < 0.5 || tx + w / 2.0 > target - 0.5 { continue }
+        if tx - w / 2.0 < last_right + 8.0 || label == last_label { continue }
+        last_right = tx + w / 2.0
+        last_label = label.clone()
+        ticks.push(TickMark { t, x: tx, label, width: w })
+    }
+
+    // Bars and their labels.
+    let bars: Vec<Bar> = []
+    let row_bars: Vec<Vec<u64>> = Vec.filled(row_count, [])
+    let right_edge = target - pad
+    for ti in row_tasks {
+        let row_i = task_row[ti]
+        if row_i < 0 { continue }
+        let row = row_i.to_u64()
+        let raw = one_line(model.tasks[ti].label)
+        let lab = scene.layout(raw, label_font, .None, false, m)
+        let bi = bars.len()
+        let bar = Bar { task: ti, row, label: scene.Label {}, anchor: .Middle }
+        if model.tasks[ti].start_ms is .Some(s) && model.tasks[ti].drawn_end is .Some(e) {
+            let flags = model.tasks[ti].flags
+            let x0 = x_at(s, start, stop, scale, plot_x0, plot_w)
+            let x1 = x_at(e, start, stop, scale, plot_x0, plot_w)
+            if flags.milestone {
+                let mid = x0 + (x1 - x0) / 2.0
+                let r = bar_height / 2.0
+                let cx = mid
+                let min_cx = pad + r
+                let max_cx = std.f64.max(min_cx, target - pad - r)
+                if cx < min_cx { cx = min_cx }
+                if cx > max_cx { cx = max_cx }
+                x0 = cx - r
+                x1 = cx + r
+                bar.inside = false
+            } else {
+                if x1 < x0 + 2.0 { x1 = x0 + 2.0 }
+                if x1 > target - pad { x1 = std.f64.max(x0, target - pad) }
+                if x0 < pad { x0 = pad }
+                if x1 > target - pad { x1 = target - pad }
+                bar.inside = lab.width + 2.0 * LABEL_GAP <= x1 - x0
+            }
+            bar.x0 = x0
+            bar.x1 = x1
+            bar.label_x = (x0 + x1) / 2.0
+        } else {
+            bar.fell = true
+            let room = std.f64.max(right_edge - (plot_x0 + 8.0), 8.0)
+            lab = scene.shorten(lab, room, m)
+            bar.inside = false
+            bar.anchor = .Start
+            bar.label_x = plot_x0 + 8.0
+            bar.show_label = lab.width > 0.0 && bar.label_x + lab.width <= right_edge + 0.6
+        }
+        bar.label = lab;
+        bar.label_w = bar.label.width
+        bars.push(bar)
+        row_bars[row].push(bi)
+    }
+    for r in 0..row_count { sort_bars_by_x(mut row_bars[r], bars) }
+    // Placement of labels that do not fit inside their bars.
+    for bi in 0..bars.len() {
+        let row = bars[bi].row;
+        let list = row_bars[row]
+        let pos: u64 = 0
+        for k in 0..list.len() { if list[k] == bi { pos = k } }
+        bars[bi].pos = pos
+        if bars[bi].fell { continue }
+        if bars[bi].inside {
+            bars[bi].anchor = .Middle
+            continue
+        }
+        let prev_right = if pos > 0 { bars[list[pos - 1]].x1 } else { plot_x0 }
+        let next_left = if pos + 1 < list.len() { bars[list[pos + 1]].x0 } else { right_edge }
+        let right_room = std.f64.max(next_left - bars[bi].x1 - LABEL_GAP, 0.0)
+        let left_room = std.f64.max(bars[bi].x0 - prev_right - LABEL_GAP, 0.0)
+        let use_right = right_room >= bars[bi].label_w || (right_room >= left_room && right_room > 0.0)
+        let chosen = if use_right { right_room } else { left_room }
+        if chosen < 8.0 {
+            bars[bi].show_label = false
+        } else {
+            let shrunk = scene.shorten(bars[bi].label, chosen, m);
+            bars[bi].label = shrunk;
+            bars[bi].label_w = bars[bi].label.width;
+            if bars[bi].label_w > chosen + 0.5 { bars[bi].show_label = false }
+            if use_right {
+                bars[bi].anchor = .Start
+                bars[bi].label_x = bars[bi].x1 + LABEL_GAP
+            } else {
+                bars[bi].anchor = .End
+                bars[bi].label_x = bars[bi].x0 - LABEL_GAP
+            }
+            if use_right {
+                if bars[bi].label_x + bars[bi].label_w > right_edge + 0.6 { bars[bi].show_label = false }
+            } else {
+                if bars[bi].label_x - bars[bi].label_w < pad - 0.6 { bars[bi].show_label = false }
+            }
+        }
+    }
+
+    // Vertical markers.
+    let vert_tasks: Vec<u64> = []
+    for ti in 0..model.tasks.len() {
+        if model.tasks[ti].flags.vert && model.tasks[ti].start_ms is .Some(_) {
+            vert_tasks.push(ti)
+        }
+    }
+    // Sort by start time.
+    let vi: u64 = 1
+    while vi < vert_tasks.len() {
+        let cur = vert_tasks[vi]
+        let cs = model.tasks[cur].start_ms.unwrap_or(0)
+        let vj = vi
+        while vj > 0 {
+            if model.tasks[vert_tasks[vj - 1]].start_ms.unwrap_or(0) <= cs { break }
+            vert_tasks[vj] = vert_tasks[vj - 1]
+            vj -= 1
+        }
+        vert_tasks[vj] = cur
+        vi += 1
+    }
+    let vert_line = std.f64.round(label_size * 1.5)
+    let vert_labels: Vec<VertLabel> = []
+    let vert_ends: Vec<f64> = []
+    let vert_top = plot_bottom + tick_height + 4.0
+    for ti in vert_tasks {
+        let vx = x_at(model.tasks[ti].start_ms.unwrap_or(0), start, stop, scale, plot_x0, plot_w)
+        let raw = one_line(model.tasks[ti].label)
+        let room = std.f64.max(target - 2.0 * pad, 8.0)
+        let lab = scene.shorten(scene.layout(raw, label_font, .None, false, m), room, m)
+        let w = lab.width
+        let cx = std.f64.max(pad + w / 2.0, vx)
+        let max_cx = std.f64.max(pad + w / 2.0, target - pad - w / 2.0)
+        if cx > max_cx { cx = max_cx }
+        let line: u64 = 0
+        while line < vert_ends.len() && cx - w / 2.0 < vert_ends[line] + 8.0 { line += 1 }
+        if line >= vert_ends.len() { vert_ends.push(cx + w / 2.0) }
+        else { vert_ends[line] = std.f64.max(vert_ends[line], cx + w / 2.0) }
+        vert_labels.push(VertLabel { task: ti, x: vx, cx, cy: vert_top + line.to_f64() * vert_line + vert_line / 2.0, label: lab, w })
+    }
+    let vert_extra = if vert_labels.len() > 0 { 4.0 + vert_ends.len().to_f64() * vert_line } else { 0.0 }
+
+    let width = std.f64.ceil(target)
+    let final_width = if pad_opt is .Some(w) {
+        if std.f64.is_finite(w) && w > 0.0 { std.f64.min(width, w) } else { width }
+    } else { width }
+    let height = std.f64.ceil(plot_bottom + tick_height + vert_extra + pad)
+
+    let name: Option<str> = if model.acc_title is .Some(t) {
+        .Some(scene.decode_entities(t))
+    } else if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let s = scene.Scene { kind: "gantt", width: final_width, height, title: name, descr }
+    if title_label.width > 0.0 {
+        scene.put(mut s, title_label, final_width / 2.0, pad + title_label.height / 2.0, .Middle, .Ink)
+    }
+
+    // Section bands.
+    s.open(scene.Group { role: .Plain, class: "sections" })
+    let row: u64 = 0
+    while row < row_count {
+        let sec = row_section[row].clone()
+        let end = row + 1
+        while end < row_count && row_section[end] == sec { end += 1 }
+        if names.len() > 1 || !sec.is_empty() {
+            let ci = cat.lookup(sec) ?? 0
+            let idx = ci % section_styles
+            let y = plot_top + row.to_f64() * row_height
+            let h = (end - row).to_f64() * row_height
+            let fill: scene.Paint = if idx % 2 == 0 { .Surface } else { .None }
+            s.shape(scene.Shape { geom: .Box { rect: scene.Rect { x: 0.0, y, w: final_width, h }, radius: 0.0 }, fill })
+        }
+        row = end
+    }
+    s.close()
+
+    // Excluded day shading.
+    if !model.excludes.is_empty() || !model.includes.is_empty() {
+        let day0 = floor_div(start, 86_400_000)
+        let day1 = floor_div(stop, 86_400_000)
+        if day1 - day0 <= 2196 {
+            let ex = build_excl(model)
+            let excl_set: Set<i64> = Set.new<i64>()
+            for d in ex.excluded_days { excl_set.insert(d) }
+            let incl_set: Set<i64> = Set.new<i64>()
+            for d in ex.included_days { incl_set.insert(d) }
+            s.open(scene.Group { role: .Plain, class: "excluded" })
+            let from: Option<i64> = .None
+            let to: Option<i64> = .None
+            let day = day0
+            let guard: u64 = 0
+            while day <= day1 && guard < 2300 {
+                guard += 1
+                if invalid_day(ex, excl_set, incl_set, day) {
+                    if from is .None { from = .Some(day) }
+                    to = .Some(day)
+                } else if from is .Some(f) && to is .Some(t) {
+                    let x0 = std.f64.max(plot_x0, x_at(f * 86_400_000, start, stop, scale, plot_x0, plot_w))
+                    let x1 = std.f64.min(plot_x0 + plot_w, x_at((t + 1) * 86_400_000, start, stop, scale, plot_x0, plot_w))
+                    if x1 > x0 {
+                        s.shape(scene.Shape { geom: .Box { rect: scene.Rect { x: x0, y: plot_top, w: x1 - x0, h: plot_height }, radius: 0.0 }, fill: .SurfaceAlt })
+                    }
+                    from = .None; to = .None
+                }
+                day += 1
+            }
+            if from is .Some(f) && to is .Some(t) {
+                let x0 = std.f64.max(plot_x0, x_at(f * 86_400_000, start, stop, scale, plot_x0, plot_w))
+                let x1 = std.f64.min(plot_x0 + plot_w, x_at((t + 1) * 86_400_000, start, stop, scale, plot_x0, plot_w))
+                if x1 > x0 {
+                    s.shape(scene.Shape { geom: .Box { rect: scene.Rect { x: x0, y: plot_top, w: x1 - x0, h: plot_height }, radius: 0.0 }, fill: .SurfaceAlt })
+                }
+            }
+            s.close()
+        }
+    }
+
+    // Grid lines and axis rules.
+    s.open(scene.Group { role: .Plain, class: "grid" })
+    for tk in ticks {
+        s.shape(scene.Shape {
+            geom: .Path { segs: [.Move { x: tk.x, y: plot_top - grid_lead }, .Line { x: tk.x, y: plot_bottom }] },
+            stroke: .Border, width: 1.0, dash: .Dotted,
+        })
+    }
+    s.shape(scene.Shape {
+        geom: .Path { segs: [.Move { x: plot_x0, y: plot_bottom }, .Line { x: plot_x0 + plot_w, y: plot_bottom }] },
+        stroke: .Border, width: 1.0,
+    })
+    if top_axis {
+        s.shape(scene.Shape {
+            geom: .Path { segs: [.Move { x: plot_x0, y: plot_top - grid_lead }, .Line { x: plot_x0 + plot_w, y: plot_top - grid_lead }] },
+            stroke: .Border, width: 1.0,
+        })
+    }
+    s.close()
+
+    if options.today is .Some(day) && model.today_marker.trim() != "off" && day.to_i64() * 86_400_000 >= start && day.to_i64() * 86_400_000 <= stop && stop > start {
+        let now = day.to_i64() * 86_400_000
+        let x = x_at(now, start, stop, scale, plot_x0, plot_w)
+        let top = plot_top - grid_lead
+        s.open(scene.Group { class: "today" })
+        s.shape(scene.Shape { geom: .Path { segs: [.Move { x, y: top }, .Line { x, y: plot_bottom }] }, stroke: .Critical, width: 2.0 })
+        s.shape(scene.Shape { geom: .Path { segs: [.Move { x: x - 4.0, y: top - 5.0 }, .Line { x: x + 4.0, y: top - 5.0 }, .Line { x, y: top + 1.0 }, .Close] }, fill: .Critical })
+        s.close()
+    }
+
+    // Vertical markers.
+    for vl in vert_labels {
+        let ti = vl.task
+        let vx = x_at(model.tasks[ti].start_ms.unwrap_or(0), start, stop, scale, plot_x0, plot_w)
+        s.open(scene.Group { role: .Plain, class: "vert", id: model.tasks[ti].id.clone() })
+        s.shape(scene.Shape {
+            geom: .Path { segs: [.Move { x: vx, y: plot_top - grid_lead }, .Line { x: vx, y: plot_bottom }] },
+            stroke: .Line, width: 1.5, dash: .Dashed,
+        })
+        s.close()
+    }
+    for vl in vert_labels {
+        let b = label_bounds(vl.label, vl.cx, vl.cy, .Middle, m)
+        s.open(scene.Group { role: .Label, class: "vert-label", id: model.tasks[vl.task].id.clone(), bounds: .Some(b) })
+        scene.put(mut s, vl.label, vl.cx, vl.cy, .Middle, .Ink)
+        s.close()
+    }
+
+    // Task bars, markers and labels.
+    for bi in 0..bars.len() {
+        let bar = bars[bi]
+        let ti = bar.task
+        let task = model.tasks[ti]
+        let flags = task.flags
+        let cy = plot_top + bar.row.to_f64() * row_height + row_height / 2.0
+        let href: Option<str> = if task.clickable || model.links.lookup(task.id) is .Some(_) {
+            model.links.lookup(task.id)
+        } else { .None }
+        s.open(scene.Group { role: .Plain, class: "task", id: task.id.clone(), href })
+        if bar.fell {
+            if bar.show_label && bar.label.width > 0.0 {
+                let b = label_bounds(bar.label, bar.label_x, cy, bar.anchor, m)
+                s.open(scene.Group { role: .Label, class: "task-label", bounds: .Some(b) })
+                scene.put(mut s, bar.label, bar.label_x, cy, bar.anchor, .Muted)
+                s.close()
+            }
+        } else {
+            let is_done = flags.done
+            let is_active = flags.active
+            let is_crit = flags.crit
+            let base_color: scene.Paint = if is_crit { .Critical } else { .Accent }
+            let fill: scene.Paint = if is_done {
+                .SurfaceAlt
+            } else if is_active {
+                if is_crit { .Fixed(0xe4575640) } else { .Fixed(0x5b7bd540) }
+            } else { base_color }
+            let stroke: scene.Paint = if is_done {
+                if is_crit { .Critical } else { .Border }
+            } else { base_color }
+            let bounds = scene.Rect { x: bar.x0, y: cy - bar_height / 2.0, w: bar.x1 - bar.x0, h: bar_height }
+            s.open(scene.Group { role: .Node, class: "task-bar", id: task.id.clone(), bounds: .Some(bounds) })
+            if flags.milestone {
+                let cx = (bar.x0 + bar.x1) / 2.0
+                let r = bar_height / 2.0
+                s.shape(scene.Shape {
+                    geom: .Path { segs: [
+                        .Move { x: cx, y: cy - r }, .Line { x: cx + r, y: cy },
+                        .Line { x: cx, y: cy + r }, .Line { x: cx - r, y: cy }, .Close,
+                    ] },
+                    fill, stroke, width: 1.0,
+                })
+            } else {
+                s.shape(scene.Shape {
+                    geom: .Box { rect: bounds, radius: 4.0 }, fill, stroke, width: 1.0,
+                })
+            }
+            if bar.inside && bar.show_label {
+                scene.put(mut s, bar.label, bar.label_x, cy, .Middle, label_paint(true, is_done, is_active))
+            }
+            s.close()
+            if !bar.inside && bar.show_label {
+                let b = label_bounds(bar.label, bar.label_x, cy, bar.anchor, m)
+                s.open(scene.Group { role: .Label, class: "task-label", bounds: .Some(b) })
+                scene.put(mut s, bar.label, bar.label_x, cy, bar.anchor, label_paint(false, is_done, is_active))
+                s.close()
+            }
+        }
+        s.close()
+    }
+
+    // Section labels on top of bands.
+    let r2: u64 = 0
+    while r2 < row_count {
+        let sec = row_section[r2].clone()
+        let end = r2 + 1
+        while end < row_count && row_section[end] == sec { end += 1 }
+        let y = plot_top + r2.to_f64() * row_height
+        let h = (end - r2).to_f64() * row_height
+        let ci = cat.lookup(sec) ?? 0
+        if ci < section_labels.len() && section_labels[ci].width > 0.0 {
+            s.open(scene.Group { role: .Cluster, class: "section", id: sec.clone(), bounds: .Some(scene.Rect { x: 0.0, y, w: final_width, h }) })
+            scene.put(mut s, section_labels[ci], pad + 8.0 + section_labels[ci].width / 2.0, y + h / 2.0, .Middle, .Ink)
+            s.close()
+        } else if names.len() > 1 || !sec.is_empty() {
+            s.open(scene.Group { role: .Cluster, class: "section", id: sec.clone(), bounds: .Some(scene.Rect { x: 0.0, y, w: final_width, h }) })
+            s.close()
+        }
+        r2 = end
+    }
+
+    // Axis labels.
+    s.open(scene.Group { role: .Plain, class: "axis" })
+    let bottom_y = plot_bottom + tick_height / 2.0 + 2.0;
+    let top_y = plot_top - grid_lead - tick_height / 2.0 - 2.0;
+    for tk in ticks {
+        s.text(scene.Text {
+            text: tk.label.clone(), x: tk.x, y: bottom_y + tick_size * 0.35,
+            width: tk.width, font: tick_font, anchor: .Middle, paint: .Muted,
+        })
+        if top_axis {
+            s.text(scene.Text {
+                text: tk.label.clone(), x: tk.x, y: top_y + tick_size * 0.35,
+                width: tk.width, font: tick_font, anchor: .Middle, paint: .Muted,
+            })
+        }
+    }
+    s.close()
+    s
+}

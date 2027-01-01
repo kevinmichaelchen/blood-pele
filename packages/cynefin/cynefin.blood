@@ -1,0 +1,1005 @@
+/// Cynefin framework diagrams: five domains, items, boundaries and transitions.
+namespace cynefin
+
+pub struct Transition {
+    pub from: u32
+    pub to: u32
+    pub label: Option<str> = .None
+}
+
+pub struct Model {
+    pub title: Option<str> = .None
+    pub acc_title: Option<str> = .None
+    pub acc_descr: Option<str> = .None
+    /// Item labels for complex, complicated, clear, chaotic, confusion, in that order.
+    pub items: Vec<Vec<str>> = []
+    pub transitions: Vec<Transition> = []
+}
+
+pub fn domain_id(name: str) -> Option<u32> {
+    match name {
+        "complex" => .Some(0),
+        "complicated" => .Some(1),
+        "clear" => .Some(2),
+        "chaotic" => .Some(3),
+        "confusion" => .Some(4),
+        _ => .None,
+    }
+}
+
+pub fn domain_name(id: u32) -> str {
+    match id {
+        0 => "complex",
+        1 => "complicated",
+        2 => "clear",
+        3 => "chaotic",
+        _ => "confusion",
+    }
+}
+
+priv fn domain_at(text: str) -> Option<(u32, u64)> {
+    // Longest first so `complicated` is not read as a prefix of something else.
+    for name in ["complicated", "confusion", "complex", "chaotic", "clear"] {
+        if text.starts_with(name) {
+            let len = name.len()
+            if len == text.len() || is_sep(text.byte(len)) || text[len..text.len()].starts_with("-->") {
+                return .Some((domain_id(name) ?? 0, len))
+            }
+        }
+    }
+    .None
+}
+
+priv fn strip_comment(raw: str) -> str {
+    let n = raw.len()
+    let at: u64 = 0
+    while at < n {
+        let b = raw.byte(at)
+        if b == 34 || b == 39 {
+            let q = b
+            at += 1
+            while at < n && raw.byte(at) != q {
+                if raw.byte(at) == 92 && at + 1 < n { at += 2 } else { at += 1 }
+            }
+            if at < n { at += 1 }
+            continue
+        }
+        if b == 37 && at + 1 < n && raw.byte(at + 1) == 37 { return raw[0..at].trim_end().clone() }
+        at += 1
+    }
+    raw.clone()
+}
+
+priv fn is_sep(b: u8) -> bool { b == 32 || b == 9 }
+
+priv fn after(line: str, word: str) -> Option<str> {
+    if !line.starts_with(word) { return .None }
+    let rest = line[word.len()..line.len()].clone()
+    if rest.is_empty() || rest.starts_with(" ") || rest.starts_with("\t") { .Some(rest.trim().clone()) } else { .None }
+}
+
+priv fn collapse_spaces(raw: str) -> str {
+    let out = ""
+    let space = false
+    let at: u64 = 0
+    let n = raw.len()
+    while at < n {
+        let d = std.text.decode_char(raw, at)
+        if d.len == 0 { break }
+        let c = d.c
+        if c == 32 || c == 9 {
+            if space { at += d.len; continue }
+            space = true
+            if out.len() > 0 { std.text.push_scalar(mut out, 32) }
+        } else {
+            space = false
+            std.text.push_scalar(mut out, c)
+        }
+        at += d.len
+    }
+    out.trim().clone()
+}
+
+priv fn unescape_body(text: str) -> str {
+    if !text.contains("\\") { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    let n = text.len()
+    while at < n {
+        let d = std.text.decode_char(text, at)
+        if d.len == 0 { break }
+        if d.c == 92 && at + d.len < n {
+            let at2 = at + d.len
+            let e = std.text.decode_char(text, at2)
+            if e.len == 0 { break }
+            let mapped: u32 = match e.c {
+                98 => 8, 102 => 12, 110 => 10, 114 => 13, 116 => 9, 118 => 11, 48 => 0,
+                _ => e.c,
+            }
+            std.text.push_scalar(mut out, mapped)
+            at = at2 + e.len
+            continue
+        }
+        std.text.push_scalar(mut out, d.c)
+        at += d.len
+    }
+    out
+}
+
+priv fn unquote(raw: str) -> str {
+    let t = raw.trim().clone()
+    if t.len() >= 2 {
+        let a = t.byte(0)
+        let b = t.byte(t.len() - 1)
+        if (a == 34 && b == 34) || (a == 39 && b == 39) {
+            return unescape_body(t[1..t.len() - 1].clone())
+        }
+    }
+    t
+}
+
+/// Reads one quoted string at `at`, returning its value and the byte after its closing quote.
+priv fn read_quoted(text: str, at: u64, line: u64) -> (str, u64) fails { scene.Error } {
+    let n = text.len()
+    if at >= n { fail .Syntax { line, message: "Expected a quoted string." } }
+    let q = text.byte(at)
+    if q != 34 && q != 39 { fail .Syntax { line, message: "Expected a quoted string." } }
+    let i = at + 1
+    while i < n {
+        let b = text.byte(i)
+        if b == 92 && i + 1 < n { i += 2; continue }
+        if b == q { return (unescape_body(text[at + 1..i].clone()), i + 1) }
+        i += 1
+    }
+    fail .Syntax { line, message: "The quoted string has no closing quote." }
+}
+
+priv fn normalize_descr(raw: str) -> str {
+    let out = ""
+    for line in raw.split("\n") {
+        let t = line.trim().clone()
+        let clean = collapse_spaces(t)
+        if out.len() > 0 {
+            if clean.len() > 0 || !out.ends_with("\n") { out.push("\n") }
+        }
+        out.push(clean)
+    }
+    out
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let head = src.lines[0]
+    if src.header != "cynefin-beta" {
+        fail .Syntax { line: head.at, message: "Expected cynefin-beta on the first line." }
+    }
+    let rest_head = head.text["cynefin-beta".len()..head.text.len()].trim().clone()
+    if !rest_head.is_empty() && rest_head != ":" {
+        fail .Syntax { line: head.at, message: "Unexpected text after cynefin-beta." }
+    }
+    let items: Vec<Vec<str>> = Vec.filled(5, [])
+    let m = Model { title: src.title.clone(), items: std.mem.take(mut items) }
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        let at = line.at
+        i += 1
+        let text = strip_comment(line.text)
+        if text.is_empty() || text == ":" { continue }
+        if after(text, "title") is .Some(t) {
+            m.title = .Some(collapse_spaces(t))
+            continue
+        }
+        if text.starts_with("accTitle") {
+            let rest = text[8..text.len()].trim_start().clone()
+            if !rest.starts_with(":") { fail .Syntax { line: at, message: "Expected a colon after accTitle." } }
+            m.acc_title = .Some(collapse_spaces(rest[1..rest.len()].clone()))
+            continue
+        }
+        if text.starts_with("accDescr") {
+            let rest = text[8..text.len()].trim_start().clone()
+            if rest.starts_with(":") {
+                m.acc_descr = .Some(collapse_spaces(rest[1..rest.len()].clone()))
+                continue
+            }
+            if rest.starts_with("{") {
+                let body = rest[1..rest.len()].clone()
+                let close = body.find("}") catch { NotFound => std.u64.MAX }
+                if close != std.u64.MAX {
+                    let tail = body[close + 1..body.len()].trim().clone()
+                    if !tail.is_empty() { fail .Syntax { line: at, message: "Unexpected text after accDescr." } }
+                    m.acc_descr = .Some(normalize_descr(body[0..close].clone()))
+                    continue
+                }
+                let parts: Vec<str> = []
+                if !body.trim().is_empty() { parts.push(body.clone()) }
+                let closed = false
+                while i < src.lines.len() {
+                    let l = src.lines[i]
+                    i += 1
+                    let end = l.text.find("}") catch { NotFound => std.u64.MAX }
+                    if end != std.u64.MAX {
+                        let before = l.text[0..end].trim_end().clone()
+                        if !before.is_empty() || parts.is_empty() { parts.push(before) }
+                        let tail = l.text[end + 1..l.text.len()].trim().clone()
+                        if !tail.is_empty() { fail .Syntax { line: at, message: "Unexpected text after accDescr." } }
+                        closed = true
+                        break
+                    }
+                    parts.push(l.text.clone())
+                }
+                if !closed { fail .Syntax { line: at, message: "accDescr has no closing brace." } }
+                m.acc_descr = .Some(normalize_descr(std.text.join(parts, "\n")))
+                continue
+            }
+            fail .Syntax { line: at, message: "Expected a colon or a brace block after accDescr." }
+        }
+        if domain_at(text) is .Some(found) {
+            let from_id = found.0
+            let rest = text[found.1..text.len()].trim().clone()
+            if rest.starts_with("-->") {
+                let after_arrow = rest[3..rest.len()].trim().clone()
+                let target = match domain_at(after_arrow) {
+                    .Some(v) => v,
+                    .None => fail .Syntax { line: at, message: "Expected a domain name after -->." },
+                }
+                let tail = after_arrow[target.1..after_arrow.len()].trim().clone()
+                let to_id = target.0
+                let label: Option<str> = .None
+                if !tail.is_empty() {
+                    if !tail.starts_with(":") { fail .Syntax { line: at, message: "Unexpected text after the transition target." } }
+                    let quoted = tail[1..tail.len()].trim().clone()
+                    let (value, end) = read_quoted(quoted, 0, at)?
+                    if !quoted[end..quoted.len()].trim().is_empty() {
+                        fail .Syntax { line: at, message: "Unexpected text after the transition label." }
+                    }
+                    label = .Some(value)
+                }
+                if from_id != to_id {
+                    m.transitions.push(Transition { from: from_id, to: to_id, label })
+                }
+                if m.transitions.len() > options.max_nodes { fail .Limit { what: "transitions", max: options.max_nodes } }
+                continue
+            }
+            // A domain block. A quoted item may share the header line; more follow.
+            let block: Vec<str> = []
+            if !rest.is_empty() {
+                let (value, end) = read_quoted(rest, 0, at)?
+                if !rest[end..rest.len()].trim().is_empty() {
+                    fail .Syntax { line: at, message: "Unexpected text after a domain." }
+                }
+                block.push(value)
+            }
+            while i < src.lines.len() {
+                let next = src.lines[i]
+                let nt = strip_comment(next.text)
+                if nt.is_empty() { i += 1; continue }
+                let b = nt.byte(0)
+                if b != 34 && b != 39 { break }
+                let (value, end) = read_quoted(nt, 0, next.at)?
+                if !nt[end..nt.len()].trim().is_empty() {
+                    fail .Syntax { line: next.at, message: "Unexpected text after an item." }
+                }
+                block.push(value)
+                i += 1
+                if block.len() > options.max_nodes { fail .Limit { what: "items", max: options.max_nodes } }
+            }
+            m.items[from_id.to_u64()] = std.mem.take(mut block)
+            continue
+        }
+        fail .Syntax { line: at, message: "Expected a domain, a transition, a title, or accessibility text." }
+    }
+    m
+}
+
+priv fn hex_seed(seed: f64) -> u32 {
+    let mod = seed - std.f64.floor(seed / 4294967296.0) * 4294967296.0
+    let v = std.f64.clamp(mod, 0.0, 4294967295.0).to_u64()
+    v.to_u32()
+}
+
+/// The default seed is hashString("pele"), matching Pele's default id prefix.
+priv fn default_seed() -> u32 { 3437102u32 }
+
+/// Standard configured seed, or hashString(idPrefix) when it is zero or absent.
+pub fn resolve_seed(configured: Option<f64>) -> u32 {
+    if configured is .Some(v) && std.f64.is_finite(v) && v != 0.0 && std.f64.abs(v) <= 1e15 { return hex_seed(v) }
+    default_seed()
+}
+
+/// One step of mulberry32 over unsigned 32-bit state.
+priv fn step(t: u64) -> f64 {
+    let mask = 4294967295u64
+    let x1 = t ^ (t >> 15)
+    let x2 = ((x1 * (t | 1u64)) & mask)
+    let y = x2 ^ ((x2 + (((x2 ^ (x2 >> 7)) * (x2 | 61u64)) & mask)) & mask)
+    ((y ^ (y >> 14)) & mask).to_f64() / 4294967296.0
+}
+
+priv fn seeded_random(seed: u64) -> f64 {
+    let t = (seed + 1831565813u64) & 4294967295u64
+    step(t)
+}
+
+/// Hash of the default id prefix, matching JavaScript's int32 hashString.
+priv fn hash_string(text: str) -> u32 {
+    let h: i64 = 0
+    let at: u64 = 0
+    let n = text.len()
+    while at < n {
+        let d = std.text.decode_char(text, at)
+        if d.len == 0 { break }
+        h = (h * 31 + d.c.to_i64()) & 0xffffffff
+        at += d.len
+    }
+    h.to_u32()
+}
+
+@derive(Copy)
+struct Wave {
+    segments: u64,
+    vertical: bool,
+    point_step: u64,
+    control_step: u64,
+    control_shift: u64,
+    pin_start: bool,
+    pin_end: bool,
+}
+
+@derive(Copy)
+struct Pt { x: f64, y: f64 }
+
+struct Curve {
+    start: Pt,
+    segs: Vec<Vec<Pt>>,
+}
+
+priv fn wave(from: f64, to: f64, center: f64, seed: u64, amplitude: f64, o: Wave) -> Curve {
+    let step = (to - from) / o.segments.to_f64()
+    let along: Vec<f64> = []
+    let across: Vec<f64> = []
+    for i in 0..=o.segments {
+        let pinned = (i == 0 && o.pin_start) || (i == o.segments && o.pin_end)
+        along.push(from + i.to_f64() * step)
+        let value = if pinned { center } else { center + seeded_random(seed + i * o.point_step) * amplitude * 2.0 - amplitude }
+        across.push(value)
+    }
+    let start = if o.vertical { Pt { x: across[0], y: along[0] } } else { Pt { x: along[0], y: across[0] } }
+    let segs: Vec<Vec<Pt>> = []
+    for i in 0..o.segments {
+        let mid = (along[i] + along[i + 1]) / 2.0
+        let sign = if i % 2 == 0 { 1.0 } else { -1.0 }
+        let offset = amplitude * 1.5 * sign * seeded_random(seed + i * o.control_step + o.control_shift)
+        let c1: Pt = if o.vertical { Pt { x: across[i] + offset, y: mid } } else { Pt { x: mid, y: across[i] + offset } }
+        let c2: Pt = if o.vertical { Pt { x: across[i + 1] - offset, y: mid } } else { Pt { x: mid, y: across[i + 1] - offset } }
+        let end: Pt = if o.vertical { Pt { x: across[i + 1], y: along[i + 1] } } else { Pt { x: along[i + 1], y: across[i + 1] } }
+        let mut_one: Vec<Pt> = []
+        mut_one.push(c1)
+        mut_one.push(c2)
+        mut_one.push(end)
+        segs.push(mut_one)
+    }
+    Curve { start, segs }
+}
+
+priv fn curve_end(c: Curve) -> Pt {
+    if c.segs.is_empty() { return c.start }
+    let last = c.segs[c.segs.len() - 1]
+    last[2]
+}
+
+/// Appends the curve's cubics, read forwards from its start.
+priv fn append_forward(mut segs: Vec<scene.Seg>, c: Curve) {
+    for part in c.segs {
+        segs.push(.Cubic { ax: part[0].x, ay: part[0].y, bx: part[1].x, by: part[1].y, x: part[2].x, y: part[2].y })
+    }
+}
+
+/// Appends the curve's cubics backwards from its end to its start.
+priv fn append_backward(mut segs: Vec<scene.Seg>, c: Curve) {
+    let n = c.segs.len()
+    let k: u64 = 0
+    while k < n {
+        let i = n - 1 - k
+        let part = c.segs[i]
+        let prev: Pt = if i == 0 { c.start } else { c.segs[i - 1][2] }
+        segs.push(.Cubic { ax: part[1].x, ay: part[1].y, bx: part[0].x, by: part[0].y, x: prev.x, y: prev.y })
+        k += 1
+    }
+}
+
+priv fn curve_only(c: Curve) -> Vec<scene.Seg> {
+    let segs: Vec<scene.Seg> = []
+    segs.push(.Move { x: c.start.x, y: c.start.y })
+    append_forward(mut segs, c)
+    segs
+}
+
+priv fn cliff(cx: f64, top: f64, bottom: f64, amplitude: f64) -> Curve {
+    let h = bottom - top
+    let a = amplitude
+    let p1 = Pt { x: cx + a, y: top + h * 0.2 }
+    let p2 = Pt { x: cx - a * 1.5, y: top + h * 0.55 }
+    let p3 = Pt { x: cx + a * 0.5, y: top + h * 0.75 }
+    let p4 = Pt { x: cx - a, y: top + h * 0.85 }
+    let p5 = Pt { x: cx + a * 0.3, y: top + h * 0.95 }
+    let p6 = Pt { x: cx, y: bottom }
+    let s1: Vec<Pt> = []
+    s1.push(p1); s1.push(p2); s1.push(p3)
+    let s2: Vec<Pt> = []
+    s2.push(p4); s2.push(p5); s2.push(p6)
+    let segs: Vec<Vec<Pt>> = []
+    segs.push(s1); segs.push(s2)
+    Curve { start: Pt { x: cx, y: top }, segs }
+}
+
+struct Badge {
+    text: str,
+    label: scene.Label,
+    w: f64,
+    h: f64,
+    overflow: bool,
+}
+
+struct Block {
+    name: str,
+    title: scene.Label,
+    subtitles: Vec<scene.Label>,
+    badges: Vec<Badge>,
+    w: f64,
+    h: f64,
+    cx: f64,
+    cy: f64,
+}
+
+priv fn conf_num(src: scene.Source, key: str, fallback: f64, lo: f64, hi: f64) -> f64 {
+    if src.number(key) is .Some(v) && v >= lo && v <= hi { return v }
+    fallback
+}
+
+priv fn line_h(font: scene.Font) -> f64 { font.line_height() }
+
+priv fn make_block<M: scene.Measure>(name: str, title_text: str, subtitles_text: Vec<str>, items: Vec<str>, show_desc: bool, size: f64, small: f64, item_size: f64, m: M) -> Block {
+    let title_font = scene.Font { size, bold: true }
+    let sub_font = scene.Font { size: small, italic: true }
+    let item_font = scene.Font { size: item_size }
+    let title = scene.layout(title_text, title_font, .None, false, m)
+    let subtitles: Vec<scene.Label> = []
+    if show_desc {
+        for text in subtitles_text {
+            if !text.is_empty() { subtitles.push(scene.layout(text, sub_font, .None, false, m)) }
+        }
+    }
+    let line = std.f64.round(item_size * 1.5)
+    let badges: Vec<Badge> = []
+    let shown = if name == "confusion" && items.len() > 3 { 3u64 } else { items.len() }
+    let i: u64 = 0
+    while i < shown {
+        let text = items[i].clone()
+        let label = scene.layout(text, item_font, .Some(200.0), false, m)
+        let w = label.width + 20.0
+        let h = std.f64.max(label.height, line) + 8.0
+        badges.push(Badge { text, label, w, h, overflow: false })
+        i += 1
+    }
+    if shown < items.len() {
+        let text = "+${items.len() - shown} more"
+        let label = scene.layout(text, item_font, .Some(200.0), false, m)
+        let w = label.width + 20.0
+        let h = std.f64.max(label.height, line) + 8.0
+        badges.push(Badge { text, label, w, h, overflow: true })
+    }
+    let w = title.width
+    let h = title.height
+    for s in subtitles {
+        let ww = if s.width > w { s.width } else { w }
+        w = ww
+        h += s.height
+    }
+    if badges.len() > 0 { h += 10.0 - 6.0 }
+    for b in badges {
+        if b.w > w { w = b.w }
+        h += 6.0 + b.h
+    }
+    Block { name: name.clone(), title, subtitles, badges, w, h, cx: 0.0, cy: 0.0 }
+}
+
+@derive(Copy)
+struct QuadGeom {
+    fx: f64,
+    fy: f64,
+    px: f64,
+    py: f64,
+    tx: f64,
+    ty: f64,
+}
+
+priv fn geom_point(g: QuadGeom, t: f64) -> (f64, f64) {
+    let u = 1.0 - t
+    (u * u * g.fx + 2.0 * u * t * g.px + t * t * g.tx, u * u * g.fy + 2.0 * u * t * g.py + t * t * g.ty)
+}
+
+priv fn block_inside(b: Block, x: f64, y: f64, cx: f64, cy: f64, rx: f64, ry: f64) -> bool {
+    if b.name == "confusion" {
+        let ex = (x - cx) / (rx + 4.0)
+        let ey = (y - cy) / (ry + 4.0)
+        return ex * ex + ey * ey <= 1.0
+    }
+    std.f64.abs(x - b.cx) <= b.w / 2.0 + 8.0 && std.f64.abs(y - b.cy) <= b.h / 2.0 + 8.0
+}
+
+priv fn edge_crossing(b: Block, lo0: f64, hi0: f64, leaving: bool, g: QuadGeom, cx: f64, cy: f64, rx: f64, ry: f64) -> f64 {
+    let lo = lo0
+    let hi = hi0
+    for _ in 0..16 {
+        let mid = (lo + hi) / 2.0
+        let p = geom_point(g, mid)
+        if block_inside(b, p.0, p.1, cx, cy, rx, ry) == leaving { lo = mid } else { hi = mid }
+    }
+    (lo + hi) / 2.0
+}
+
+struct EdgePathGeom {
+    ok: bool,
+    sx: f64,
+    sy: f64,
+    tipx: f64,
+    tipy: f64,
+    qx: f64,
+    qy: f64,
+    ex: f64,
+    ey: f64,
+    ux: f64,
+    uy: f64,
+}
+
+priv fn edge_path_geom(from: Block, to: Block, cx: f64, cy: f64, rx: f64, ry: f64, nx: f64, ny: f64, bow: f64) -> EdgePathGeom {
+    let mx = (from.cx + to.cx) / 2.0
+    let my = (from.cy + to.cy) / 2.0
+    let px = mx + nx * bow
+    let py = my + ny * bow
+    let g = QuadGeom { fx: from.cx, fy: from.cy, px, py, tx: to.cx, ty: to.cy }
+    let mut_i = 1u64
+    while mut_i <= 48u64 {
+        let p = geom_point(g, mut_i.to_f64() / 48.0)
+        if !block_inside(from, p.0, p.1, cx, cy, rx, ry) { break }
+        mut_i += 1
+    }
+    if mut_i > 48u64 {
+        return EdgePathGeom { ok: false, sx: 0.0, sy: 0.0, tipx: 0.0, tipy: 0.0, qx: 0.0, qy: 0.0, ex: 0.0, ey: 0.0, ux: 0.0, uy: 0.0 }
+    }
+    let t0 = edge_crossing(from, (mut_i - 1).to_f64() / 48.0, mut_i.to_f64() / 48.0, true, g, cx, cy, rx, ry)
+    while mut_i <= 48u64 {
+        let p = geom_point(g, mut_i.to_f64() / 48.0)
+        if block_inside(to, p.0, p.1, cx, cy, rx, ry) { break }
+        mut_i += 1
+    }
+    let t1 = if mut_i > 48u64 { 1.0 } else { edge_crossing(to, (mut_i - 1).to_f64() / 48.0, mut_i.to_f64() / 48.0, false, g, cx, cy, rx, ry) }
+    let sp = geom_point(g, t0)
+    let ep = geom_point(g, t1)
+    let qx = (1.0 - t0) * (1.0 - t1) * from.cx + ((1.0 - t0) * t1 + t0 * (1.0 - t1)) * px + t0 * t1 * to.cx
+    let qy = (1.0 - t0) * (1.0 - t1) * from.cy + ((1.0 - t0) * t1 + t0 * (1.0 - t1)) * py + t0 * t1 * to.cy
+    let el0 = std.f64.hypot(ep.0 - qx, ep.1 - qy)
+    let el = if el0 > 0.0 { el0 } else { 1.0 }
+    let ux = (ep.0 - qx) / el
+    let uy = (ep.1 - qy) / el
+    EdgePathGeom {
+        ok: true, sx: sp.0, sy: sp.1, tipx: ep.0, tipy: ep.1,
+        qx, qy, ex: ep.0 - ux * 7.0, ey: ep.1 - uy * 7.0, ux, uy,
+    }
+}
+
+priv fn seg_crosses_badge(ax: f64, ay: f64, bx: f64, by: f64, r: scene.Rect) -> bool {
+    if r.w <= 0.0 || r.h <= 0.0 { return false }
+    let lo = 0.0
+    let hi = 1.0
+    let dx = bx - ax
+    if std.f64.abs(dx) < 0.000001 {
+        if ax <= r.x || ax >= r.right() { return false }
+    } else {
+        let t1 = (r.x - ax) / dx
+        let t2 = (r.right() - ax) / dx
+        let a = std.f64.min(t1, t2)
+        let b = std.f64.max(t1, t2)
+        if a > lo { lo = a }
+        if b < hi { hi = b }
+    }
+    let dy = by - ay
+    if std.f64.abs(dy) < 0.000001 {
+        if ay <= r.y || ay >= r.bottom() { return false }
+    } else {
+        let t1 = (r.y - ay) / dy
+        let t2 = (r.bottom() - ay) / dy
+        let a = std.f64.min(t1, t2)
+        let b = std.f64.max(t1, t2)
+        if a > lo { lo = a }
+        if b < hi { hi = b }
+    }
+    lo < hi
+}
+
+priv fn edge_hits_badge(geom: EdgePathGeom, rects: Vec<scene.Rect>) -> bool {
+    let prev = (geom.sx, geom.sy)
+    for step in 1..=16u64 {
+        let t = step.to_f64() / 16.0
+        let u = 1.0 - t
+        let cur = (
+            u * u * geom.sx + 2.0 * u * t * geom.qx + t * t * geom.ex,
+            u * u * geom.sy + 2.0 * u * t * geom.qy + t * t * geom.ey,
+        )
+        for r in rects {
+            let body = scene.Rect { x: r.x + 1.0, y: r.y + 1.0, w: r.w - 2.0, h: r.h - 2.0 }
+            if seg_crosses_badge(prev.0, prev.1, cur.0, cur.1, body) { return true }
+        }
+        prev = cur
+    }
+    false
+}
+
+priv fn put_label_group(mut s: scene.Scene, l: scene.Label, cx: f64, cy: f64, anchor: scene.Anchor, class: str, id: str) {
+    let x0 = match anchor {
+        .Start => cx,
+        .Middle => cx - l.width / 2.0,
+        .End => cx - l.width,
+    }
+    let r = scene.Rect { x: x0 - 1.0, y: cy - l.height / 2.0 - 1.0, w: l.width + 2.0, h: l.height + 2.0 }
+    s.open(scene.Group { role: .Label, class: class.clone(), id: id.clone(), bounds: .Some(r) })
+    scene.put(mut s, l, cx, cy, anchor, if class == "cynefin-subtitle" { .Muted } else { .Ink })
+    s.close()
+}
+
+priv fn arrow_segs(tip_x: f64, tip_y: f64, dx: f64, dy: f64) -> Vec<scene.Seg> {
+    let len = std.f64.hypot(dx, dy)
+    let ux = if len > 0.000001 { dx / len } else { 1.0 }
+    let uy = if len > 0.000001 { dy / len } else { 0.0 }
+    let nx = -uy
+    let ny = ux
+    let bx = tip_x - ux * 8.0
+    let by = tip_y - uy * 8.0
+    let half = 8.0 * 0.42
+    let segs: Vec<scene.Seg> = []
+    segs.push(.Move { x: tip_x, y: tip_y })
+    segs.push(.Line { x: bx + nx * half, y: by + ny * half })
+    segs.push(.Line { x: bx - nx * half, y: by - ny * half })
+    segs.push(.Close)
+    segs
+}
+
+/// One number for a pair of domains, whichever way round.
+priv fn pair_slot(a: u32, b: u32) -> u64 {
+    if a < b { (a * 5 + b).to_u64() } else { (b * 5 + a).to_u64() }
+}
+
+priv fn scale_font(f: scene.Font, k: f64) -> scene.Font {
+    scene.Font { size: f.size * k, bold: f.bold, italic: f.italic, mono: f.mono }
+}
+
+priv fn scale_seg(s: scene.Seg, k: f64) -> scene.Seg {
+    match s {
+        .Move { x, y } => .Move { x: x * k, y: y * k },
+        .Line { x, y } => .Line { x: x * k, y: y * k },
+        .Quad { cx, cy, x, y } => .Quad { cx: cx * k, cy: cy * k, x: x * k, y: y * k },
+        .Cubic { ax, ay, bx, by, x, y } => .Cubic { ax: ax * k, ay: ay * k, bx: bx * k, by: by * k, x: x * k, y: y * k },
+        .Arc { rx, ry, large, sweep, x, y } => .Arc { rx: rx * k, ry: ry * k, large, sweep, x: x * k, y: y * k },
+        .Close => .Close,
+    }
+}
+
+priv fn scale_scene(s: scene.Scene, k: f64) -> scene.Scene {
+    let out = scene.Scene { kind: s.kind.clone(), width: s.width * k, height: s.height * k, title: s.title.clone(), descr: s.descr.clone() }
+    for item in s.items {
+        match item {
+            .Open(g) => {
+                let b: Option<scene.Rect> = match g.bounds {
+                    .Some(r) => .Some(scene.Rect { x: r.x * k, y: r.y * k, w: r.w * k, h: r.h * k }),
+                    .None => .None,
+                }
+                out.open(scene.Group { role: g.role, class: g.class.clone(), id: g.id.clone(), bounds: b, from: g.from.clone(), to: g.to.clone(), href: g.href.clone() })
+            }
+            .Close => out.close(),
+            .Shape(sh) => {
+                let geom: scene.Geom = match sh.geom {
+                    .Box { rect, radius } => .Box { rect: scene.Rect { x: rect.x * k, y: rect.y * k, w: rect.w * k, h: rect.h * k }, radius: radius * k },
+                    .Ellipse { cx, cy, rx, ry } => .Ellipse { cx: cx * k, cy: cy * k, rx: rx * k, ry: ry * k },
+                    .Path { segs } => {
+                        let scaled: Vec<scene.Seg> = []
+                        for seg in segs { scaled.push(scale_seg(seg, k)) }
+                        .Path { segs: scaled }
+                    }
+                }
+                out.shape(scene.Shape { geom, fill: sh.fill, stroke: sh.stroke, width: sh.width * k, dash: sh.dash })
+            }
+            .Text(t) => {
+                let runs: Vec<scene.TextRun> = []
+                for r in t.runs {
+                    runs.push(scene.TextRun { text: r.text.clone(), font: scale_font(r.font, k), underline: r.underline, strike: r.strike, shift: r.shift })
+                }
+                out.text(scene.Text {
+                    text: t.text.clone(), x: t.x * k, y: t.y * k, width: t.width * k, font: scale_font(t.font, k),
+                    anchor: t.anchor, paint: t.paint, runs, turn: t.turn,
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let size = options.font_size
+    let small = std.f64.round(size * 0.8125)
+    let item_size = std.f64.round(size * 0.875)
+    let pad = options.padding
+    let show_desc = match src.flag("cynefin.showDomainDescriptions") { .Some(v) => v, .None => true }
+    let amplitude = conf_num(src, "cynefin.boundaryAmplitude", 8.0, 0.0, 50.0)
+    let configured = src.number("cynefin.seed")
+    let seed = resolve_seed(configured).to_u64()
+
+    let names = ["complex", "complicated", "clear", "chaotic", "confusion"]
+    let titles = ["Complex", "Complicated", "Clear", "Chaotic", "Confusion"]
+    let descs: Vec<Vec<str>> = []
+    {
+        let c0: Vec<str> = []
+        c0.push("Probe → Sense → Respond"); c0.push("Emergent Practices"); descs.push(c0)
+        let c1: Vec<str> = []
+        c1.push("Sense → Analyse → Respond"); c1.push("Good Practices"); descs.push(c1)
+        let c2: Vec<str> = []
+        c2.push("Sense → Categorise → Respond"); c2.push("Best Practices"); descs.push(c2)
+        let c3: Vec<str> = []
+        c3.push("Act → Sense → Respond"); c3.push("Novel Practices"); descs.push(c3)
+        let c4: Vec<str> = []
+        c4.push(""); c4.push("Disorder"); descs.push(c4)
+    }
+    let blocks: Vec<Block> = []
+    for i in 0..5u64 {
+        let zero: Vec<str> = []
+        let items = if i < model.items.len() { model.items[i].clone() } else { zero }
+        blocks.push(make_block(names[i], titles[i], descs[i].clone(), items, show_desc, size, small, item_size, m))
+    }
+
+    let rx = std.f64.max(88.0, blocks[4].w * 0.71 + 8.0)
+    let ry = std.f64.max(64.0, blocks[4].h * 0.71 + 6.0)
+
+    let mut_quad_w = conf_num(src, "cynefin.width", 640.0, 100.0, 10000.0) / 2.0
+    let mut_quad_h = conf_num(src, "cynefin.height", 440.0, 100.0, 10000.0) / 2.0
+    for i in 0..4u64 {
+        let b = blocks[i]
+        let qw = b.w + 40.0
+        let qh = b.h + 40.0
+        if qw > mut_quad_w { mut_quad_w = qw }
+        if qh > mut_quad_h { mut_quad_h = qh }
+    }
+    for i in 0..4u64 {
+        let b = blocks[i]
+        let dx = (mut_quad_w - b.w) / 2.0
+        let dy = (mut_quad_h - b.h) / 2.0
+        let ex = dx / (rx + 10.0)
+        let ey = dy / (ry + 10.0)
+        if ex * ex + ey * ey >= 1.0 { continue }
+        let wider = b.w + 2.0 * (rx + 10.0)
+        let taller = b.h + 2.0 * (ry + 10.0)
+        if wider * mut_quad_h <= mut_quad_w * taller {
+            if wider > mut_quad_w { mut_quad_w = wider }
+        } else {
+            if taller > mut_quad_h { mut_quad_h = taller }
+        }
+    }
+    let quad_w = mut_quad_w
+    let quad_h = mut_quad_h
+
+    let title_text = match model.title { .Some(t) => t.clone(), .None => "" }
+    let title = if title_text.trim().is_empty() { scene.Label {} } else { scene.layout(title_text, scene.Font { size, bold: true }, .None, false, m) }
+    let title_h = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let width = 2.0 * quad_w
+    let height = 2.0 * quad_h
+    let inner_w = std.f64.max(width, title.width)
+    let x0 = pad + (inner_w - width) / 2.0
+    let y0 = pad + title_h
+    let cx = x0 + quad_w
+    let cy = y0 + quad_h
+    let right = x0 + width
+    let bottom = y0 + height
+
+    let fold = wave(y0, cy, cx, seed, amplitude, Wave { segments: 4, vertical: true, point_step: 17, control_step: 31, control_shift: 7, pin_start: false, pin_end: true })
+    let west = wave(x0, cx, cy, seed + 100, amplitude, Wave { segments: 4, vertical: false, point_step: 23, control_step: 37, control_shift: 11, pin_start: false, pin_end: true })
+    let east = wave(cx, right, cy, seed + 200, amplitude, Wave { segments: 4, vertical: false, point_step: 23, control_step: 37, control_shift: 11, pin_start: true, pin_end: false })
+    let drop = cliff(cx, cy, bottom, width * 0.03)
+
+    let total_w = std.f64.ceil(inner_w + 2.0 * pad)
+    let total_h = std.f64.ceil(height + title_h + 2.0 * pad)
+
+    let name: Option<str> = if model.acc_title is .Some(t) { .Some(scene.decode_entities(t)) } else if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let s = scene.Scene { kind: "cynefin", width: total_w, height: total_h, title: name, descr }
+
+    if title.width > 0.0 {
+        s.open(scene.Group { class: "title" })
+        scene.put(mut s, title, pad + inner_w / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+        s.close()
+    }
+
+    // Regions.
+    let region_segs: Vec<Vec<scene.Seg>> = []
+    // complex
+    {
+        let segs: Vec<scene.Seg> = []
+        segs.push(.Move { x: x0, y: y0 })
+        segs.push(.Line { x: fold.start.x, y: fold.start.y })
+        append_forward(mut segs, fold)
+        append_backward(mut segs, west)
+        segs.push(.Close)
+        region_segs.push(segs)
+    }
+    // complicated
+    {
+        let segs: Vec<scene.Seg> = []
+        segs.push(.Move { x: fold.start.x, y: fold.start.y })
+        segs.push(.Line { x: right, y: y0 })
+        let ee = curve_end(east)
+        segs.push(.Line { x: ee.x, y: ee.y })
+        append_backward(mut segs, east)
+        append_backward(mut segs, fold)
+        segs.push(.Close)
+        region_segs.push(segs)
+    }
+    // chaotic
+    {
+        let segs: Vec<scene.Seg> = []
+        segs.push(.Move { x: west.start.x, y: west.start.y })
+        append_forward(mut segs, west)
+        append_forward(mut segs, drop)
+        segs.push(.Line { x: x0, y: bottom })
+        segs.push(.Close)
+        region_segs.push(segs)
+    }
+    // clear
+    {
+        let segs: Vec<scene.Seg> = []
+        segs.push(.Move { x: east.start.x, y: east.start.y })
+        append_forward(mut segs, east)
+        segs.push(.Line { x: right, y: bottom })
+        let de = curve_end(drop)
+        segs.push(.Line { x: de.x, y: de.y })
+        append_backward(mut segs, drop)
+        segs.push(.Close)
+        region_segs.push(segs)
+    }
+    let paints = [0u32, 1u32, 3u32, 2u32]
+    s.open(scene.Group { class: "cynefin-regions" })
+    for i in 0..4u64 {
+        s.shape(scene.Shape { geom: .Path { segs: region_segs[i].clone() }, fill: .Tint(paints[i]) })
+    }
+    s.close()
+
+    // Wavy boundaries and the cliff.
+    s.open(scene.Group { class: "cynefin-boundaries" })
+    for c in [fold.clone(), west.clone(), east.clone()] {
+        s.shape(scene.Shape { geom: .Path { segs: curve_only(c) }, stroke: .Border, width: 1.0, dash: .Dashed })
+    }
+    s.shape(scene.Shape { geom: .Path { segs: curve_only(drop) }, stroke: .Line, width: 2.0 })
+    s.close()
+
+    // Confusion oval over the region fills.
+    s.open(scene.Group { class: "cynefin-confusion-oval" })
+    s.shape(scene.Shape { geom: .Ellipse { cx, cy, rx, ry }, fill: .Background })
+    s.shape(scene.Shape { geom: .Ellipse { cx, cy, rx, ry }, fill: .Tint(4), stroke: .Border, dash: .Dashed })
+    s.close()
+
+    // Place blocks.
+    // domains vector order: 0 complex, 1 complicated, 2 clear, 3 chaotic, 4 confusion.
+    // quadrant order: complex (0,0), complicated (1,0), chaotic (0,1), clear (1,1).
+    blocks[0].cx = x0 + quad_w * 0.5; blocks[0].cy = y0 + quad_h * 0.5
+    blocks[1].cx = x0 + quad_w * 1.5; blocks[1].cy = y0 + quad_h * 0.5
+    blocks[3].cx = x0 + quad_w * 0.5; blocks[3].cy = y0 + quad_h * 1.5
+    blocks[2].cx = x0 + quad_w * 1.5; blocks[2].cy = y0 + quad_h * 1.5
+    blocks[4].cx = cx; blocks[4].cy = cy
+
+    let badge_rects: Vec<scene.Rect> = []
+    for bi in 0..5u64 {
+        let b = blocks[bi]
+        s.open(scene.Group { class: "cynefin-domain", id: b.name.clone() })
+        let mut_y = b.cy - b.h / 2.0
+        put_label_group(mut s, b.title, b.cx, mut_y + b.title.height / 2.0, .Middle, "label domain-title", b.name.clone())
+        mut_y += b.title.height
+        for sub in b.subtitles {
+            put_label_group(mut s, sub, b.cx, mut_y + sub.height / 2.0, .Middle, "cynefin-subtitle", "")
+            mut_y += sub.height
+        }
+        mut_y += 10.0 - 6.0
+        for badge in b.badges {
+            mut_y += 6.0
+            let rect = scene.Rect { x: b.cx - badge.w / 2.0, y: mut_y, w: badge.w, h: badge.h }
+            badge_rects.push(rect)
+            s.open(scene.Group { role: .Node, class: "cynefin-badge", id: badge.text.clone(), bounds: .Some(rect) })
+            s.shape(scene.Shape {
+                geom: .Box { rect, radius: 4.0 },
+                fill: .Background,
+                stroke: .Border,
+                dash: if badge.overflow { .Dashed } else { .Solid },
+            })
+            scene.put(mut s, badge.label, b.cx, mut_y + badge.h / 2.0, .Middle, if badge.overflow { .Muted } else { .Ink })
+            s.close()
+            mut_y += badge.h
+        }
+        s.close()
+    }
+    // Transitions. How many join each pair of domains, and how many of those are drawn so far.
+    let joins: Vec<u64> = Vec.filled(25, 0)
+    let drawn: Vec<u64> = Vec.filled(25, 0)
+    for t in model.transitions { joins[pair_slot(t.from, t.to)] += 1 }
+    for t in model.transitions {
+        let from = blocks[t.from.to_u64()]
+        let to = blocks[t.to.to_u64()]
+        if from.name == to.name { continue }
+        let slot = pair_slot(t.from, t.to)
+        let repeat = drawn[slot]
+        drawn[slot] += 1
+        let label = if t.label is .Some(text) { scene.layout(text, scene.Font { size: small }, .Some(200.0), false, m) } else { scene.Label {} }
+        let dx = to.cx - from.cx
+        let dy = to.cy - from.cy
+        let len0 = std.f64.hypot(dx, dy)
+        let len = if len0 > 0.0 { len0 } else { 1.0 }
+        let mx = (from.cx + to.cx) / 2.0
+        let my = (from.cy + to.cy) / 2.0
+        let outward = if -dy * (mx - cx) + dx * (my - cy) >= 0.0 { 1.0 } else { -1.0 }
+        let base_nx = (-dy / len) * outward
+        let base_ny = (dx / len) * outward
+        let diagonal = from.name != "confusion" && to.name != "confusion" && std.f64.abs(dx) > 1.0 && std.f64.abs(dy) > 1.0
+        let base_bow = if diagonal { 2.0 * (std.f64.hypot(rx * base_nx, ry * base_ny) + 16.0) } else { len * 0.15 }
+        let away = std.f64.abs(base_nx) * label.width / 2.0 + std.f64.abs(base_ny) * label.height / 2.0 + 6.0
+        // Repeats bow further out each time, but only as far as the drawing reaches.
+        let extra = if repeat == 0 { 0.0 } else {
+            let peak_x = mx + base_nx * base_bow / 2.0
+            let peak_y = my + base_ny * base_bow / 2.0
+            let room_x = if base_nx > 0.001 { (right - peak_x) / base_nx } else if base_nx < -0.001 { (x0 - peak_x) / base_nx } else { width }
+            let room_y = if base_ny > 0.001 { (bottom - peak_y) / base_ny } else if base_ny < -0.001 { (y0 - peak_y) / base_ny } else { height }
+            let room = std.f64.max(0.0, std.f64.min(room_x, room_y) - 2.0 * away)
+            repeat.to_f64() * std.f64.min(56.0, 2.0 * room / (joins[slot] - 1).to_f64())
+        }
+        let use_rects = badge_rects.len() <= 200
+        let fallback = edge_path_geom(from, to, cx, cy, rx, ry, base_nx, base_ny, base_bow + extra)
+        let chosen = edge_path_geom(from, to, cx, cy, rx, ry, base_nx, base_ny, base_bow + extra)
+        let has_chosen = false
+        let tries: [f64; 12] = [1.0, -1.0, 0.75, -0.75, 1.3, -1.3, 0.5, -0.5, 1.7, -1.7, 2.2, -2.2]
+        for sign in tries {
+            let cx_n = base_nx * sign
+            let cy_n = base_ny * sign
+            let g = edge_path_geom(from, to, cx, cy, rx, ry, cx_n, cy_n, base_bow + extra)
+            if !g.ok { continue }
+            if use_rects && edge_hits_badge(g, badge_rects) { continue }
+            chosen = g
+            has_chosen = true
+            break
+        }
+        let geom = if has_chosen { chosen } else { fallback }
+        if !geom.ok { continue }
+        let sx = geom.sx; let sy = geom.sy
+        let tipx = geom.tipx; let tipy = geom.tipy
+        let qx = geom.qx; let qy = geom.qy
+        let ex = geom.ex; let ey = geom.ey
+        let ux = geom.ux; let uy = geom.uy
+        let nx = base_nx
+        let ny = base_ny
+        s.open(scene.Group { role: .Edge, class: "edge", id: "${from.name}-${to.name}" })
+        s.shape(scene.Shape { geom: .Path { segs: [.Move { x: sx, y: sy }, .Quad { cx: qx, cy: qy, x: ex, y: ey }] }, stroke: .Line, width: 1.0 })
+        s.shape(scene.Shape { geom: .Path { segs: arrow_segs(tipx, tipy, ux, uy) }, fill: .Line })
+        if t.label is .Some(_) {
+            let mid = (0.25 * sx + 0.5 * qx + 0.25 * ex, 0.25 * sy + 0.5 * qy + 0.25 * ey)
+            let half = label.width / 2.0 + 4.0
+            let max_tx = std.f64.max(right - half, x0 + half)
+            let tx = std.f64.min(std.f64.max(mid.0 + nx * away, x0 + half), max_tx)
+            let half_h = label.height / 2.0 + 4.0
+            let ty = std.f64.min(std.f64.max(mid.1 + ny * away, y0 + half_h), std.f64.max(bottom - half_h, y0 + half_h))
+            put_label_group(mut s, label, tx, ty, .Middle, "edge-label", "")
+        }
+        s.close()
+    }
+    if options.max_width is .Some(avail) && std.f64.is_finite(avail) && avail > 0.0 && s.width > avail {
+        let k = avail / s.width
+        if k > 0.0 && std.f64.is_finite(k) {
+            let scaled = scale_scene(s, k)
+            scaled.width = avail
+            scaled.height = std.f64.ceil(scaled.height)
+            return scaled
+        }
+    }
+    s
+}

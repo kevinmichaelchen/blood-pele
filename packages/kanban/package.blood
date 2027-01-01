@@ -1,0 +1,8 @@
+/// Mermaid kanban board diagrams.
+Package {
+    name: "kanban"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scene" }, Dep { name: "yaml", source: .Blood }]
+}

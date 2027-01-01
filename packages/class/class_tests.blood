@@ -1,0 +1,475 @@
+namespace class
+
+priv fn drawn<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)?
+}
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn count_sub(hay: str, pat: str) -> u64 {
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos <= hay.len() {
+        let at = hay.find_from(pat, pos) catch { NotFound => break }
+        n += 1
+        pos = at + pat.len()
+    }
+    n
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn node_bounds(s: scene.Scene) -> Vec<scene.Rect> {
+    let out: Vec<scene.Rect> = []
+    for item in s.items {
+        if item is .Open(g) && g.role == .Node && g.bounds is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+priv fn label_bounds(s: scene.Scene) -> Vec<scene.Rect> {
+    let out: Vec<scene.Rect> = []
+    for item in s.items {
+        if item is .Open(g) && g.role == .Label && g.bounds is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+priv fn drawn_ok(text: str) -> bool {
+    let s = drawn_table(text) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return false
+    }
+    scene.check(s).is_empty()
+}
+
+test "class declarations, labels, generics and annotations" {
+    let text = "classDiagram\n class Square~Shape~{\n int id\n List~List~int~~ position\n setPoints(List~int~ points)\n getPoints() List~List~int~~\n }\n class `Animal Class!`[\"Animal with a label\"]\n <<interface>> Shape\n class Color{\n <<enumeration>>\n RED\n }\n"
+    let m = model_of(text)?
+    assert m.classes[0].id == "Square"
+    assert m.classes[0].kind == "Shape"
+    assert m.classes[0].attributes.len() == 2
+    assert m.classes[0].methods.len() == 2
+    assert m.classes[1].id == "Animal Class!"
+    assert m.classes[1].label == "Animal with a label"
+    let shape_i = find_class(m, "Shape") ?? 999
+    assert shape_i < m.classes.len()
+    assert m.classes[shape_i].annotations[0] == "interface"
+    let color_i = find_class(m, "Color") ?? 999
+    assert m.classes[color_i].annotations[0] == "enumeration"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("Square&lt;Shape&gt;")
+    assert svg.contains("List&lt;List&lt;int&gt;&gt;")
+    assert svg.contains("«interface»")
+    assert svg.contains("«enumeration»")
+    assert svg.contains("Animal with a label")
+}
+
+priv fn find_class(m: Model, id: str) -> Option<u64> {
+    for i in 0..m.classes.len() { if m.classes[i].id == id { return .Some(i) } }
+    .None
+}
+
+test "members keep visibility, types, parameters and static or abstract marks" {
+    let text = "classDiagram\n class A{\n +int age\n -String name\n #protected()\n ~package()\n +count()$\n -draw()*\n }\n A : +escape(\\\"x\\\") bool\n"
+    let m = model_of(text)?
+    let a = m.classes[0]
+    assert a.attributes[0].text == "+int age"
+    assert a.attributes[1].text == "-String name"
+    assert a.methods[0].text == "#protected()"
+    assert a.methods[1].text == "~package()"
+    assert a.methods[2].classifier == .Static
+    assert a.methods[2].text == "+count()"
+    assert a.methods[3].classifier == .Abstract
+    let s = drawn_table("classDiagram\n class A{\n +count()$\n -draw()*\n }\n")?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("text-decoration=\"underline\"")
+    assert svg.contains("font-style=\"italic\"")
+}
+
+test "every relation end and line style works in either direction and both at once" {
+    let text = "classDiagram\n"
+    text.push(" A <|-- B\n B --|> C\n C *-- D\n D --* E\n E o-- F\n F --o G\n")
+    text.push(" G <-- H\n H --> I\n I -- J\n J .. K\n K <.. L\n L ..> M\n")
+    text.push(" M <|.. N\n N ..|> O\n O <--> P\n P <|--|> Q\n")
+    text.push(" R ()-- S\n")
+    let m = model_of(text)?
+    assert m.relations.len() == 17
+    // A <|-- B: extension at A's end.
+    assert m.relations[0].start == .Extension && m.relations[0].end == .None
+    assert m.relations[1].start == .None && m.relations[1].end == .Extension
+    assert m.relations[2].start == .Composition && m.relations[3].end == .Composition
+    assert m.relations[4].start == .Aggregation && m.relations[5].end == .Aggregation
+    assert m.relations[6].start == .Dependency && m.relations[7].end == .Dependency
+    assert m.relations[8].line == .Solid && m.relations[9].line == .Dashed
+    assert m.relations[10].start == .Dependency && m.relations[10].line == .Dashed
+    assert m.relations[11].end == .Dependency && m.relations[11].line == .Dashed
+    assert m.relations[12].line == .Dashed && m.relations[12].start == .Extension
+    assert m.relations[13].line == .Dashed && m.relations[13].end == .Extension
+    assert m.relations[14].start == .Dependency && m.relations[14].end == .Dependency
+    assert m.relations[15].start == .Extension && m.relations[15].end == .Extension
+    assert m.relations[16].start == .Lollipop
+    assert m.interfaces.len() == 1
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 17
+    let svg = scene.to_svg(s)
+    assert svg.contains("stroke-dasharray")
+}
+
+test "labels, cardinalities and classes on relations draw and stay clear" {
+    let text = "classDiagram\n Customer \"1\" --> \"*\" Order : places\n Student \"1\" --> \"1..*\" Course\n Galaxy --> \"many\" Star : Contains\n A:::hot --> B : link\n classDef hot fill:#f96\n"
+    let m = model_of(text)?
+    assert m.relations[0].from_label == "1"
+    assert m.relations[0].to_label == "*"
+    assert m.relations[0].label == "places"
+    assert m.relations[1].from_label == "1" && m.relations[1].to_label == "1..*"
+    assert m.relations[2].to_label == "many"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("places")
+    assert svg.contains("many")
+    assert svg.contains("#ff9966")
+    let nodes = node_bounds(s)
+    let labels = label_bounds(s)
+    for l in labels {
+        for n in nodes { assert !l.grow(-0.5).overlaps(n.grow(-0.5)) }
+    }
+    let cards: u64 = count_role(s, .Label)
+    assert cards >= 7
+}
+
+test "notes attach and stay inside the drawing" {
+    let text = "classDiagram\n note \"General note<br>second line\"\n class Animal\n note for Animal \"can fly<br>can swim\"\n Animal --> Animal : self\n"
+    let m = model_of(text)?
+    assert m.notes.len() == 2
+    assert m.notes[0].text == "General note<br>second line"
+    assert m.notes[1].target == .Some("Animal")
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 2
+    assert scene.to_svg(s).contains("can fly")
+}
+
+test "nesting namespaces build clusters and the hierarchical flag flattens dotted ones" {
+    let nested = "classDiagram\n namespace Platform {\n namespace Auth {\n class UserService {\n +login()\n }\n }\n class Gateway {\n +route()\n }\n }\n Gateway --> UserService : delegates\n"
+    let m = model_of(nested)?
+    assert m.namespaces.len() == 2
+    assert m.namespaces[0].id == "Platform"
+    assert m.namespaces[1].id == "Platform.Auth"
+    assert m.namespaces[1].parent == .Some("Platform")
+    let s = drawn_table(nested)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Cluster) == 2
+    let svg = scene.to_svg(s)
+    assert svg.contains("Platform")
+    assert svg.contains("Auth")
+    let flat_text = "---\nconfig:\n  class:\n    hierarchicalNamespaces: false\n---\nclassDiagram\n namespace Company.Engineering.Backend {\n class Developer {\n +writeCode()\n }\n }\n namespace Company {\n class CEO {\n +decide()\n }\n }\n CEO --> Developer : oversees\n"
+    let fm = model_of(flat_text)?
+    let fs = drawn_table(flat_text)?
+    assert scene.check(fs).is_empty()
+    assert count_role(fs, .Cluster) == 2
+    let fsvg = scene.to_svg(fs)
+    assert fsvg.contains("Company.Engineering.Backend")
+    assert fm.namespaces.len() == 3
+}
+
+test "styles, classDef, class, cssClass and ::: use the safe subset" {
+    let text = "classDiagram\n class A\n class B\n class C\n class D\n classDef hot fill:#f96,stroke:#333\n class A hot\n cssClass \"B,C\" hot\n class D:::hot\n style A stroke:#0f0,stroke-width:3px\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("#ff9966")
+    assert svg.contains("#00ff00")
+    assert svg.contains("stroke-width=\"3\"")
+    assert count_sub(svg, "#ff9966") >= 3
+    let unsafe = "classDiagram\n class A\n style A fill:var(--color-red),stroke:url(http://x),fill:rgb(1,2,3)\n classDef animate stroke-dasharray: 9,5,animation: dash 25s linear infinite;\n class A animate\n"
+    let us = drawn_table(unsafe)?
+    assert scene.check(us).is_empty()
+    let usvg = scene.to_svg(us)
+    assert usvg.contains("#010203")
+    assert !usvg.contains("color-red")
+    assert !usvg.contains("url(")
+    assert !usvg.contains("animation")
+    assert usvg.contains("stroke-dasharray")
+}
+
+test "config keys hideEmptyMembersBox and spacing work" {
+    let plain = drawn_table("classDiagram\n class Duck\n")?
+    let hide = drawn_table("---\nconfig:\n  class:\n    hideEmptyMembersBox: true\n---\nclassDiagram\n class Duck\n")?
+    assert scene.check(plain).is_empty()
+    assert scene.check(hide).is_empty()
+    assert hide.height < plain.height
+    let near = drawn_table("%%{init: {\"class\": {\"nodeSpacing\": 10, \"rankSpacing\": 10}}}%%\nclassDiagram\n direction LR\n A --> B\n")?
+    let far = drawn_table("%%{init: {\"class\": {\"nodeSpacing\": 200, \"rankSpacing\": 200}}}%%\nclassDiagram\n direction LR\n A --> B\n")?
+    assert near.width < far.width
+}
+
+test "links and clicks are safe and callbacks draw nothing" {
+    let text = "classDiagram\n class Shape\n class Bad\n class Call\n link Shape \"https://www.github.com\" \"tip\"\n click Bad href \"javascript:alert(1)\"\n click Call call fn() \"tip\"\n callback Shape \"cb\" \"tip\"\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("<a href=\"https://www.github.com\" rel=\"noopener\">")
+    assert !svg.contains("javascript:")
+    assert !svg.contains("cb")
+    assert count_sub(svg, "<a href=") == 1
+    let mail = drawn_table("classDiagram\n class A\n click A href \"mailto:a@b.c\"\n")?
+    assert scene.to_svg(mail).contains("href=\"mailto:a@b.c\"")
+}
+
+test "titles, accessibility text and directions come from the source" {
+    let text = "---\ntitle: <b>Main</b> &amp; More\n---\nclassDiagram\n direction LR\n A --> B\n accTitle: Accessible name\n accDescr {\n  First line\n  Second line\n }\n"
+    let m = model_of(text)?
+    assert m.direction == .Lr
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("<title>Accessible name</title>")
+    assert svg.contains("<desc>First line\nSecond line</desc>")
+    assert svg.contains("Main")
+    assert svg.contains("&amp; More")
+    assert model_of("classDiagram\n direction BT\n A --> B\n")?.direction == .Bt
+    assert model_of("classDiagram\n direction RL\n A --> B\n")?.direction == .Rl
+    assert model_of("classDiagram\n direction TB\n A --> B\n")?.direction == .Tb
+}
+
+test "syntax errors name their line" {
+    assert_syntax_err("classDiagram\n class A {\n +int x\n", 2)
+    assert_syntax_err("classDiagram\n note \"unterminated\n", 2)
+    assert_syntax_err("classDiagram\n direction XX\n A\n", 2)
+    assert_syntax_err("classDiagram\n A <|--\n", 2)
+    assert_syntax_err("classDiagram\n }\n", 2)
+    assert_syntax_err("classDiagram\n namespace X {\n class A\n", 3)
+}
+
+test "max width tightens and turns without clipping" {
+    let natural = drawn_table("classDiagram\n A --> B\n B --> C\n")?
+    assert scene.check(natural).is_empty()
+    let lr = "classDiagram\n direction LR\n class A[\"First box\"]\n class B[\"Second box\"]\n class C[\"Third box\"]\n A --> B\n B --> C\n"
+    let nat = drawn_table(lr)?
+    let fitted = drawn_table(lr, scene.Options { max_width: .Some(150.0) })?
+    assert fitted.width <= 150.0
+    assert fitted.width < nat.width
+    assert scene.check(fitted).is_empty()
+    let bounds = node_bounds(fitted)
+    assert bounds.len() == 3
+    let tiny = drawn_table(lr, scene.Options { max_width: .Some(30.0) })?
+    assert scene.check(tiny).is_empty()
+    assert tiny.width > 0.0
+}
+
+test "a class with no members still has empty compartments unless hidden" {
+    let s = drawn_table("classDiagram\n class Duck\n")?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert count_sub(svg, "<path") >= 1
+}
+
+test "Pele issue 152 safely handles styles and drops var and urls" {
+    let unsafe = drawn_table("classDiagram\n class A\n style A fill:var(--color-red)\n")?
+    let svg_u = scene.to_svg(unsafe)
+    assert !svg_u.contains("color-red")
+    assert !svg_u.contains("var(--color-red)")
+    let rgb = drawn_table("classDiagram\n class A\n style A fill:rgb(1,2,3)\n")?
+    let svg_r = scene.to_svg(rgb)
+    assert svg_r.contains("#010203")
+    assert !svg_r.contains("rgb(")
+}
+
+test "Pele issue 119 self-loop labels do not shrink the drawing" {
+    let plain = drawn_table("classDiagram\n A --> B\n B --> B : l1<br>l2<br>l3<br>l4<br>l5<br>l6<br>l7<br>l8\n B --> C\n")?
+    let none = drawn_table("classDiagram\n A --> B\n B --> C\n")?
+    assert scene.check(plain).is_empty()
+    assert scene.check(none).is_empty()
+    assert plain.height >= none.height
+}
+
+test "Pele issue 128 an edge to a nested node is visible" {
+    let s = drawn_table("classDiagram\n namespace S {\n class N {\n +x()\n }\n }\n class Outside\n Outside --> N : reaches\n")?
+    assert s.width > 0.0
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 1
+    assert scene.to_svg(s).contains("M")
+}
+
+test "Pele issue 170 parallel edges keep labels clear of boxes" {
+    let text = "classDiagram\n A --> B : one\n A --> B : two\n A --> B : three\n A --> C\n C --> B\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 5
+    let labels = label_bounds(s)
+    let boxes = node_bounds(s)
+    for l in labels {
+        for b in boxes { assert !l.grow(-0.5).overlaps(b.grow(-0.5)) }
+    }
+}
+
+test "Pele issue 124 emoji labels stay inside boxes" {
+    let s = drawn_table("classDiagram\n class A[\"👩‍💻 server 🚀 wide label\"]\n class B[\"short\"]\n A --> B\n")?
+    assert scene.check(s).is_empty()
+    assert scene.to_svg(s).contains("👩‍💻")
+}
+
+test "deterministic output" {
+    let text = "classDiagram\n A --> B : x\n B o-- C\n class A {\n +int x\n }\n"
+    assert scene.to_svg(drawn_table(text)?) == scene.to_svg(drawn_table(text)?)
+}
+
+test "random valid class diagrams parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let vis = ["+", "-", "#", "~", ""]
+    let ops = ["<|--", "--|>", "*--", "--*", "o--", "--o", "<--", "-->", "--", "..", "<..", "..>", "<|..", "..|>", "<-->", "<|--|>"]
+    let dirs = ["TB", "TD", "BT", "LR", "RL"]
+    let rounds: u64 = 20
+    let iter: u64 = 0
+    while iter < rounds {
+        let n = random.pick(6) + 2
+        let text = "classDiagram\n"
+        text.push(" direction ${dirs[random.pick(dirs.len())]}\n")
+        for i in 0..n {
+            let v = vis[random.pick(vis.len())]
+            let clause = random.pick(5)
+            if clause == 0 {
+                text.push(" class C${i}:::hot\n")
+            } else if clause == 1 {
+                text.push(" class C${i}[\"Class ${i} name\"]\n")
+            } else if clause == 2 {
+                text.push(" class G${i}~T${i}~\n")
+            } else if clause == 3 {
+                text.push(" class C${i} {\n ${v}int f${i}\n}\n")
+            } else {
+                text.push(" class C${i}\n")
+            }
+        }
+        let edges = random.pick(8) + 1
+        for e in 0..edges {
+            let a = random.pick(n)
+            let b = random.pick(n)
+            let op = ops[random.pick(ops.len())]
+            let line = if random.pick(3) == 0 {
+                " C${a} \"1\" ${op} \"*\" C${b} : rel${e}"
+            } else if random.pick(2) == 0 {
+                " C${a} ${op} C${b} : rel${e}"
+            } else {
+                " C${a} ${op} C${b}"
+            }
+            text.push(line)
+            text.push("\n")
+        }
+        if random.pick(3) == 0 { text.push(" note for C0 \"A note\"\n") }
+        if random.pick(4) == 0 { text.push(" classDef hot fill:#eef,stroke-width:2px\n") }
+        if random.pick(4) == 0 { text.push(" style C1 fill:#fee\n") }
+        if random.pick(3) == 0 {
+            text.push(" namespace N1 {\n class In${random.pick(n)}\n }\n")
+        }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(140.0 + random.pick(300).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => {
+                dbg("random class failed for: ${text.clone()}")
+                assert false
+                scene.Scene { kind: "class", width: 1.0, height: 1.0 }
+            }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("random class faults: ${faults[0].clone()} for: ${text.clone()}") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+test "mutated class text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_class_inputs()
+    let fragments = ["<|--", "--|>", "*--", "o--", "<..", "..|>", "()--", "-->", "\"", "`", "{", "}", "[", "]", "<<", ">>", ":::", ": ", "note ", "class ", "namespace X {\n", "direction LR\n", "style A fill:#f00\n", "classDef c stroke:#0f0\n", "class A c\n", "link A \"u\"\n", "%% x\n", ";", "-", ".", "~", "#quot;", "<br/>"]
+    let rounds: u64 = 40
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(6)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        let ok = mutated_ok(text)
+        if !ok { dbg("class mutation trapped: ${text.clone()}") }
+        assert ok
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {}) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "a class with many counted lines is wide enough for the counts" {
+    let few = scene.to_svg(drawn_table("classDiagram\n Hub \"1\" --> \"*\" A\n")?)
+    let s = drawn_table("classDiagram\n Hub \"0..1\" --> \"*\" A\n Hub \"0..1\" --> \"*\" B\n Hub \"0..1\" --> \"*\" C\n Hub \"0..1\" --> \"*\" D\n")?
+    assert !few.is_empty() && scene.check(s).is_empty()
+    let counts: Vec<scene.Rect> = []
+    for item in s.items { if item is .Open(g) && g.class == "cardinality" && g.bounds is .Some(r) { counts.push(r) } }
+    assert counts.len() == 8
+    for i in 0..counts.len() { for j in i + 1..counts.len() { assert !counts[i].overlaps(counts[j]) } }
+}

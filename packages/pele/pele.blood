@@ -1,0 +1,52 @@
+/// Mermaid text in, SVG out.
+namespace pele
+
+/// Reads `text`, finds its diagram type and lays it out.
+pub fn layout<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    match src.header {
+        "pie" => pie.draw(pie.parse(src, options)?, src, options, m),
+        "sequenceDiagram" => sequence.draw(sequence.parse(src, options)?, src, options, m),
+        "graph" | "flowchart" | "flowchart-elk" => flowchart.draw(flowchart.parse(src, options)?, src, options, m)?,
+        "stateDiagram" | "stateDiagram-v2" => state.draw(state.parse(src, options)?, src, options, m)?,
+        "classDiagram" | "classDiagram-v2" => class.draw(class.parse(src, options)?, src, options, m)?,
+        "erDiagram" => er.draw(er.parse(src, options)?, src, options, m)?,
+        "packet" | "packet-beta" => packet.draw(packet.parse(src, options)?, src, options, m)?,
+        "radar-beta" => radar.draw(radar.parse(src, options)?, src, options, m),
+        "quadrantChart" => quadrant.draw(quadrant.parse(src, options)?, src, options, m),
+        "xychart" | "xychart-beta" => xychart.draw(xychart.parse(src, options)?, src, options, m)?,
+        "gantt" => gantt.draw(gantt.parse(src, options)?, src, options, m),
+        "timeline" => timeline.draw(timeline.parse(src, options)?, src, options, m),
+        "journey" => journey.draw(journey.parse(src, options)?, src, options, m),
+        "mindmap" => mindmap.draw(mindmap.parse(src, options)?, src, options, m),
+        "kanban" => kanban.draw(kanban.parse(src, options)?, src, options, m),
+        "treeView-beta" => treeview.draw(treeview.parse(src, options)?, src, options, m),
+        "info" => info.draw(info.parse(src, options)?, src, options, m),
+        "gitGraph" => git.draw(git.parse(src, options)?, src, options, m),
+        "sankey" | "sankey-beta" => sankey.draw(sankey.parse(src, options)?, src, options, m)?,
+        "treemap" | "treemap-beta" => treemap.draw(treemap.parse(src, options)?, src, options, m),
+        "venn-beta" => venn.draw(venn.parse(src, options)?, src, options, m),
+        "cynefin-beta" => cynefin.draw(cynefin.parse(src, options)?, src, options, m),
+        "eventmodeling" => eventmodeling.draw(eventmodeling.parse(src, options)?, src, options, m),
+        "swimlane-beta" => swimlane.draw(swimlane.parse(src, options)?, src, options, m)?,
+        "usecase-beta" => usecase.draw(usecase.parse(src, options)?, src, options, m)?,
+        "agentflow-beta" => agentflow.draw(agentflow.parse(src, options)?, src, options, m)?,
+        "requirement" | "requirementDiagram" => requirement.draw(requirement.parse(src, options)?, src, options, m)?,
+        "architecture-beta" => architecture.draw(architecture.parse(src, options)?, src, options, m),
+        "block" | "block-beta" => block.draw(block.parse(src, options)?, src, options, m),
+        "C4Context" | "C4Container" | "C4Component" | "C4Dynamic" | "C4Deployment" => c4.draw(c4.parse(src, options)?, src, options, m)?,
+        // Mermaid reads the names below in any mix of upper and lower case.
+        other => match std.text.ascii_lower_str(other) {
+            "ishikawa" | "ishikawa-beta" => ishikawa.draw(ishikawa.parse(src, options)?, src, options, m),
+            "wardley-beta" => wardley.draw(wardley.parse(src, options)?, src, options, m),
+            "railroad-beta" | "railroad-ebnf-beta" | "railroad-abnf-beta" | "railroad-peg-beta" => {
+                railroad.draw(railroad.parse(src, options)?, src, options, m)
+            }
+            _ => fail .Unsupported { header: other.clone() },
+        },
+    }
+}
+
+pub fn render(text: str, options: scene.Options = scene.Options {}, colors: scene.Colors = .Variables) -> str fails { scene.Error } {
+    scene.to_svg(layout(text, options, scene.TableMeasure {})?, options, colors)
+}

@@ -1,0 +1,131 @@
+namespace scene
+
+priv fn node(mut s: Scene, id: str, x: f64, y: f64) {
+    let b = Rect { x, y, w: 60.0, h: 40.0 }
+    s.open(Group { role: .Node, class: "node", id: id.clone(), bounds: .Some(b) })
+    s.shape(Shape { geom: .Box { rect: b, radius: 0.0 } })
+    s.close()
+}
+
+priv fn edge(mut s: Scene, from: str, to: str, segs: Vec<Seg>) {
+    s.open(Group { role: .Edge, class: "edge", id: "$from-$to", from: from.clone(), to: to.clone() })
+    s.shape(Shape { geom: .Path { segs: segs.clone() }, stroke: .Line })
+    s.close()
+}
+
+priv fn canvas() -> Scene { Scene { kind: "test", width: 400.0, height: 200.0 } }
+
+test "a clean edge passes" {
+    let s = canvas()
+    node(mut s, "a", 10.0, 10.0)
+    node(mut s, "b", 200.0, 10.0)
+    edge(mut s, "a", "b", [.Move { x: 70.0, y: 30.0 }, .Line { x: 192.0, y: 30.0 }])
+    assert check(s).is_empty()
+}
+
+test "an edge through another node is a fault" {
+    let s = canvas()
+    node(mut s, "a", 10.0, 10.0)
+    node(mut s, "x", 100.0, 10.0)
+    node(mut s, "b", 200.0, 10.0)
+    edge(mut s, "a", "b", [.Move { x: 70.0, y: 30.0 }, .Line { x: 200.0, y: 30.0 }])
+    assert check(s) == ["edge a-b passes through x"]
+}
+
+// The fault in Pele pull request 129: the line leaves through the node it starts from.
+test "an edge through its own node is a fault" {
+    let s = canvas()
+    node(mut s, "a", 100.0, 48.0)
+    node(mut s, "b", 100.0, 120.0)
+    edge(mut s, "a", "b", [.Move { x: 130.0, y: 48.0 }, .Line { x: 130.0, y: 120.0 }])
+    assert check(s) == ["edge a-b passes through a"]
+}
+
+test "an edge that stops early, an overlap and overflowing text are faults" {
+    let s = canvas()
+    node(mut s, "a", 10.0, 10.0)
+    node(mut s, "b", 200.0, 10.0)
+    edge(mut s, "a", "b", [.Move { x: 70.0, y: 30.0 }, .Line { x: 120.0, y: 30.0 }])
+    assert check(s).len() == 1
+    let t = canvas()
+    node(mut t, "a", 10.0, 10.0)
+    node(mut t, "b", 50.0, 10.0)
+    assert check(t) == ["a overlaps b"]
+    let u = canvas()
+    let b = Rect { x: 10.0, y: 10.0, w: 20.0, h: 40.0 }
+    u.open(Group { role: .Node, class: "node", id: "a", bounds: .Some(b) })
+    u.text(Text { text: "wide", x: 20.0, y: 30.0, width: 40.0, font: Font {} })
+    u.close()
+    assert check(u) == ["text \"wide\" does not fit node a"]
+}
+
+test "links with unsafe schemes are dropped" {
+    assert safe_link("https://example.com")
+    assert safe_link("notes/a:b")
+    assert !safe_link(" JavaScript:alert(1)")
+    assert !safe_link("java\tscript:alert(1)")
+    assert !safe_link("data:text/html,x")
+    let s = canvas()
+    s.open(Group { class: "node", href: .Some("javascript:alert(1)") })
+    s.close()
+    assert !to_svg(s).contains("<a")
+}
+
+test "text and ids are escaped" {
+    let s = canvas()
+    s.open(Group { class: "node", id: "\"><script>" })
+    s.text(Text { text: "<script>", x: 20.0, y: 30.0, width: 40.0, font: Font {} })
+    s.close()
+    assert !to_svg(s).contains("<script")
+}
+
+test "reads front matter, directives, comments and line numbers" {
+    let s = read("---\ntitle: Hi\nconfig:\n  pie:\n    donutHole: 0.2\n---\n%% note\n%%{init: {'pie': {'textPosition': 0.5}}}%%\npie\n\n  \"a\" : 1\r\n")?
+    assert s.title == .Some("Hi")
+    assert s.number("pie.donutHole") == .Some(0.2)
+    assert s.number("pie.textPosition") == .Some(0.5)
+    assert s.header == "pie"
+    assert s.lines.len() == 2
+    assert s.lines[1] == Line { at: 11, text: "\"a\" : 1", indent: 2 }
+}
+
+test "emoji are measured at least as wide as they draw" {
+    let m = TableMeasure {}
+    assert m.width("✅", Font {}) > 20.0
+    assert m.width("👩‍👩‍👧", Font {}) == m.width("👧", Font {})
+}
+
+test "the wrap shorthand is a setting" {
+    assert read("%%{wrap}%%\npie")?.flag("wrap") == .Some(true)
+}
+
+test "turned text is written and checked standing up" {
+    let s = Scene { kind: "x", width: 30.0, height: 100.0 }
+    s.text(Text { text: "side", x: 20.0, y: 50.0, width: 80.0, font: Font {}, turn: -90.0 })
+    assert check(s).is_empty()
+    assert to_svg(s).contains("transform=\"rotate(-90 20 50)\"")
+    let short = Scene { kind: "x", width: 100.0, height: 30.0 }
+    short.text(Text { text: "side", x: 50.0, y: 15.0, width: 80.0, font: Font {}, turn: -90.0 })
+    assert check(short).len() == 1
+}
+
+test "slanted text is checked where it lands" {
+    // 100 wide at 45 degrees reaches about 71 left and 71 down from its end.
+    let s = Scene { kind: "x", width: 100.0, height: 100.0 }
+    s.text(Text { text: "a", x: 85.0, y: 15.0, width: 100.0, font: Font {}, anchor: .End, turn: -45.0 })
+    assert check(s).is_empty()
+    assert to_svg(s).contains("rotate(-45 85 15)")
+    let low = Scene { kind: "x", width: 100.0, height: 100.0 }
+    low.text(Text { text: "a", x: 85.0, y: 40.0, width: 100.0, font: Font {}, anchor: .End, turn: -45.0 })
+    assert check(low).len() == 1
+}
+
+test "text is matched at any byte" {
+    // Byte 2 is inside the wide character.
+    let text = "a\u{394}Bc"
+    assert !matches_at(text, 2, "B")
+    assert matches_at(text, 3, "Bc")
+    assert !matches_at(text, 3, "Bcd")
+    assert !matches_at(text, 99, "")
+    assert matches_at_any_case(text, 3, "bC")
+}

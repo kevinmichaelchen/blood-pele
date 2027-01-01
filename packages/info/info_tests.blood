@@ -1,0 +1,159 @@
+namespace info
+
+priv fn drawn(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, scene.TableMeasure {})
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+priv fn corpus_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("info\n")
+    out.push("info showInfo\n")
+    out
+}
+
+test "every corpus example renders and passes the checker" {
+    let inputs = corpus_inputs()
+    assert inputs.len() == 2
+    for text in inputs {
+        let s = drawn(text) catch {
+            e => { dbg("corpus failed: ${e.message()}"); assert false; scene.Scene { kind: "info", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        for f in faults { dbg("corpus fault: $f") }
+        assert faults.is_empty()
+    }
+}
+
+test "draws the version line and no title without one" {
+    let s = drawn("info")?
+    assert s.kind == "info"
+    let svg = scene.to_svg(s)
+    assert svg.contains("blood-pele v0.1.0")
+    assert !svg.contains("pele-title")
+    assert s.width == 139.0 && s.height == 40.0
+}
+
+test "showInfo and title/acc lines parse and draw" {
+    let m = parse(scene.read("info showInfo\ntitle My  Title\naccTitle: Accessible\naccDescr: A description")?)?
+    assert m.title == .Some("My Title")
+    assert m.acc_title == .Some("Accessible")
+    assert m.acc_descr == .Some("A description")
+    let s = draw(m, scene.read("info showInfo\ntitle My  Title\naccTitle: Accessible\naccDescr: A description")?, scene.Options {}, scene.TableMeasure {})
+    assert s.title == .Some("Accessible")
+    assert s.descr == .Some("A description")
+    assert s.height > 40.0
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("My Title")
+}
+
+test "accDescr block form joins lines" {
+    let src = scene.read("info\naccDescr { first line\n second  line }")?
+    let m = parse(src)?
+    assert m.acc_descr == .Some("first line\nsecond line")
+    let s = draw(m, src, scene.Options {}, scene.TableMeasure {})
+    assert s.descr == .Some("first line\nsecond line")
+    assert scene.check(s).is_empty()
+}
+
+test "front matter title and bad input with line numbers" {
+    let src = scene.read("---\ntitle: From matter\n---\ninfo")?
+    let m = parse(src)?
+    assert m.title == .Some("From matter")
+    assert_syntax_err("info\nfoo\n", 2)
+    assert_syntax_err("info\naccTitle nope", 2)
+    assert_syntax_err("info\naccDescr { never closed", 2)
+    assert_syntax_err("info showInfo extra", 1)
+}
+
+test "random valid info diagrams pass the checker" (seed: u64, mut random: std.Tape) {
+    let iter: u64 = 0
+    while iter < 20 {
+        let text = "info\n"
+        if random.pick(2) == 0 { text.push("showInfo\n") }
+        let words = ["a", "b c", "long title", "x"]
+        if random.pick(2) == 0 {
+            let w = words[random.pick(4)]
+            let n = random.pick(99)
+            text.push("title $w $n\n")
+        }
+        if random.pick(3) == 0 {
+            let n = random.pick(1000)
+            text.push("accTitle: $n\n")
+        }
+        if random.pick(3) == 0 {
+            let n = random.pick(1000)
+            text.push("accDescr: $n\n")
+        }
+        if random.pick(4) == 0 { text.push("accDescr { one\n two }\n") }
+        let s = drawn(text) catch {
+            e => { dbg("random info failed: ${e.message()} for $text"); assert false; scene.Scene { kind: "info", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        for f in faults { dbg("random info fault: $f for $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+test "mutated info text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = [
+        "info\n",
+        "info showInfo\n",
+        "info\ntitle T\naccTitle: A\naccDescr: D\n",
+        "info\naccDescr { one\n two }\n",
+    ]
+    let fragments = ["", "\n", "title ", "accTitle:", "accDescr", "{", "}", "%%", "---", "x", "\"", "<b>", "🚀", ":", " showInfo"]
+    let iter: u64 = 0
+    while iter < 40 {
+        let text = bases[random.pick(bases.len())].clone()
+        let edits = random.pick(4) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            if kind == 0 {
+                next.push(text[0..cut].clone())
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            } else if kind == 1 {
+                next.push(text[0..cut].clone())
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

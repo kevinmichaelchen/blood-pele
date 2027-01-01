@@ -1,0 +1,419 @@
+namespace er
+
+priv fn drawn_er<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)?
+}
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn_er(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn count_sub(hay: str, pat: str) -> u64 {
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos <= hay.len() {
+        let at = hay.find_from(pat, pos) catch { NotFound => break }
+        n += 1
+        pos = at + pat.len()
+    }
+    n
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn node_bounds(s: scene.Scene) -> Vec<scene.Rect> {
+    let out: Vec<scene.Rect> = []
+    for item in s.items {
+        if item is .Open(g) && g.role == .Node && g.bounds is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+priv fn label_bounds(s: scene.Scene) -> Vec<scene.Rect> {
+    let out: Vec<scene.Rect> = []
+    for item in s.items {
+        if item is .Open(g) && g.role == .Label && g.bounds is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+priv fn text_xs(s: scene.Scene, target: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for item in s.items {
+        if item is .Text(t) && t.text == target { out.push(t.x) }
+    }
+    out
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {}) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "entities keep attributes in aligned columns with keys and comments" {
+    let text = "erDiagram\n CUSTOMER {\n string name\n string email PK\n int id PK, FK \"owner id\"\n }\n"
+    let m = model_of(text)?
+    assert m.entities.len() == 1
+    let e = m.entities[0]
+    assert e.id == "CUSTOMER"
+    assert e.attributes.len() == 3
+    assert e.attributes[0].type_name == "string" && e.attributes[0].name == "name"
+    assert e.attributes[1].type_name == "string"
+    assert e.attributes[1].keys.len() == 1 && e.attributes[1].keys[0] == "PK"
+    assert e.attributes[2].keys.len() == 2 && e.attributes[2].keys[1] == "FK"
+    assert e.attributes[2].comment == "owner id"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("CUSTOMER")
+    assert svg.contains("owner id")
+    assert svg.contains("PK, FK")
+    let type_xs = text_xs(s, "string")
+    // Both string rows use the same left edge.
+    assert type_xs.len() >= 2
+    assert std.f64.abs(type_xs[0] - type_xs[1]) < 0.01
+}
+
+test "aliases replace the displayed entity name" {
+    let text = "erDiagram\n p[Person] {\n string firstName\n }\n a[\"Customer Account\"] {\n string email\n }\n p ||--o| a : has\n"
+    let m = model_of(text)?
+    assert m.entities[0].id == "p" && m.entities[0].alias == "Person"
+    assert m.entities[1].alias == "Customer Account"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("Person")
+    assert svg.contains("Customer Account")
+    assert svg.contains("has")
+}
+
+test "every crow's-foot cardinality and line style parses and draws" {
+    let text = "erDiagram\n"
+    text.push(" A ||--|| B : one\n")
+    text.push(" B |o..o| C : optional\n")
+    text.push(" C }|--|{ D : many\n")
+    text.push(" D }o--o{ E : manyzero\n")
+    text.push(" E 0+--1+ F : numeric\n")
+    text.push(" F u--|| G : parent\n")
+    let m = model_of(text)?
+    assert m.relationships.len() == 6
+    assert m.relationships[0].card_a == .OnlyOne && m.relationships[0].card_b == .OnlyOne && m.relationships[0].identifying
+    assert m.relationships[1].card_a == .ZeroOrOne && m.relationships[1].card_b == .ZeroOrOne && !m.relationships[1].identifying
+    assert m.relationships[2].card_a == .OneOrMore && m.relationships[2].card_b == .OneOrMore && m.relationships[2].identifying
+    assert m.relationships[3].card_a == .ZeroOrMore && m.relationships[3].card_b == .ZeroOrMore
+    assert m.relationships[4].card_a == .ZeroOrMore && m.relationships[4].card_b == .OneOrMore
+    assert m.relationships[5].card_a == .MdParent && m.relationships[5].card_b == .OnlyOne
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 6
+    let svg = scene.to_svg(s)
+    assert svg.contains("stroke-dasharray")
+    assert svg.contains("<ellipse")
+    assert svg.contains("optional")
+    let only = scene.to_svg(drawn_table("erDiagram\n A ||--|| B : solid\n")?)
+    assert !only.contains("stroke-dasharray")
+}
+
+test "word cardinality forms match Mermaid's spellings" {
+    let text = "erDiagram\n"
+    text.push(" A one to zero or more B : a\n")
+    text.push(" B one or zero optionally to zero or one C : b\n")
+    text.push(" C one or more to one or many D : c\n")
+    text.push(" D zero or more to zero or many E : d\n")
+    text.push(" E only one to zero or one F : e\n")
+    text.push(" F many(0) optionally to many(1) G : f\n")
+    text.push(" G many to many H : g\n")
+    text.push(" H 1 to 1 I : h\n")
+    let m = model_of(text)?
+    assert m.relationships.len() == 8
+    assert m.relationships[0].card_a == .OnlyOne
+    assert m.relationships[0].card_b == .ZeroOrMore && m.relationships[0].identifying
+    assert m.relationships[1].card_a == .ZeroOrOne && !m.relationships[1].identifying
+    assert m.relationships[1].card_b == .ZeroOrOne
+    assert m.relationships[2].card_a == .OneOrMore && m.relationships[2].card_b == .OneOrMore
+    assert m.relationships[3].card_a == .ZeroOrMore && m.relationships[3].card_b == .ZeroOrMore
+    assert m.relationships[4].card_a == .OnlyOne && m.relationships[4].card_b == .ZeroOrOne
+    assert m.relationships[5].card_a == .ZeroOrMore && !m.relationships[5].identifying
+    assert m.relationships[5].card_b == .OneOrMore
+    assert m.relationships[6].card_a == .ZeroOrMore && m.relationships[6].card_b == .ZeroOrMore
+    assert m.relationships[7].card_a == .OnlyOne && m.relationships[7].card_b == .OnlyOne && m.relationships[7].identifying
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 8
+}
+
+test "subgraphs nest, take directions and carry edges" {
+    let text = "erDiagram\n direction LR\n subgraph TOP\n direction TB\n subgraph B1\n direction RL\n I1 ||--|| F1 : links\n end\n end\n A ||--|| TOP : links\n TOP ||--|| B : links\n"
+    let m = model_of(text)?
+    assert m.direction == .Lr
+    assert m.subgraphs.len() == 2
+    let top_i = find_subgraph(m, "TOP") ?? 999
+    let b1_i = find_subgraph(m, "B1") ?? 999
+    assert top_i < m.subgraphs.len() && b1_i < m.subgraphs.len()
+    assert m.subgraphs[top_i].direction == .Some(.Tb)
+    assert m.subgraphs[b1_i].direction == .Some(.Rl)
+    assert m.subgraphs[top_i].nodes.len() == 1 && m.subgraphs[top_i].nodes[0] == "B1"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Cluster) == 2
+    assert count_role(s, .Edge) == 3
+}
+
+priv fn find_subgraph(m: Model, id: str) -> Option<u64> {
+    for i in 0..m.subgraphs.len() { if m.subgraphs[i].id == id { return .Some(i) } }
+    .None
+}
+
+test "classDef, class and style affect entities safely" {
+    let text = "erDiagram\n CAR {\n string id\n }\n PERSON {\n string name\n }\n HOUSE:::hot\n classDef default fill:#eee\n classDef hot fill:#f96\n class CAR hot\n style CAR stroke:#0f0,stroke-width:3px\n HOUSE ||--|| CAR : owns\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("#ff9966")
+    assert svg.contains("#eeeeee")
+    assert svg.contains("#00ff00")
+    assert svg.contains("stroke-width=\"3\"")
+    let unsafe = "erDiagram\n A {\n string x\n }\n style A fill:var(--color-red),fill:rgb(1,2,3)\n classDef c stroke-dasharray: 9,5,animation: dash 2s;\n class A c\n"
+    let us = drawn_table(unsafe)?
+    assert scene.check(us).is_empty()
+    let usvg = scene.to_svg(us)
+    assert usvg.contains("#010203")
+    assert !usvg.contains("color-red")
+    assert !usvg.contains("url(")
+    assert !usvg.contains("animation")
+    assert usvg.contains("stroke-dasharray")
+}
+
+test "config spacing and direction work" {
+    let near = drawn_table("%%{init: {\"er\": {\"nodeSpacing\": 10, \"rankSpacing\": 10}}}%%\nerDiagram\n direction LR\n A ||--|| B : x\n")?
+    let far = drawn_table("%%{init: {\"er\": {\"nodeSpacing\": 200, \"rankSpacing\": 200}}}%%\nerDiagram\n direction LR\n A ||--|| B : x\n")?
+    assert near.width < far.width
+    assert model_of("erDiagram\n direction BT\n A ||--|| B : x\n")?.direction == .Bt
+    assert model_of("erDiagram\n direction RL\n A ||--|| B : x\n")?.direction == .Rl
+    assert model_of("erDiagram\n direction TB\n A ||--|| B : x\n")?.direction == .Tb
+}
+
+test "titles, accessibility text and internal links" {
+    let text = "---\ntitle: <b>Orders</b> &amp; More\n---\nerDiagram\n CUSTOMER ||--o{ ORDER : places\n accTitle: Accessible name\n accDescr {\n  First line\n  Second line\n }\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("<title>Accessible name</title>")
+    assert svg.contains("<desc>First line\nSecond line</desc>")
+    assert svg.contains("Orders")
+    assert svg.contains("&amp; More")
+    let linked = drawn_table("erDiagram\n classDef internal-link fill:#fff\n CUSTOMER:::internal-link\n")?
+    assert scene.check(linked).is_empty()
+    assert scene.to_svg(linked).contains("<a href=\"CUSTOMER\" rel=\"noopener\">")
+    let bad = drawn_table("erDiagram\n classDef internal-link fill:#fff\n a[\"javascript:alert(1)\"]:::internal-link\n")?
+    let bsvg = scene.to_svg(bad)
+    assert !bsvg.contains("href=\"javascript:")
+}
+
+test "syntax errors name their line" {
+    assert_syntax_err("erDiagram\n CUSTOMER {\n string name\n", 2)
+    assert_syntax_err("erDiagram\n subgraph S\n CUSTOMER\n", 2)
+    assert_syntax_err("erDiagram\n A || B : x\n", 2)
+    assert_syntax_err("erDiagram\n A ||--o{ B\n", 2)
+    assert_syntax_err("erDiagram\n \"unterminated\n", 2)
+    assert_syntax_err("erDiagram\n end\n", 2)
+    assert_syntax_err("erDiagram\n direction XX\n", 2)
+}
+
+test "max width tightens and turns without clipping" {
+    let text = "erDiagram\n direction LR\n A ||--o{ B : places\n B ||--|{ C : holds\n"
+    let nat = drawn_table(text)?
+    assert scene.check(nat).is_empty()
+    let fitted = drawn_table(text, scene.Options { max_width: .Some(150.0) })?
+    assert fitted.width <= 150.0
+    assert fitted.width < nat.width
+    assert scene.check(fitted).is_empty()
+    let bounds = node_bounds(fitted)
+    assert bounds.len() == 3
+    assert bounds[1].y > bounds[0].y
+    let tiny = drawn_table(text, scene.Options { max_width: .Some(30.0) })?
+    assert scene.check(tiny).is_empty()
+    assert tiny.width > 0.0
+}
+
+test "Pele issue 152 styles are safe in ER diagrams" {
+    let s = drawn_table("erDiagram\n A {\n string x\n }\n style A fill:var(--color-red)\n")?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("color-red")
+    assert !svg.contains("var(--color-red)")
+    let rgb = drawn_table("erDiagram\n A {\n string x\n }\n style A fill:rgb(1,2,3)\n")?
+    assert scene.to_svg(rgb).contains("#010203")
+}
+
+test "Pele issue 119 self relationship labels do not shrink the drawing" {
+    let plain = drawn_table("erDiagram\n A ||--|| B : x\n B ||--|| B : l1<br>l2<br>l3<br>l4<br>l5<br>l6\n B ||--|| C : y\n")?
+    let none = drawn_table("erDiagram\n A ||--|| B : x\n B ||--|| C : y\n")?
+    assert scene.check(plain).is_empty()
+    assert scene.check(none).is_empty()
+    assert plain.height >= none.height
+}
+
+test "Pele issue 128 edges to subgraphs are visible" {
+    let text = "erDiagram\n subgraph title1\n A1 ||--|| A2 : links\n end\n subgraph title2\n B1 ||--|| B2 : links\n end\n title1 ||--|| title2 : joins\n"
+    let s = drawn_table(text)?
+    assert s.width > 0.0
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 3
+    assert scene.to_svg(s).contains("M")
+}
+
+test "Pele issue 170 parallel edges keep labels clear of boxes" {
+    let text = "erDiagram\n A ||--|| B : one\n A ||--o{ B : two\n A }|..|{ B : three\n A ||--|| C : four\n C ||--|| B : five\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 5
+    let labels = label_bounds(s)
+    let boxes = node_bounds(s)
+    for l in labels {
+        for b in boxes { assert !l.grow(-0.5).overlaps(b.grow(-0.5)) }
+    }
+}
+
+test "Pele issue 124 emoji labels stay inside boxes" {
+    let s = drawn_table("erDiagram\n A {\n string 👩‍💻 \"🚀 wide comment text\"\n }\n")?
+    assert scene.check(s).is_empty()
+    assert scene.to_svg(s).contains("👩‍💻")
+}
+
+test "deterministic output" {
+    let text = "erDiagram\n A ||--o{ B : places\n B {\n string x PK\n }\n"
+    assert scene.to_svg(drawn_table(text)?) == scene.to_svg(drawn_table(text)?)
+}
+
+test "random valid ER diagrams parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let cards = ["||", "|o", "o|", "}|", "}o", "|{", "o{", "0+", "1+", "one", "only one", "zero or one", "one or zero", "one or more", "one or many", "zero or more", "zero or many", "many", "many(0)", "many(1)"]
+    let lines = ["--", "..", "to", "optionally to"]
+    let dirs = ["TB", "BT", "LR", "RL"]
+    let keys = ["PK", "FK", "UK", "PK, FK"]
+    let rounds: u64 = 20
+    let iter: u64 = 0
+    while iter < rounds {
+        let n = random.pick(6) + 2
+        let text = "erDiagram\n"
+        text.push(" direction ${dirs[random.pick(dirs.len())]}\n")
+        let use_sub = random.pick(2) == 0
+        if use_sub { text.push(" subgraph G1\n") }
+        for i in 0..n {
+            let alias = if random.pick(4) == 0 { "[E${i}_alias]" } else { "" }
+            let cls = if random.pick(4) == 0 { ":::hot" } else { "" }
+            let attrs = random.pick(4)
+            if attrs == 0 {
+                text.push(" E${i}${alias}${cls}\n")
+            } else {
+                text.push(" E${i}${alias}${cls} {\n")
+                for a in 0..attrs {
+                    let key = if random.pick(2) == 0 { " ${keys[random.pick(keys.len())]}" } else { "" }
+                    let comment = if random.pick(3) == 0 { " \"note ${a}\"" } else { "" }
+                    text.push(" string f${a}${key}${comment}\n")
+                }
+                text.push(" }\n")
+            }
+        }
+        if use_sub { text.push(" end\n") }
+        if random.pick(3) == 0 { text.push(" classDef hot fill:#eef,stroke-width:2px\n") }
+        if random.pick(4) == 0 { text.push(" style E0 fill:#fee\n") }
+        let edges = random.pick(8) + 1
+        for e in 0..edges {
+            let a = random.pick(n)
+            let b = random.pick(n)
+            let cl = cards[random.pick(cards.len())]
+            let cr = cards[random.pick(cards.len())]
+            let line = lines[random.pick(lines.len())]
+            text.push(" E${a} ${cl} ${line} ${cr} E${b} : rel${e}\n")
+        }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(140.0 + random.pick(300).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => {
+                dbg("random er failed for: ${text.clone()}")
+                assert false
+                scene.Scene { kind: "er", width: 1.0, height: 1.0 }
+            }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("random er faults: ${faults[0].clone()} for: ${text.clone()}") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+test "mutated ER text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_er_inputs()
+    let fragments = ["||--o{", "}o..o{", "}|--|{", "|o--o|", "0+--1+", " : ", "\"", "`", "{", "}", "[", "]", "subgraph S\n", "end\n", "direction LR\n", "classDef c fill:#f00\n", "style A fill:#0f0\n", "class A c\n", "PK, FK", "many(0)", "directory", "optionally to", "%", "\n", ":::", "123", "u--"]
+    let rounds: u64 = 40
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(6)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        let ok = mutated_ok(text)
+        if !ok { dbg("er mutation trapped: ${text.clone()}") }
+        assert ok
+        iter += 1
+    }
+}

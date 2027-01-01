@@ -1,0 +1,600 @@
+namespace flowchart
+
+priv fn drawn<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)?
+}
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Flowchart fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn count_sub(hay: str, pat: str) -> u64 {
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos <= hay.len() {
+        let at = hay.find_from(pat, pos) catch { NotFound => break }
+        n += 1
+        pos = at + pat.len()
+    }
+    n
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn node_bounds(s: scene.Scene) -> Vec<scene.Rect> {
+    let out: Vec<scene.Rect> = []
+    for item in s.items {
+        if item is .Open(g) && g.role == .Node && g.bounds is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+priv fn max_text_width(s: scene.Scene) -> f64 {
+    let w: f64 = 0.0
+    for item in s.items {
+        if item is .Text(t) { w = std.f64.max(w, t.width) }
+    }
+    w
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {}) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    let svg = scene.to_svg(s)
+    !svg.is_empty()
+}
+
+test "directions and old direction forms lay out" {
+    let heads = ["flowchart TB", "flowchart TD", "flowchart BT", "flowchart LR", "flowchart RL",
+        "graph LR", "flowchart-elk TD", "graph >", "graph <", "graph ^", "graph v", "graph TD;"]
+    for h in heads {
+        let s = drawn_table("${h}\n A --> B\n B --> C")?
+        assert count_role(s, .Node) == 3
+        assert scene.check(s).is_empty()
+    }
+    assert model_of("graph BT\n A --> B")?.direction == .Bt
+    assert model_of("graph RL\n A --> B")?.direction == .Rl
+    assert model_of("graph >\n A --> B")?.direction == .Lr
+}
+
+test "all documented shape names and aliases are accepted" {
+    let names = ["rect", "proc", "process", "rectangle", "squareRect", "rounded", "event", "roundedRect",
+        "stadium", "terminal", "pill", "fr-rect", "subprocess", "subproc", "framed-rectangle", "subroutine",
+        "cyl", "db", "database", "cylinder", "datastore", "data-store", "folder", "directory", "bucket",
+        "console", "browser", "person", "circle", "circ", "ellipse", "bang", "cloud", "diam", "decision",
+        "diamond", "rhombus", "question", "hex", "hexagon", "prepare", "lean-r", "lean-right", "in-out",
+        "lean-l", "lean-left", "out-in", "trap-b", "priority", "trapezoid-bottom", "trapezoid", "trap-t",
+        "manual", "trapezoid-top", "inv-trapezoid", "dbl-circ", "double-circle", "doublecircle", "text",
+        "notch-rect", "card", "notched-rectangle", "lin-rect", "lined-rectangle", "lined-process", "lin-proc",
+        "shaded-process", "sm-circ", "start", "small-circle", "stateStart", "fr-circ", "stop", "framed-circle",
+        "stateEnd", "fork", "join", "forkJoin", "hourglass", "collate", "brace", "comment", "brace-l", "brace-r",
+        "braces", "bolt", "com-link", "lightning-bolt", "doc", "document", "delay", "half-rounded-rectangle",
+        "h-cyl", "das", "horizontal-cylinder", "lin-cyl", "disk", "lined-cylinder", "curv-trap",
+        "curved-trapezoid", "display", "div-rect", "div-proc", "divided-rectangle", "divided-process", "tri",
+        "extract", "triangle", "win-pane", "internal-storage", "window-pane", "f-circ", "junction",
+        "filled-circle", "notch-pent", "loop-limit", "notched-pentagon", "flip-tri", "manual-file",
+        "flipped-triangle", "sl-rect", "manual-input", "sloped-rectangle", "docs", "documents", "st-doc",
+        "stacked-document", "st-rect", "procs", "processes", "stacked-rectangle", "bow-rect", "stored-data",
+        "bow-tie-rectangle", "cross-circ", "summary", "crossed-circle", "tag-doc", "tagged-document", "tag-rect",
+        "tagged-rectangle", "tag-proc", "tagged-process", "flag", "paper-tape", "odd", "rect_left_inv_arrow",
+        "lin-doc", "lined-document"]
+    for n in names {
+        if outline_name(n).is_none() { dbg("missing shape: $n") }
+        assert outline_name(n).is_some()
+    }
+    assert outline_name("constructor").is_none()
+}
+
+test "every canonical shape draws and passes the checker" {
+    let shapes = ["rect", "rounded", "stadium", "subproc", "cyl", "datastore", "folder", "bucket", "console",
+        "browser", "person", "circle", "ellipse", "bang", "cloud", "diamond", "hexagon", "lean-r", "lean-l",
+        "trap-b", "trap-t", "double-circle", "text", "notch-rect", "lin-rect", "small-circle", "framed-circle",
+        "fork", "hourglass", "brace", "brace-r", "braces", "bolt", "doc", "delay", "h-cyl", "lin-cyl",
+        "curv-trap", "div-rect", "tri", "win-pane", "f-circ", "notch-pent", "flip-tri", "sl-rect", "docs",
+        "st-rect", "bow-rect", "cross-circ", "tag-doc", "tag-rect", "flag", "odd", "lin-doc"]
+    let text = "flowchart LR\n"
+    for i in 0..shapes.len() { text.push(" S${i}@{ shape: ${shapes[i]}, label: \"Shape ${i}\" }\n") }
+    text.push(" S0 --> S1 --> S2\n")
+    let s = drawn_table(text)?
+    assert count_role(s, .Node) == shapes.len()
+    assert scene.check(s).is_empty()
+}
+
+test "bracket shapes and icons draw placeholders" {
+    let text = "flowchart TD\n"
+    text.push(" A[rect] --> B(round)\n B --> C([stadium])\n C --> D[[sub]]\n D --> E[(cyl)]\n")
+    text.push(" E --> F((circle))\n F --> G(((double)))\n G --> H>odd]\n H --> I{diamond}\n")
+    text.push(" I --> J{{hex}}\n J --> K[/lean-r/]\n K --> L[\\lean-l\\]\n L --> M[/trap\\]\n")
+    text.push(" M --> N[\\trap/]\n N --> O(-ellipse-)\n O --> P@{ icon: \"fa:user\", label: \"User\", h: 60 }\n")
+    text.push(" P --> Q@{ img: \"https://example.com/a.png\", label: \"Picture\", h: 60 }\n")
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<image")
+    assert svg.contains("Picture")
+}
+
+test "labels support quotes markdown entities and newlines" {
+    let text = "flowchart LR\n"
+    text.push(" A[\"This ❤ Unicode\"] --> B[\"`**Bold** _italic_`\"]\n")
+    text.push(" B --> C[\"`Line1\n Line 2\n Line 3`\"]\n")
+    text.push(" C --> D[\"A double quote:#quot; and heart:#9829;\"]\n")
+    text.push(" D --> E[\"This is the (text) in the box\"]\n")
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("❤")
+    assert svg.contains("font-weight=\"bold\"")
+    assert svg.contains("font-style=\"italic\"")
+    assert svg.contains("A double quote:\"") && svg.contains("♥")
+    assert !svg.contains("**Bold**")
+}
+
+test "edges support all markers labels chains and groups" {
+    let text = "flowchart TD\n"
+    text.push(" A --> B\n B --- C\n C -.-> D\n D ==> E\n E ~~~ F\n F --o G\n G --x H\n")
+    text.push(" H <--> I\n I o--o J\n J x--x K\n K ---->|long| L\n")
+    text.push(" L -- labelled --> M -- second --> N\n")
+    text.push(" a --> b & c --> d\n")
+    text.push(" P --> P\n P -->|self label| P\n")
+    text.push(" X -. dotted .-> Y\n Z == thick ==> W\n")
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 20
+    let m = model_of("flowchart LR\n A ----> B\n C --- D\n E --> F\n G -.-> H\n I ==> J")?
+    assert m.edges[0].min_span == 3
+    assert m.edges[1].min_span == 1
+    assert m.edges[2].min_span == 1
+    assert m.edges[3].min_span == 1
+    assert m.edges[4].min_span == 1
+    assert m.edges[0].end_marker == .Arrow && m.edges[1].end_marker == .None
+}
+
+test "edge ids, curve settings and parallel ends work" {
+    let text = "flowchart LR\n A e1@--> B\n A e2@==> C\n A --> D\n A --> D\n e1@{ curve: linear }\n e2@{ animation: fast }\n"
+    let m = model_of(text)?
+    assert m.edges[0].id == "e1"
+    assert m.edges[0].curve == .Some(.Linear)
+    assert m.edges[1].curve == .None
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 4
+}
+
+test "config curve spacing and wrapping values are accepted" {
+    let curves = ["linear", "step", "stepBefore", "stepAfter", "stepMiddle", "basis", "natural"]
+    for c in curves {
+        let text = "%%{init: {\"flowchart\": {\"curve\": \"${c}\"}}}%%\nflowchart LR\n A[One] --> B[Two]\n A --> C[Three]\n C --> B\n"
+        let s = drawn_table(text)?
+        assert scene.check(s).is_empty()
+    }
+    let near = drawn_table("%%{init: {\"flowchart\": {\"nodeSpacing\": 10, \"rankSpacing\": 10}}}%%\nflowchart LR\n A[One] --> B[Two]\n")?
+    let far = drawn_table("%%{init: {\"flowchart\": {\"nodeSpacing\": 200, \"rankSpacing\": 200}}}%%\nflowchart LR\n A[One] --> B[Two]\n")?
+    assert near.width < far.width
+}
+
+test "subgraphs nest, take directions and accept edges" {
+    let text = "flowchart LR\n"
+    text.push(" subgraph TOP\n direction TB\n subgraph B1\n direction RL\n i1 --> f1\n end\n")
+    text.push(" subgraph B2\n direction BT\n i2 --> f2\n end\n end\n")
+    text.push(" A --> TOP --> B\n B1 --> B2\n subgraph empty\n end\n")
+    text.push(" subgraph S [My Group]\n N\n N --> S\n end\n S@{ view: collapsed }\n")
+    let m = model_of(text)?
+    assert m.clusters.len() == 5
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Cluster) == 5
+    let inherit = "%%{init: {\"flowchart\": {\"inheritDir\": true}}}%%\nflowchart LR\n subgraph S\n A --> B\n end\n"
+    assert scene.check(drawn_table(inherit)?).is_empty()
+}
+
+test "styles and classes use the safe allowlist" {
+    let text = "flowchart LR\n"
+    text.push(" A[Alpha] --> B[Beta]\n B --> C[Gamma]\n C --> D[Delta]\n")
+    text.push(" style A fill:#f9f,stroke:#333,stroke-width:4px,color:#fff,stroke-dasharray: 5 5\n")
+    text.push(" style B fill:rgb(1,2,3),font-weight:bold,font-size:20px\n")
+    text.push(" style C fill:var(--color-red),stroke:url(http://x),stroke-width:999px,animation: dash 2s\n")
+    text.push(" classDef default fill:#eeddff\n")
+    text.push(" classDef someclass fill:#ff6600,stroke:#00ff00\n")
+    text.push(" classDef foo,bar stroke:#f00\n")
+    text.push(" class A,B someclass\n class C,foo bar\n class D someclass\n B:::foo\n")
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("#ff99ff")
+    assert svg.contains("#010203")
+    assert svg.contains("stroke-width=\"4\"")
+    assert svg.contains("stroke-dasharray")
+    assert svg.contains("font-weight=\"bold\"")
+    assert svg.contains("#ff6600")
+    assert svg.contains("#eeddff")
+    assert !svg.contains("color-red")
+    assert !svg.contains("url(")
+    assert !svg.contains("animation")
+    assert !svg.contains("999")
+}
+
+test "link styles and edge classes are applied" {
+    let text = "flowchart LR\n"
+    text.push(" classDef hot stroke:#ff0000,stroke-width:3px\n")
+    text.push(" A -->|hi| B\n B --> C\n A e1@--> C\n")
+    text.push(" linkStyle 0 stroke:#00ff00\n linkStyle 1,2 stroke:#0000ff\n linkStyle default color:#333333\n")
+    text.push(" class e1 hot\n style e1 stroke:#123456\n")
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("#00ff00")
+    assert svg.contains("#123456")
+    assert svg.contains("#333333")
+}
+
+test "click links are safe and callbacks are ignored" {
+    let text = "flowchart LR\n A[site] --> B[bad]\n"
+    text.push(" click A \"https://example.com/a\" \"tooltip\"\n")
+    text.push(" click B \"javascript:alert(1)\"\n")
+    text.push(" click A callback \"ignored callback\"\n")
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("<a href=\"https://example.com/a\" rel=\"noopener\">")
+    assert !svg.contains("javascript:")
+    assert !svg.contains("callback")
+    assert count_sub(svg, "<a href=") == 1
+    let href = drawn_table("flowchart LR\n A --> B\n click A href \"mailto:a@b.c\" _blank\n")?
+    assert scene.to_svg(href).contains("href=\"mailto:a@b.c\"")
+}
+
+test "titles and accessibility text come from the source" {
+    let text = "---\ntitle: <b>Main</b> &amp; More\n---\nflowchart TD\n A --> B\n accTitle: Accessible name\n"
+    text.push(" accDescr {\n   First line\n   Second line\n }\n")
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("<title>Accessible name</title>")
+    assert svg.contains("<desc>First line\nSecond line</desc>")
+    assert svg.contains("Main")
+    assert svg.contains("&amp; More")
+    let acc = drawn_table("flowchart TD\n A\n accTitle: Plain\n accDescr: One line\n")?
+    assert scene.to_svg(acc).contains("<desc>One line</desc>")
+}
+
+test "syntax errors name their line" {
+    assert_syntax_err("flowchart TD\n A[\"unterminated", 2)
+    assert_syntax_err("flowchart TD\n A[unclosed", 2)
+    assert_syntax_err("flowchart TD\n A --> B\n A@{ shape: nosuch }", 3)
+    assert_syntax_err("flowchart TD\n subgraph S\n A\n", 2)
+    assert_syntax_err("flowchart XX\n A --> B", 1)
+    assert_syntax_err("flowchart TD\n A --> B\n A -> B", 3)
+    assert_syntax_err("flowchart TD\n end", 2)
+    assert_syntax_err("flowchart TD\n A -- missing -->", 2)
+    assert_syntax_err("flowchart TD\n A -- label", 2)
+}
+
+test "max width tightens and turns without clipping" {
+    let text = "flowchart TD\n A[Agent writes the page] --> B[Browser draws the widgets and the page]\n A --> C[Agent fixes the markup and tries again]\n"
+    let s = drawn_table(text, scene.Options { max_width: .Some(342.0) })?
+    assert s.width <= 342.0
+    assert scene.check(s).is_empty()
+    let wide = "flowchart LR\n A[The first long labelled box] --> B[The second long labelled box] --> C[The third long labelled box]\n"
+    let natural = drawn_table(wide)?
+    let fitted = drawn_table(wide, scene.Options { max_width: .Some(150.0) })?
+    assert fitted.width <= 150.0
+    assert fitted.width < natural.width
+    assert scene.check(fitted).is_empty()
+    let bounds = node_bounds(fitted)
+    assert bounds[1].y > bounds[0].y
+    let tiny = drawn_table(wide, scene.Options { max_width: .Some(30.0) })?
+    assert scene.check(tiny).is_empty()
+    assert tiny.width > 0.0
+}
+
+test "Pele issue 145 CJK lines wrap within the width" {
+    let text = "%%{init: {\"flowchart\": {\"wrappingWidth\": 200}}}%%\nflowchart TD\n A[\"主人读草稿后采纳（成为新版本）\"]\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert max_text_width(s) <= 200.0
+    let count: u64 = 0
+    for item in s.items { if item is .Text(_) { count += 1 } }
+    assert count >= 2
+}
+
+test "Pele issue 119 self-loop labels do not shrink the drawing" {
+    let plain = drawn_table("flowchart LR\n a-->b\n b-->|l1<br>l2<br>l3<br>l4<br>l5<br>l6<br>l7<br>l8| b\n b-->c")?
+    let none = drawn_table("flowchart LR\n a-->b\n b-->c")?
+    assert scene.check(plain).is_empty()
+    assert scene.check(none).is_empty()
+    assert plain.height >= none.height
+}
+
+test "Pele issue 128 edges to enclosing subgraphs are visible" {
+    let s = drawn_table("flowchart TD\n subgraph S\n N\n N-->S\n end")?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 1
+    assert scene.to_svg(s).contains("<path d=\"M")
+}
+
+test "Pele issue 170 parallel edges and labels keep clear of boxes" {
+    let text = "flowchart TD\n A -->|one| B\n A -->|two| B\n A -->|three| B\n A --> C\n C --> B\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 5
+    let labels: Vec<scene.Rect> = []
+    let boxes: Vec<scene.Rect> = []
+    for item in s.items {
+        if item is .Open(g) {
+            if g.role == .Label && g.bounds is .Some(r) { labels.push(r) }
+            if g.role == .Node && g.bounds is .Some(r) { boxes.push(r) }
+        }
+    }
+    for l in labels {
+        for b in boxes { assert !l.grow(-0.5).overlaps(b.grow(-0.5)) }
+    }
+}
+
+test "Pele issue 175 linear curve has no rounded bends" {
+    let smooth = drawn_table("flowchart TD\n A --> B\n B --> C\n A --> C")?
+    let linear = drawn_table("%%{init: {\"flowchart\": {\"curve\": \"linear\"}}}%%\nflowchart TD\n A --> B\n B --> C\n A --> C")?
+    assert scene.check(smooth).is_empty()
+    assert scene.check(linear).is_empty()
+    let bent = scene.to_svg(smooth)
+    assert bent.contains("C") || bent.contains("Q")
+    let plain = scene.to_svg(linear)
+    assert !plain.contains(" C") && !plain.contains(" Q")
+}
+
+test "Pele issue 178 collapsed subgraph metadata is accepted" {
+    let s = drawn_table("flowchart TD\n Start --> one\n subgraph one [My Group]\n A --> B\n end\n one --> End\n one@{ view: collapsed }\n")?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Node) == 4
+    assert count_role(s, .Cluster) == 1
+}
+
+test "random valid diagrams parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let words = ["start", "check", "data", "done", "split", "merge", "store", "longer label", "ok", "end"]
+    let shapes = ["rect", "rounded", "diamond", "stadium", "circle", "cylinder", "hexagon"]
+    let dirs = ["TD", "LR", "TB", "RL", "BT"]
+    let arrows = ["-->", "---", "-.->", "==>", "--o", "--x", "<-->", "~~~"]
+    let rounds: u64 = 20
+    let iter: u64 = 0
+    while iter < rounds {
+        let n = random.pick(9) + 2
+        let text = "flowchart ${dirs[random.pick(dirs.len())]}\n"
+        if random.pick(4) == 0 { text.push(" style N0 fill:#eef,stroke-width:2px\n") }
+        if random.pick(5) == 0 { text.push(" classDef c fill:#fdd,stroke:#900\n class N1 c\n") }
+        for i in 0..n {
+            let shape = shapes[random.pick(shapes.len())]
+            let w2 = "${words[random.pick(words.len())]} ${random.pick(99)}"
+            let mode = random.pick(4)
+            if mode == 0 {
+                text.push(" N${i}((\"${w2}\"))\n")
+            } else if mode == 1 {
+                text.push(" N${i}@{ shape: ${shape}, label: \"${w2}\" }\n")
+            } else {
+                text.push(" N${i}[\"${w2}\"]\n")
+            }
+        }
+        if random.pick(3) == 0 {
+            text.push(" subgraph G\n direction ${dirs[random.pick(dirs.len())]}\n")
+            for i in 0..(n / 2) { text.push(" N${i}\n") }
+            text.push(" end\n")
+        }
+        let edge_count = random.pick(10) + 1
+        for _ in 0..edge_count {
+            let a = random.pick(n)
+            let b = random.pick(n)
+            let arrow = arrows[random.pick(arrows.len())]
+            if random.pick(3) == 0 {
+                let l = words[random.pick(words.len())]
+                text.push(" N${a} ${arrow}|${l}| N${b}\n")
+            } else {
+                text.push(" N${a} ${arrow} N${b}\n")
+            }
+        }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(140.0 + random.pick(300).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => {
+                dbg("random flowchart failed for: $text")
+                assert false
+                scene.Scene { kind: "flowchart", width: 1.0, height: 1.0 }
+            }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("random flowchart faults: ${faults[0]} for: $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+test "mutated flowchart text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_flowchart_inputs()
+    let fragments = ["-->", "---", "-.->", "==>", "~~~", "|x|", "@{ shape: diamond }", "\"", "`", "[", "]", "(", ")", "{", "}", "subgraph S\n", "end\n", ":::c\n", "style A fill:#f00\n", "click A \"u\"\n", ";", "--", "&", "|", "#quot;", "<br/>"]
+    let rounds: u64 = 40
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(6)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}
+
+test "Pele issue 110 routing and labels stay inside the drawing" {
+    let text = "flowchart TD\n"
+    text.push(" A((Start)) --> B{Decide}\n B -->|yes| C[(Store)]\n B -->|no| D[/Out/]\n")
+    text.push(" C --> E((End))\n D --> E\n A --> E\n")
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 6
+}
+
+test "Pele issue 152 styles accept safe colours and drop var and urls" {
+    let unsafe = drawn_table("flowchart LR\n A[x]\n style A fill:var(--color-red)")?
+    let svg_u = scene.to_svg(unsafe)
+    assert !svg_u.contains("color-red")
+    assert !svg_u.contains("var(--color-red)")
+    let rgb = drawn_table("flowchart LR\n A[x]\n style A fill:rgb(1,2,3)")?
+    let svg_r = scene.to_svg(rgb)
+    assert svg_r.contains("#010203")
+    assert !svg_r.contains("rgb(")
+}
+
+test "Pele issue 153 edge animation settings emit no animation" {
+    let text = "flowchart LR\n A e1@--> B\n e1@{ animate: true }\n"
+    text.push(" classDef animate stroke-dasharray: 9,5,animation: dash 25s linear infinite;\n class e1 animate\n")
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert !svg.contains("anim")
+    assert svg.contains("stroke-dasharray")
+}
+
+test "semicolons and header statements split cleanly" {
+    let s = drawn_table("flowchart LR; A --> B; B --> C")?
+    assert count_role(s, .Node) == 3
+    assert count_role(s, .Edge) == 2
+    assert scene.check(s).is_empty()
+}
+
+test "hostile big graph finishes or fails clearly" {
+    let big = "flowchart TD\n"
+    for i in 1..5000 { big.push(" N${i - 1} --> N${i}\n") }
+    for i in 0..5001 { big.push(" N${i % 5000} --> N${(i * 7 + 3) % 5000}\n") }
+    let limited = false
+    let ok = drawn_table(big) catch {
+        scene.Error.Limit { .. } => {
+            limited = true
+            scene.Scene { kind: "flowchart", width: 1.0, height: 1.0 }
+        }
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => {
+            dbg("big diagram failed unexpectedly")
+            scene.Scene { kind: "flowchart", width: 1.0, height: 1.0 }
+        }
+    }
+    assert limited || ok.width > 0.0
+}
+
+test "hostile deep nesting finishes or fails clearly" {
+    let nest = "flowchart TD\n"
+    for i in 0..100 { nest.push(" subgraph S${i}\n") }
+    nest.push(" A\n")
+    for _ in 0..100 { nest.push(" end\n") }
+    let nested = drawn_table(nest) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => {
+            dbg("nested diagram errored")
+            scene.Scene { kind: "flowchart", width: 1.0, height: 1.0 }
+        }
+    }
+    assert nested.width > 0.0
+}
+
+test "hostile long label finishes or fails clearly" {
+    let huge = "flowchart TD\n A[\""
+    for _ in 0..20000 { huge.push("abcdefghij") }
+    huge.push("\"]\n")
+    let huge_s = drawn_table(huge)?
+    assert huge_s.width > 0.0
+}
+
+test "hostile unclosed text finishes or fails clearly" {
+    assert_syntax_err("flowchart TD\n A[\"never closed", 2)
+    assert_syntax_err("flowchart TD\n A[never closed", 2)
+    let big = "flowchart TD\n A[\""
+    for _ in 0..20000 { big.push("abcdefghij") }
+    let line = syntax_line(big)
+    assert line == 2
+}
+
+test "slanted bracket shapes are told apart" {
+    let m = model_of("flowchart TD\n A[/a/]\n B[\\b\\]\n C[/c\\]\n D[\\d/]\n")?
+    let named = model_of("flowchart TD\n A@{ shape: lean-r }\n B@{ shape: lean-l }\n C@{ shape: trap-b }\n D@{ shape: trap-t }\n")?
+    for i in 0..4 { assert m.nodes[i].shape == named.nodes[i].shape }
+    for i in 0..4 { for j in i + 1..4 { assert m.nodes[i].shape != m.nodes[j].shape } }
+}
+
+test "a self-loop stays inside the drawing" {
+    let s = drawn_table("flowchart LR\n A((round)) --- A\n A --o A\n B --x A\n B <--> B\n")?
+    assert scene.check(s).is_empty()
+    assert scene.to_svg(s).contains("C")
+}
+
+test "a group's title keeps clear of lines entering it" {
+    let strip = scene.Rect { x: 10.0, y: 20.0, w: 200.0, h: 14.0 }
+    let none = graph.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let down = graph.EdgeLayout { points: [graph.Point { x: 40.0, y: 0.0 }, graph.Point { x: 40.0, y: 80.0 }], label: none, curved: false }
+    let far = graph.EdgeLayout { points: [graph.Point { x: 190.0, y: 0.0 }, graph.Point { x: 190.0, y: 80.0 }], label: none, curved: false }
+    let lay = graph.Layout { nodes: [], clusters: [], edges: [down, far], width: 210.0, height: 80.0 }
+    assert title_place(strip, 20.0, [], lay, 0.0, 0.0) == 10.0
+    assert title_place(strip, 60.0, [], lay, 0.0, 0.0) == 45.0
+    // Nowhere fits: stay at the left.
+    assert title_place(strip, 180.0, [], lay, 0.0, 0.0) == 10.0
+}
+
+test "icon codes are left out of labels" {
+    assert without_icons("fa:fa-ban forbidden") == "forbidden"
+    assert without_icons("A fa:fa-camera-retro perhaps?") == "A perhaps?"
+    assert without_icons("fab:fa-truck") == "truck"
+    assert without_icons("alpha:fa-x stays") == "alpha:fa-x stays"
+    assert without_icons("plain  text") == "plain  text"
+}

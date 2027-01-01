@@ -1,0 +1,8 @@
+/// Mermaid ishikawa (fishbone) diagrams.
+Package {
+    name: "ishikawa"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scene" }]
+}

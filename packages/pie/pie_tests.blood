@@ -1,0 +1,87 @@
+namespace pie
+
+priv fn drawn(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, scene.TableMeasure {})
+}
+
+priv fn count(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.class == class { n += 1 } }
+    n
+}
+
+test "reads the documented example" {
+    let src = scene.read("pie showData title Pets\n    \"Dogs\" : 386\n    'Cats' : 85.5\n")?
+    let p = parse(src)?
+    assert p.show_data
+    assert p.title == .Some("Pets")
+    assert p.slices.len() == 2
+    assert p.slices[1].label == "Cats"
+    assert p.slices[1].value == 85.5
+}
+
+test "a bad slice names its line in the original text" {
+    let s = scene.read("---\ntitle: x\n---\npie\n\"a\" : 1\n\"b\" : -2")?
+    let _ = parse(s) catch { scene.Error.Syntax { line, .. } => { assert line == 6; return }, _ => { assert false; return } }
+    assert false
+}
+
+// Pele issue 162: twenty slices of 0.5% each vanished and left a gap.
+test "many tiny slices still fill the circle" {
+    let text = "pie showData\n\"Main\" : 900\n"
+    for i in 0..20 { text.push("\"S$i\" : 5\n") }
+    let s = drawn(text)?
+    assert count(s, "slice") == 21
+    assert scene.check(s).is_empty()
+}
+
+test "an empty pie and an all-zero pie draw an outline" {
+    assert scene.check(drawn("pie")?).is_empty()
+    assert count(drawn("pie\n\"a\" : 0")?, "slice") == 0
+}
+
+test "settings move the legend and cut a hole" {
+    let s = drawn("%%{init: {'pie': {'donutHole': 0.4, 'legendPosition': 'bottom'}}}%%\npie\n\"a\" : 1\n\"b\" : 2")?
+    assert s.height > s.width
+    assert scene.check(s).is_empty()
+}
+
+test "stays inside the width it is given" {
+    let s = drawn("pie title A fairly long title for a narrow place\n\"A long label for one slice\" : 3\n\"b\" : 1", scene.Options { max_width: .Some(200.0) })?
+    assert s.width <= 200.0
+    assert scene.check(s).is_empty()
+}
+
+test "any slices add up to one and pass the checker" (seed: u64, mut random: std.Tape) {
+    let text = "pie\n"
+    let n = random.pick(40) + 1
+    for i in 0..n { text.push("\"s$i\" : ${random.pick(1000)}\n") }
+    let src = scene.read(text)?
+    let p = parse(src)?
+    let sum = 0.0
+    for s in shares(p.slices) { sum += s }
+    assert sum == 0.0 || std.f64.abs(sum - 1.0) < 0.000001
+    let width = 160.0 + random.pick(800).to_f64()
+    let s = draw(p, src, scene.Options { max_width: .Some(width) }, scene.TableMeasure {})
+    assert s.width <= width
+    assert scene.check(s).is_empty()
+}
+
+test "whole values are shown without a decimal point" {
+    let svg = scene.to_svg(drawn("pie showData\n\"a\" : 900\n\"b\" : 0.25")?)
+    assert svg.contains("a [900]")
+    assert svg.contains("b [0.25]")
+}
+
+test "legend and title use styled labels" {
+    let s = drawn("pie title <b>Pets</b>\n\"<i>Dogs</i> &amp; <del>Cats</del> **literal**\" : 3\n\"Birds\" : 1")?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("font-weight=\"bold\"")
+    assert svg.contains("font-style=\"italic\"")
+    assert svg.contains("line-through")
+    assert svg.contains("&amp;")
+    assert svg.contains("**literal**")
+    assert !svg.contains("<b>") && !svg.contains("<del>")
+}

@@ -1,0 +1,113 @@
+namespace graph
+
+priv fn apts(pts: [Point]) -> Vec<Point> {
+    let out: Vec<Point> = Vec.new()
+    for p in pts { out.push(Point { x: p.x, y: p.y }) }
+    out
+}
+
+test "around hits handles orthogonal, diagonal and border segments" {
+    let r = Rect { x: 10.0, y: 10.0, w: 20.0, h: 20.0 }
+    assert hits(Point { x: 0.0, y: 20.0 }, Point { x: 40.0, y: 20.0 }, r)
+    assert hits(Point { x: 0.0, y: 0.0 }, Point { x: 30.0, y: 30.0 }, r)
+    assert !hits(Point { x: 0.0, y: 10.0 }, Point { x: 40.0, y: 10.0 }, r)
+    assert !hits(Point { x: 0.0, y: 0.0 }, Point { x: 9.0, y: 9.0 }, r)
+    assert hits(Point { x: 5.0, y: 20.0 }, Point { x: 20.0, y: 20.0 }, r)
+}
+
+test "around clear, length and drop_pts" {
+    let obs = [Rect { x: 10.0, y: 10.0, w: 10.0, h: 10.0 }]
+    let good = apts([Point { x: 0.0, y: 0.0 }, Point { x: 0.0, y: 30.0 }, Point { x: 30.0, y: 30.0 }])
+    let bad = apts([Point { x: 0.0, y: 15.0 }, Point { x: 30.0, y: 15.0 }])
+    assert clear(good, obs)
+    assert !clear(bad, obs)
+    assert std.f64.abs(route_length(good) - 60.0) < 0.01
+    let messy = apts([
+        Point { x: 0.0, y: 0.0 }, Point { x: 0.1, y: 0.0 },
+        Point { x: 10.0, y: 0.0 }, Point { x: 20.0, y: 0.0 },
+    ])
+    let clean = drop_pts(messy)
+    assert clean.len() == 2
+    assert clean[0].x == 0.0 && clean[1].x == 20.0
+}
+
+priv fn one_rect(x: f64, y: f64, w: f64, h: f64) -> Vec<Rect> {
+    let out: Vec<Rect> = Vec.new()
+    out.push(Rect { x, y, w, h })
+    out
+}
+
+test "around route goes around a blocking rectangle" {
+    let obs = one_rect(40.0, 0.0, 20.0, 20.0)
+    let w = work(200000)
+    let pts = route(
+        Point { x: 0.0, y: 10.0 }, Point { x: 1.0, y: 0.0 },
+        Point { x: 100.0, y: 10.0 }, Point { x: -1.0, y: 0.0 },
+        obs, 4.0, 2.0, mut w,
+    )
+    assert pts.len() >= 4
+    assert clear(pts, obs)
+    assert pts[0].x == 0.0 && pts[pts.len() - 1].x == 100.0
+}
+
+test "around grid route avoids obstacles and is bounded" {
+    let obs = one_rect(30.0, 0.0, 20.0, 40.0)
+    let w = work(200000)
+    let pts = grid_route(Point { x: 0.0, y: 20.0 }, Point { x: 80.0, y: 20.0 }, obs, mut w)
+    assert pts.len() >= 3
+    assert clear(pts, obs)
+    let short = work(1)
+    let direct = grid_route(Point { x: 0.0, y: 20.0 }, Point { x: 80.0, y: 20.0 }, obs, mut short)
+    assert direct.len() == 2
+    assert spent(short)
+}
+
+test "around work is shared by every call" {
+    let obs = one_rect(30.0, 0.0, 20.0, 40.0)
+    let w = work(20)
+    let first = route(
+        Point { x: 0.0, y: 20.0 }, Point { x: 1.0, y: 0.0 },
+        Point { x: 80.0, y: 20.0 }, Point { x: -1.0, y: 0.0 },
+        obs, 4.0, 2.0, mut w,
+    )
+    assert first.len() >= 2
+    let second = route(
+        Point { x: 0.0, y: 20.0 }, Point { x: 1.0, y: 0.0 },
+        Point { x: 80.0, y: 20.0 }, Point { x: -1.0, y: 0.0 },
+        obs, 4.0, 2.0, mut w,
+    )
+    assert spent(w)
+    assert second.len() == 2
+    assert second[0].x == 0.0 && second[1].x == 80.0
+}
+
+test "random grid routes are finite and clear when they bend" (seed: u64, mut random: std.Tape) {
+    let rounds: u64 = 30
+    let iter: u64 = 0
+    while iter < rounds {
+        let nr = random.pick(7)
+        let obs: Vec<Rect> = Vec.new()
+        for _ in 0..nr {
+            let x = random.pick(360).to_f64()
+            let y = random.pick(260).to_f64()
+            let w = 8.0 + random.pick(60).to_f64()
+            let h = 8.0 + random.pick(50).to_f64()
+            obs.push(Rect { x, y, w, h })
+        }
+        let p1 = Point { x: 0.0, y: random.pick(300).to_f64() }
+        let p2 = Point { x: 420.0, y: random.pick(300).to_f64() }
+        let w = work(200_000)
+        let pts = grid_route(p1, p2, obs, mut w)
+        assert pts.len() >= 2
+        assert pts[0].x == p1.x && pts[0].y == p1.y
+        assert pts[pts.len() - 1].x == p2.x && pts[pts.len() - 1].y == p2.y
+        for p in pts { assert std.f64.is_finite(p.x) && std.f64.is_finite(p.y) }
+        if pts.len() > 2 { assert clear(pts, obs) }
+        for r in obs {
+            let a = Point { x: random.pick(400).to_f64(), y: random.pick(300).to_f64() }
+            let b = Point { x: random.pick(400).to_f64(), y: random.pick(300).to_f64() }
+            assert hits(a, b, r) == hits(b, a, r)
+        }
+        iter += 1
+    }
+}

@@ -1,0 +1,129 @@
+/// Journey diagrams: syntax, model and parser.
+namespace journey
+
+pub struct JourneyTask {
+    pub task: str
+    pub score: Option<f64> = .None
+    pub people: Vec<str> = []
+    pub section: str = ""
+}
+
+pub struct Journey {
+    pub title: Option<str> = .None
+    pub acc_title: Option<str> = .None
+    pub acc_descr: Option<str> = .None
+    pub sections: Vec<str> = []
+    pub tasks: Vec<JourneyTask> = []
+}
+
+priv fn is_space(b: u8) -> bool { b == 32 || b == 9 }
+
+priv fn after_word(line: str, word: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(line)
+    let want = std.text.ascii_lower_str(word)
+    if !low.starts_with(want) { return .None }
+    if low.len() == want.len() { return .Some("") }
+    if !is_space(low.byte(want.len())) { return .None }
+    .Some(line[want.len()..line.len()].trim().clone())
+}
+
+priv fn labelled(line: str, word: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(line)
+    let want = std.text.ascii_lower_str(word)
+    if !low.starts_with(want) { return .None }
+    let rest = line[want.len()..line.len()].trim().clone()
+    if rest.starts_with(":") { .Some(rest[1..rest.len()].trim().clone()) } else { .None }
+}
+
+priv fn split_commas(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let at: u64 = 0
+    let start: u64 = 0
+    while at <= n {
+        if at == n || text.byte(at) == 44 {
+            out.push(text[start..at].trim().clone())
+            start = at + 1
+        }
+        at += 1
+    }
+    out
+}
+
+priv fn parse_score(text: str) -> Option<f64> {
+    let v = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Journey fails { scene.Error } {
+    let m = Journey { title: src.title.clone() }
+    let head = src.lines[0].text.clone()
+    let rest_head = head[src.header.len()..head.len()].trim().clone()
+    if !rest_head.is_empty() && rest_head != ";" {
+        fail .Syntax { line: src.lines[0].at, message: "Unexpected text after journey: $rest_head" }
+    }
+    let current_section = ""
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        i += 1
+        let text = line.text.clone()
+        if text.contains(";") {
+            fail .Syntax { line: line.at, message: "Semicolons are not allowed in journey statements." }
+        }
+        if after_word(text, "title") is .Some(v) {
+            if !v.is_empty() { m.title = .Some(v) }
+        } else if labelled(text, "accTitle") is .Some(v) {
+            m.acc_title = .Some(v)
+        } else if labelled(text, "accDescr") is .Some(v) {
+            m.acc_descr = .Some(v)
+        } else if std.text.ascii_lower_str(text).starts_with("accdescr") && text.ends_with("{") {
+            let parts: Vec<str> = []
+            let start_line = line.at
+            while i < src.lines.len() && src.lines[i].text != "}" {
+                parts.push(src.lines[i].text.clone())
+                i += 1
+            }
+            if i == src.lines.len() { fail .Syntax { line: start_line, message: "accDescr has no closing brace." } }
+            i += 1
+            m.acc_descr = .Some(std.text.join(parts, "\n"))
+        } else if after_word(text, "accTitle") is .Some(v) {
+            m.acc_title = .Some(v)
+        } else if after_word(text, "accDescr") is .Some(v) {
+            m.acc_descr = .Some(v)
+        } else if after_word(text, "section") is .Some(v) {
+            if v.is_empty() { fail .Syntax { line: line.at, message: "section needs a name." } }
+            current_section = v.trim().clone()
+            m.sections.push(current_section.clone())
+            if m.sections.len() > options.max_nodes { fail .Limit { what: "sections", max: options.max_nodes } }
+        } else {
+            let colon = text.find(":") catch {
+                NotFound => fail .Syntax { line: line.at, message: "Expected a task such as \"Task: 5: Me\"." }
+            }
+            let task_name = text[0..colon].trim().clone()
+            if task_name.is_empty() {
+                fail .Syntax { line: line.at, message: "A task needs a name before its colon." }
+            }
+            if colon + 1 >= text.len() {
+                fail .Syntax { line: line.at, message: "A task needs a score after its colon." }
+            }
+            let rest = text[colon + 1..text.len()].clone()
+            let next_colon = rest.find(":") catch { NotFound => rest.len() }
+            let score_text = rest[0..next_colon].trim().clone()
+            let score: Option<f64> = if score_text.is_empty() { .Some(0.0) } else { parse_score(score_text) };
+            let people: Vec<str> = []
+            if next_colon < rest.len() {
+                let actor_text = rest[next_colon + 1..rest.len()].clone()
+                let end2 = actor_text.find(":") catch { NotFound => actor_text.len() }
+                for name in split_commas(actor_text[0..end2].clone()) {
+                    people.push(name.trim().clone())
+                }
+            }
+            m.tasks.push(JourneyTask {
+                task: task_name, score, people, section: current_section.clone(),
+            })
+            if m.tasks.len() > options.max_nodes { fail .Limit { what: "tasks", max: options.max_nodes } }
+        }
+    }
+    m
+}

@@ -1,0 +1,409 @@
+namespace agentflow
+
+pub fn corpus_agentflow_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("agentflow-beta TB\n  flow reviewer[\"Review Agent\"]\n    changes[\"Gather changes\"]@{ shape: input }\n    analyse[\"Analyse diff\"]@{ shape: task }\n    lint[\"run_linter\"]@{ shape: tool }\n    ok[\"Clean?\"]@{ shape: decision }\n\n    changes --> analyse --> lint --> ok\n  end\n")
+    out.push("agentflow-beta TB\n  brief[\"Release brief\"]@{ shape: input }\n  flow writer[\"Drafting Agent\"]\n    draft[\"Draft the notes\"]@{ shape: task }\n    lookup[\"changelog_search\"]@{ shape: tool }\n    guide[\"Tone of voice\"]@{ shape: refdoc }\n    draft --> lookup\n    draft -.- guide\n  end\n  flow reviewer[\"Review Agent\"]\n    check[\"Check the claims\"]@{ shape: task }\n    ok[\"Accurate?\"]@{ shape: decision }\n    check --> ok\n  end\n  publish[\"Publish\"]@{ shape: action }\n  brief --> writer\n  writer --> reviewer\n  ok --> publish\n")
+    out.push("---\nconfig:\n  theme: default\n  look: classic\n  layout: dagre\n---\nagentflow-beta TB\n  brief[\"Release brief\"]@{ shape: input }\n  flow writer[\"Drafting Agent\"]\n    draft[\"Draft the notes\"]@{ shape: task }\n    lookup[\"changelog_search\"]@{ shape: tool }\n    guide[\"Tone of voice\"]@{ shape: refdoc }\n    draft --> lookup\n    draft -.- guide\n  end\n  flow reviewer[\"Review Agent\"]\n    check[\"Check the claims\"]@{ shape: task }\n    ok[\"Accurate?\"]@{ shape: decision }\n    check --> ok\n  end\n  publish[\"Publish\"]@{ shape: action }\n  brief --> writer\n  writer --> reviewer\n  ok --> publish\n")
+    out.push("agentflow-beta LR\n  brief[\"Brief\"]@{ shape: input }\n  draft[\"Draft copy\"]@{ shape: task }\n  spellcheck[\"spell_check\"]@{ shape: tool }\n  guide[\"Style guide\"]@{ shape: refdoc }\n  publish[\"Publish\"]@{ shape: action }\n\n  brief --> draft --> spellcheck --> publish\n  draft -.- guide\n")
+    out.push("agentflow-beta TB\n  check[\"Tests pass?\"]@{ shape: decision }\n  ship[\"Ship it\"]@{ shape: action }\n  fix[\"Fix the build\"]@{ shape: task }\n  logs[\"Build logs\"]@{ shape: refdoc }\n\n  check -- yes --> ship\n  check -- no --> fix\n  fix --x check\n  fix -.- logs\n")
+    out.push("agentflow-beta TB\n  flow team[\"Content Team\"]\n    flow researcher[\"Researcher\"]\n      gather[\"Gather sources\"]@{ shape: task }\n    end\n\n    flow writer[\"Writer\"]\n      compose[\"Compose draft\"]@{ shape: task }\n    end\n\n    researcher --> writer\n  end\n")
+    out.push("agentflow-beta TB\n  global\n    corpus[\"Shared corpus\"]@{ shape: refdoc }\n  end\n\n  flow summariser[\"Summariser\"]\n    summarise[\"Summarise\"]@{ shape: task }\n    summarise -.- corpus\n  end\n\n  flow indexer[\"Indexer\"]\n    index[\"Build index\"]@{ shape: task }\n    index -.- corpus\n  end\n")
+    out.push("agentflow-beta TB\n  flow intake[\"Intake\"]\n    receive[\"Receive request\"]@{ shape: input }\n  end\n\n  flow processing[\"Processing\"]\n    validate[\"Validate\"]@{ shape: task }\n    enrich[\"Enrich\"]@{ shape: task }\n    validate --> enrich\n  end\n  processing@{ view: \"collapsed\" }\n\n  flow output[\"Output\"]\n    publish[\"Publish\"]@{ shape: action }\n  end\n\n  receive --> validate\n  enrich --> publish\n")
+    out.push("agentflow-beta LR\n  connector github[\"GitHub API\"]\n  github@{ protocol: \"http\", endpoint: \"https://api.github.com\" }\n\n  title[\"Issue title\"]@{ shape: input }\n  create[\"create_issue\"]@{ shape: tool, connectorRef: \"github.create_issue\" }\n\n  title --> create\n")
+    out.push("agentflow-beta TB\n  connector llm[\"LLM API\"]\n  llm@{ protocol: \"http\", endpoint: \"https://api.example.com/chat\" }\n\n  flow coffee_team[\"Coffee Team\"]\n    city[\"city\"]@{ shape: input, value: \"Stockholm\" }\n\n    flow researcher[\"Researcher\"]\n      research[\"research_location\"]@{ shape: tool, params: \"city :: String\", returns: \"Report\" }\n      write[\"write_copy\"]@{ shape: tool, connectorRef: \"llm.chat\", returns: \"CoffeeCopy\" }\n      city --> research --> write\n    end\n    researcher@{ instruction: \"Research the city and draft English coffee copy citing sources.\" }\n\n    flow designer[\"Designer\"]\n      render[\"generate_html\"]@{ shape: tool, connectorRef: \"llm.chat\", returns: \"String\" }\n      brand[\"Nordic Brand Guide\"]@{ shape: refdoc }\n      render -.- brand\n    end\n\n    researcher --> designer\n  end\n")
+    out.push("---\nconfig:\n  agentflow:\n    nodeSpacing: 70\n    rankSpacing: 70\n---\nagentflow-beta TB\n  a[\"A\"] --> b[\"B\"]\n")
+    out.push("---\nconfig:\n  layout: elk\n---\nagentflow-beta TB\n  flow tools[\"Tools\"]\n    a[\"a\"]@{ shape: tool }\n    b[\"b\"]@{ shape: tool }\n  end\n  tools@{ algorithm: \"elk.rectpacking\" }\n")
+    out
+}
+
+priv fn drawn<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)?
+}
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn rect_of(s: scene.Scene, id: str) -> scene.Rect {
+    let out = scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for item in s.items {
+        if item is .Open(g) && g.id == id && g.bounds is .Some(r) { out = r }
+    }
+    out
+}
+
+priv fn inside(r: scene.Rect, outer: scene.Rect) -> bool {
+    r.x >= outer.x - 0.7 && r.y >= outer.y - 0.7 && r.x + r.w <= outer.x + outer.w + 0.7 && r.y + r.h <= outer.y + outer.h + 0.7
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true,
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {}) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true,
+    }
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "every agentflow corpus example parses, draws and passes the checker" {
+    let inputs = corpus_agentflow_inputs()
+    assert inputs.len() == 12
+    let bad: Vec<str> = []
+    let faults: Vec<str> = []
+    for i in 0..inputs.len() {
+        let text = inputs[i].clone()
+        let s = drawn_table(text) catch {
+            e => { bad.push("${i}: ${e.message()}"); continue }
+        }
+        let fs = scene.check(s)
+        if !fs.is_empty() {
+            let first = fs[0].clone()
+            faults.push("${i}: ${first}")
+        }
+    }
+    for b in bad { dbg("agentflow corpus failed: $b") }
+    for f in faults { dbg("agentflow corpus fault: $f") }
+    assert bad.is_empty()
+    assert faults.is_empty()
+}
+
+test "flow blocks nest and collapsed metadata hides their contents" {
+    let text = "agentflow-beta TB\n  flow intake[\"Intake\"]\n    receive[\"Receive\"]@{ shape: input }\n  end\n  flow processing[\"Processing\"]\n    validate[\"Validate\"]@{ shape: task }\n    enrich[\"Enrich\"]@{ shape: task }\n    validate --> enrich\n  end\n  processing@{ view: \"collapsed\" }\n  flow output[\"Output\"]\n    publish[\"Publish\"]@{ shape: action }\n  end\n  receive --> validate\n  enrich --> publish\n"
+    let m = model_of(text)?
+    assert m.flows.len() == 3
+    let pi = 0u64
+    while pi < m.flows.len() {
+        if m.flows[pi].id == "processing" { assert m.flows[pi].collapsed }
+        pi += 1
+    }
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Cluster) == 2
+    assert count_role(s, .Node) == 3
+    let svg = scene.to_svg(s)
+    assert svg.contains("Processing")
+    assert !svg.contains(">Validate<")
+    assert !svg.contains(">Enrich<")
+}
+
+test "global nodes stay outside flows and supply shared references" {
+    let text = "agentflow-beta TB\n  global\n    corpus[\"Shared corpus\"]@{ shape: refdoc }\n  end\n  flow one[\"One\"]\n    a[\"A\"]@{ shape: task }\n    a -.- corpus\n  end\n  flow two[\"Two\"]\n    b[\"B\"]@{ shape: task }\n    b -.- corpus\n  end\n"
+    let m = model_of(text)?
+    assert m.flows.len() == 2
+    for f in m.flows {
+        for id in f.nodes { assert id != "corpus" }
+    }
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Cluster) == 2
+    assert count_role(s, .Edge) == 2
+    assert scene.to_svg(s).contains("Shared corpus")
+}
+
+test "every node kind and bracket shape is accepted" {
+    let text = "agentflow-beta TB\n  t[\"Task\"]@{ shape: task }\n  l[\"Tool\"]@{ shape: tool }\n  i[\"Input\"]@{ shape: input }\n  d[\"Decision\"]@{ shape: decision }\n  r[\"Ref\"]@{ shape: refdoc }\n  a[\"Action\"]@{ shape: action }\n  s[[\"Sub\"]]\n  h{{\"Hex\"}}\n  q{\"Dia\"}\n  p[/\"Lean\"/]\n  u[\"Under\"]\n  m@{ shape: task, label: \"Renamed\" }\n  empty@{\n  }\n"
+    let m = model_of(text)?
+    assert m.nodes.len() >= 10
+    let by: Map<str, u64> = Map.new()
+    for i in 0..m.nodes.len() { by.insert(m.nodes[i].id.clone(), i) }
+    assert m.nodes[by.get("t") ?? 0].shape == .Rounded
+    assert m.nodes[by.get("t") ?? 0].kind == 1
+    assert m.nodes[by.get("l") ?? 0].shape == .Subproc && m.nodes[by.get("l") ?? 0].kind == 0
+    assert m.nodes[by.get("i") ?? 0].shape == .LeanR && m.nodes[by.get("i") ?? 0].kind == 3
+    assert m.nodes[by.get("d") ?? 0].shape == .Diamond && m.nodes[by.get("d") ?? 0].kind == 2
+    assert m.nodes[by.get("r") ?? 0].shape == .LinDoc && m.nodes[by.get("r") ?? 0].kind == 4
+    assert m.nodes[by.get("a") ?? 0].shape == .Hexagon && m.nodes[by.get("a") ?? 0].kind == 6
+    assert m.nodes[by.get("s") ?? 0].shape == .Subproc
+    assert m.nodes[by.get("h") ?? 0].shape == .Hexagon
+    assert m.nodes[by.get("q") ?? 0].shape == .Diamond
+    assert m.nodes[by.get("p") ?? 0].shape == .LeanR
+    assert m.nodes[by.get("m") ?? 0].label == "Renamed"
+    assert m.nodes[by.get("empty") ?? 0].label == "empty"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    for w in ["Task", "Tool", "Input", "Decision", "Ref", "Action", "Renamed"] { assert svg.contains(w) }
+}
+
+test "connectors, metadata and click links draw safely" {
+    let text = "agentflow-beta LR\n  connector github[\"GitHub API\"]\n  github@{ protocol: \"http\", endpoint: \"https://api.github.com\" }\n  title[\"Issue title\"]@{ shape: input }\n  create[\"create_issue\"]@{ shape: tool, connectorRef: \"github.create_issue\" }\n  title --> create\n  click create \"https://example.com/create\"\n  click title \"javascript:alert(1)\"\n  click github callback\n"
+    let m = model_of(text)?
+    let gi = 0u64
+    while gi < m.nodes.len() {
+        if m.nodes[gi].id == "github" {
+            assert m.nodes[gi].is_connector
+            assert m.nodes[gi].label == "GitHub API"
+            assert m.nodes[gi].kind == 5
+        }
+        gi += 1
+    }
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("https://example.com/create")
+    assert !svg.contains("javascript:")
+    assert svg.contains("GitHub API")
+}
+
+test "all edge meanings, labels and styles draw" {
+    let text = "agentflow-beta LR\n  a[\"A\"] --> b[\"B\"]\n  b -- yes --> c[\"C\"]\n  c --x d[\"D\"]\n  d -.- e[\"E\"]\n  e -->|pick| f[\"F\"]\n  f --- g[\"G\"]\n"
+    let m = model_of(text)?
+    assert m.edges.len() == 6
+    assert m.edges[0].arrow == 1 && !m.edges[0].dotted
+    assert m.edges[1].arrow == 1 && m.edges[1].label == "yes"
+    assert m.edges[2].arrow == 2
+    assert m.edges[3].arrow == 0 && m.edges[3].dotted
+    assert m.edges[4].arrow == 1 && m.edges[4].label == "pick"
+    assert m.edges[5].arrow == 0 && !m.edges[5].dotted
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 6
+    let svg = scene.to_svg(s)
+    assert svg.contains("yes") && svg.contains("pick")
+    assert svg.contains("stroke-dasharray")
+}
+
+test "direction config spacing and max width turn the drawing" {
+    let text = "agentflow-beta LR\n  a[\"One long step\"] --> b[\"Two long step\"] --> c[\"Three long step\"] --> d[\"Four long step\"]\n"
+    let natural = drawn_table(text)?
+    let fitted = drawn_table(text, scene.Options { max_width: .Some(180.0) })?
+    assert fitted.width < natural.width
+    assert scene.check(fitted).is_empty()
+    let tight = "---\nconfig:\n  agentflow:\n    nodeSpacing: 20\n    rankSpacing: 20\n---\nagentflow-beta TB\n  a[\"A\"] --> b[\"B\"]\n"
+    let loose = "---\nconfig:\n  agentflow:\n    nodeSpacing: 100\n    rankSpacing: 100\n---\nagentflow-beta TB\n  a[\"A\"] --> b[\"B\"]\n"
+    let st = drawn_table(tight)?
+    let sl = drawn_table(loose)?
+    assert sl.height > st.height
+    assert scene.check(sl).is_empty()
+    let with_dir = "agentflow-beta TB\n  flow box[\"Box\"]\n    direction LR\n    x[\"X\"] --> y[\"Y\"]\n  end\n"
+    let m = model_of(with_dir)?
+    assert m.flows[0].dir is .Some("LR")
+    let s = drawn_table(with_dir)?
+    assert scene.check(s).is_empty()
+}
+
+test "styles, classes, linkStyle and safety filters" {
+    let text = "agentflow-beta TB\n  a[\"A\"] --> b[\"B\"]\n  b --> c[\"C\"]\n  style a fill:var(--bad),stroke:rgb(1,2,3)\n  classDef hot stroke:#aa0000,stroke-width:2px\n  class b,c hot\n  linkStyle default stroke:#010203\n  linkStyle 0 stroke:#00aa00\n  linkStyle 1 interpolate linear\n"
+    let m = model_of(text)?
+    assert m.edges.len() == 2
+    let ci = 0u64
+    while ci < m.nodes.len() {
+        if m.nodes[ci].id == "b" { assert m.nodes[ci].classes.len() == 1 }
+        ci += 1
+    }
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("#010203")
+    assert svg.contains("#00aa00")
+    assert svg.contains("#aa0000")
+    assert svg.contains("#010203")
+    assert !svg.contains("var(--bad)")
+    assert !svg.contains("rgb(")
+    assert !svg.contains("anim")
+    assert_syntax_err("agentflow-beta TB\n  a --> b\n  linkStyle 5 stroke:#f00\n", 3)
+}
+
+test "Pele issue 168 empty, multiline and trailing-comma metadata parse" {
+    let text = "agentflow-beta TB\n  a@{}\n  b@{\n  }\n  c@{ shape: tool,\n    token: \"x\",\n  }\n  a --> b\n  b --> c\n"
+    let m = model_of(text)?
+    assert m.nodes.len() == 3
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert m.edges.len() == 2
+}
+
+test "wide characters in malformed metadata never trap" {
+    let text = "agentflow-beta TB\n  global\n    corpus[\"Shared corpus\"]@{end\n\u{394}--> shape: refdoc }\n  end\n"
+    let ok = mutated_ok(text)
+    assert ok
+    let text2 = "agentflow-beta TB\n  a@{ \u{394}: \u{1F600}, shape: task }\n  b[\"B\"] --> a\n"
+    let s = drawn_table(text2)?
+    assert scene.check(s).is_empty()
+}
+
+test "clear agentflow syntax errors carry line numbers" {
+    assert_syntax_err("agentflow-beta TB\n  flow x[\"X\"]\n    a[\"A\"]\n", 2)
+    assert_syntax_err("agentflow-beta TB\n  end\n", 2)
+    assert_syntax_err("agentflow-beta TB\n  a@{\n", 2)
+    assert_syntax_err("agentflow-beta TB\n  a[\"never closed\n", 2)
+    assert_syntax_err("agentflow-beta TB\n  a@{ shape: TOOL }\n", 2)
+    assert_syntax_err("agentflow-beta TB\n  a@{ shape: my_shape }\n", 2)
+    assert_syntax_err("agentflow-beta XX\n  a\n", 1)
+    assert_syntax_err("agentflow-beta TB\n  a -- nope\n", 2)
+}
+
+test "hostile deep nesting and huge labels finish or fail clearly" {
+    let deep = "agentflow-beta TB\n"
+    for i in 0..150 { deep.push("  flow f${i}[\"F${i}\"]\n") }
+    deep.push("    a[\"A\"]\n")
+    for _ in 0..150 { deep.push("  end\n") }
+    let ok = drawn_table(deep) catch {
+        scene.Error.Limit { .. } => scene.Scene { kind: "agentflow", width: 1.0, height: 1.0 },
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } => {
+            dbg("deep agentflow failed unexpectedly")
+            scene.Scene { kind: "agentflow", width: 1.0, height: 1.0 }
+        },
+    }
+    assert ok.width > 0.0
+    let huge = "agentflow-beta TB\n  a[\""
+    for _ in 0..10000 { huge.push("abcdefghij") }
+    huge.push("\"]\n")
+    let big = drawn_table(huge)?
+    assert big.width > 0.0 && scene.check(big).is_empty()
+    let nan = "---\nconfig:\n  agentflow:\n    nodeSpacing: 1e308\n    rankSpacing: NaN\n    wrappingWidth: -4\n---\nagentflow-beta TB\n  a --> b\n"
+    let n = drawn_table(nan)?
+    assert scene.check(n).is_empty()
+}
+
+test "random valid agentflow diagrams parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let words = ["start", "check", "data", "done", "lookup", "publish", "longer label", "ok", "end"]
+    let shapes = ["task", "tool", "input", "decision", "refdoc", "action", "round"]
+    let rules = ["-->", "--x", "-.-"]
+    let rounds: u64 = 25
+    let iter: u64 = 0
+    while iter < rounds {
+        let n = random.pick(5) + 2
+        let text = "agentflow-beta ${["TB", "LR", "BT", "RL"][random.pick(4)]}\n"
+        if random.pick(2) == 0 { text.push("  flow box[\"Box\"]\n") }
+        let indent = if text.contains("flow box") { "    " } else { "  " }
+        for i in 0..n {
+            let sh = shapes[random.pick(shapes.len())]
+            text.push("${indent}n${i}[\"${words[random.pick(words.len())]} ${random.pick(99)}\"]@{ shape: ${sh} }\n")
+        }
+        if text.contains("flow box") { text.push("  end\n") }
+        let edges = random.pick(6) + 1
+        for _ in 0..edges {
+            let a = random.pick(n)
+            let b = random.pick(n)
+            let rule = rules[random.pick(rules.len())]
+            if rule == "--> " || random.pick(3) == 0 {
+                let l = words[random.pick(words.len())]
+                text.push("  n${a} -- ${l} --> n${b}\n")
+            } else {
+                text.push("  n${a} ${rule} n${b}\n")
+            }
+        }
+        if random.pick(4) == 0 { text.push("  classDef c stroke:#d33\n  class n0 c\n") }
+        if random.pick(5) == 0 { text.push("  click n1 \"https://example.com/${iter}\"\n") }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(150.0 + random.pick(260).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => {
+                dbg("random agentflow failed for: $text")
+                assert false
+                scene.Scene { kind: "agentflow", width: 1.0, height: 1.0 }
+            }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("random agentflow faults: ${faults[0]} for: $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+test "mutated agentflow text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_agentflow_inputs()
+    let fragments = ["-->", "--x", "-.-", " -- yes --> ", "-->|l|", "@{ shape: tool }", "@{", "}", "flow x\n", "end\n", "global\n", "connector c\n", "click a \"https://e\"\n", "style a fill:#f00\n", "classDef c stroke:#f00\n", "class a c\n", "linkStyle 0 stroke:#f00\n", "[\"", "\"]", "\"", "`", "(", ")", "[", "]", "{", "}", ":", ";", "|", "#quot;", "<br/>", "\u{394}", "\u{1F600}"]
+    let rounds: u64 = 40
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(4)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 || kind == 3 {
+                let frag = if kind == 3 { ["\u{394}", "\u{1F600}", "Δx", "😀y"][random.pick(4)] } else { fragments[random.pick(fragments.len())] }
+                next.push(frag)
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(6)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}
+
+test "Pele issue 119 self loops keep labels inside the drawing" {
+    let text = "agentflow-beta TB\n  a[\"Loop\"]@{ shape: task }\n  a -- again --> a\n  a --> b[\"Next\"]@{ shape: action }\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert scene.to_svg(s).contains("again")
+}
+
+test "Pele issue 145 CJK labels wrap within wrappingWidth" {
+    let text = "---\nconfig:\n  agentflow:\n    wrappingWidth: 100\n---\nagentflow-beta TB\n  a[\"主人读草稿后采纳成为新版本\"]@{ shape: task }\n  a --> b[\"Done\"]@{ shape: action }\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let maxw = 0.0
+    for item in s.items { if item is .Text(t) { if t.width > maxw { maxw = t.width } } }
+    assert maxw <= 101.0
+}
+
+test "Pele issue 170 parallel edges and labels keep clear of boxes" {
+    let text = "agentflow-beta LR\n  a[\"A\"] -->|one| b[\"B\"]\n  a -->|two| b\n  a -->|three| b\n  a -->|four| c[\"C\"]\n  c --> b\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let labels: Vec<scene.Rect> = []
+    let boxes: Vec<scene.Rect> = []
+    for item in s.items {
+        if item is .Open(g) {
+            if g.role == .Label && g.bounds is .Some(r) { labels.push(r) }
+            if g.role == .Node && g.bounds is .Some(r) { boxes.push(r) }
+        }
+    }
+    for l in labels { for b in boxes { assert !l.grow(-0.5).overlaps(b.grow(-0.5)) } }
+}

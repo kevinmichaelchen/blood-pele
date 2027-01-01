@@ -1,0 +1,8 @@
+/// Cynefin framework diagrams: domains, items, boundaries and transitions.
+Package {
+    name: "cynefin"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scene" }]
+}

@@ -1,0 +1,255 @@
+namespace cynefin
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, scene.TableMeasure {})
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn count_class(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.class == class { n += 1 } }
+    n
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn has_text(s: scene.Scene, text: str) -> bool {
+    for item in s.items { if item is .Text(t) && t.text == text { return true } }
+    false
+}
+
+priv fn corpus_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("cynefin-beta\n  title Incident Response\n\n  complex\n    \"Investigate root cause\"\n    \"Run chaos experiment\"\n\n  complicated\n    \"Analyze performance data\"\n    \"Expert review needed\"\n\n  clear\n    \"Restart service\"\n    \"Apply known fix\"\n\n  chaotic\n    \"Page on-call immediately\"\n\n  confusion\n    \"Unknown failure mode\"\n")
+    out.push("cynefin-beta\n  title Strategy Categorization\n\n  complex\n    \"Market research\"\n\n  complicated\n    \"Competitive analysis\"\n\n  clear\n    \"Standard pricing\"\n\n  chaotic\n    \"Crisis management\"\n\n  complex --> complicated : \"Pattern identified\"\n  complicated --> clear : \"Best practice codified\"\n  clear --> chaotic : \"Complacency\"\n  chaotic --> complex : \"Stabilized\"\n")
+    out.push("cynefin-beta\n  title Cynefin Framework\n\n  complex\n  complicated\n  clear\n  chaotic\n")
+    out
+}
+
+test "every cynefin corpus example draws and passes the checker" {
+    let inputs = corpus_inputs()
+    assert inputs.len() == 3
+    for i in 0..inputs.len() {
+        let s = drawn_table(inputs[i].clone()) catch {
+            e => { dbg("cynefin corpus $i failed: ${e.message()}"); assert false; scene.Scene { kind: "cynefin", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("cynefin corpus $i: ${faults[0]}") }
+        assert faults.is_empty()
+    }
+}
+
+test "parser reads domains, items, transitions and metadata" {
+    let m = model_of("cynefin-beta:\n title Incident\n accTitle: Accessible\n accDescr: What happened\n complex\n \"A\"\n \"B\"\n complicated\n clear\n chaotic\n confusion\n complex\n \"C\"\n complex --> complicated : \"Pattern\"\n clear --> clear : \"Ignored\"\n")?
+    assert m.title == .Some("Incident")
+    assert m.acc_title == .Some("Accessible")
+    assert m.acc_descr == .Some("What happened")
+    assert m.items[0].len() == 1 && m.items[0][0] == "C"
+    assert m.items[1].len() == 0
+    assert m.transitions.len() == 1
+    assert m.transitions[0].from == 0 && m.transitions[0].to == 1
+    assert m.transitions[0].label == .Some("Pattern")
+    let block = model_of("cynefin-beta\naccDescr {\n first line\n second  line\n}\ncomplex\n")?
+    assert block.acc_descr == .Some("first line\nsecond line")
+}
+
+test "drawing shows all five domains, badges and transitions" {
+    let text = "cynefin-beta\ntitle Matrix\ncomplex\n \"One\"\ncomplicated\n \"Two\"\nclear\n \"Three\"\nchaotic\n \"Four\"\nconfusion\n \"A\"\n \"B\"\n \"C\"\n \"D\"\n \"E\"\ncomplex --> chaotic : \"Jump\"\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert has_text(s, "Complex") && has_text(s, "Complicated") && has_text(s, "Clear") && has_text(s, "Chaotic") && has_text(s, "Confusion")
+    assert has_text(s, "One") && has_text(s, "Four")
+    assert has_text(s, "+2 more")
+    assert has_text(s, "Probe → Sense → Respond")
+    assert has_text(s, "Jump")
+    assert count_class(s, "edge") == 1
+    assert count_role(s, .Node) == 8
+    assert count_role(s, .Edge) == 1
+}
+
+test "domain descriptions can be hidden and settings change the drawing" {
+    let base = "cynefin-beta\ncomplex\n \"A\"\n"
+    let shown = drawn_table(base)?
+    let hidden_opts = "%%{init: {\"cynefin\": {\"showDomainDescriptions\": false}}}%%\n"
+    let hidden = drawn_table("${hidden_opts}${base.clone()}")?
+    assert has_text(shown, "Emergent Practices")
+    assert !has_text(hidden, "Emergent Practices")
+    assert scene.check(hidden).is_empty()
+    let small_opts = "%%{init: {\"cynefin\": {\"width\": 300, \"height\": 260, \"boundaryAmplitude\": 20}}}%%\n"
+    let small = drawn_table("${small_opts}${base.clone()}")?
+    let large_opts = "---\nconfig:\n  cynefin:\n    width: 900\n    height: 600\n---\n"
+    let large = drawn_table("${large_opts}${base.clone()}")?
+    assert small.width < large.width
+    assert small.height < large.height
+    assert scene.check(small).is_empty() && scene.check(large).is_empty()
+}
+
+test "a seed decides the wavy boundaries and the same input gives the same drawing" {
+    let text = "cynefin-beta\ncomplex\n \"A\"\n"
+    let seed42 = "%%{init: {\"cynefin\": {\"seed\": 42}}}%%\n"
+    let seed43 = "%%{init: {\"cynefin\": {\"seed\": 43}}}%%\n"
+    let a = scene.to_svg(drawn_table("${seed42}${text.clone()}")?)
+    let b = scene.to_svg(drawn_table("${seed42}${text.clone()}")?)
+    let c = scene.to_svg(drawn_table("${seed43}${text.clone()}")?)
+    assert a == b
+    assert a != c
+}
+
+test "domain item text is escaped and emoji labels fit" {
+    let s = drawn_table("cynefin-beta\ntitle <b>Safe</b> 🚀\ncomplex\n \"<script>alert(1)</script> 🚀 wide\"\n")?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<script") && !svg.contains("<b>")
+    assert svg.contains("Safe") && svg.contains("🚀")
+    assert scene.check(s).is_empty()
+}
+
+test "Pele issue 167 cynefin respects max_width" {
+    let s = drawn_table("cynefin-beta\n  complex\n    \"A\"\n  complicated\n  clear\n  chaotic\n", scene.Options { max_width: .Some(200.0) })?
+    assert s.width <= 200.0
+    assert scene.check(s).is_empty()
+    let tiny = drawn_table("cynefin-beta\n  complex\n    \"A\"\n", scene.Options { max_width: .Some(90.0) })?
+    assert tiny.width <= 90.0
+    assert scene.check(tiny).is_empty()
+}
+
+test "broken cynefin syntax names its line" {
+    assert_syntax_err("not-cynefin\n", 1)
+    assert_syntax_err("cynefin-beta extra\n", 1)
+    assert_syntax_err("cynefin-beta\ncomplex\n\"unclosed\n", 3)
+    assert_syntax_err("cynefin-beta\ncomplex --> nowhere\n", 2)
+    assert_syntax_err("cynefin-beta\ncomplex --> clear : unquoted\n", 2)
+    assert_syntax_err("cynefin-beta\nunknown\n", 2)
+    assert_syntax_err("cynefin-beta\naccDescr {\nopen\n", 2)
+}
+
+test "random valid cynefin diagrams draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let names = ["complex", "complicated", "clear", "chaotic", "confusion", "complex", "clear"]
+    let items = ["Fix it", "Investigate the cause", "🚀 launch now", "A much longer item that will wrap around the badge width", "Check logs"]
+    let rounds: u64 = 10
+    let iter: u64 = 0
+    while iter < rounds {
+        let text = "cynefin-beta\n"
+        if random.pick(2) == 0 { text.push("title Random ${seed % 97} ${iter}\n") }
+        if random.pick(5) == 0 { text.push("accTitle: Accessible\n") }
+        let nd = random.pick(5) + 1
+        for _ in 0..nd {
+            let d = names[random.pick(names.len())]
+            text.push("  ${d}\n")
+            let ni = random.pick(4)
+            for _ in 0..ni {
+                text.push("    \"${items[random.pick(items.len())]} ${random.pick(99)}\"\n")
+            }
+        }
+        let nt = random.pick(5)
+        for _ in 0..nt {
+            let a = names[random.pick(5)]
+            let b = names[random.pick(5)]
+            if random.pick(2) == 0 {
+                text.push("  ${a} --> ${b} : \"label ${random.pick(99)}\"\n")
+            } else {
+                text.push("  ${a} --> ${b}\n")
+            }
+        }
+        if random.pick(4) == 0 {
+            let prefix = "%%{init: {\"cynefin\": {\"seed\": ${random.pick(1000) + 1}, \"boundaryAmplitude\": ${random.pick(20)}, \"showDomainDescriptions\": false}}}%%\n"
+            text = "${prefix}${text.clone()}"
+        }
+        let opts = if random.pick(3) == 0 { scene.Options { max_width: .Some(180.0 + random.pick(400).to_f64()) } } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            e => { dbg("random cynefin failed: ${e.message()} for $text"); assert false; scene.Scene { kind: "cynefin", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("cynefin fault: ${faults[0]} for $text") }
+        assert faults.is_empty()
+        if opts.max_width is .Some(mw) { assert s.width <= mw }
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "mutated cynefin text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_inputs()
+    let fragments = ["\n", "  ", "\"", "-->", ":", "complex", "clear", "confusion", "unknown", "title ", "%%{init:", "}", "1e308", "NaN", "accDescr {", "{", "}", "🚀", ";"]
+    let rounds: u64 = 25
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(8)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}
+
+test "subtitles are quieter than headings" {
+    let s = drawn_table("cynefin-beta\n complex\n  \"a\"")?
+    let muted: u64 = 0
+    for item in s.items { if item is .Text(t) && t.paint == .Muted { muted += 1; assert t.font.italic } }
+    // Two lines for each quadrant and one for confusion.
+    assert muted == 9
+}
+
+test "repeated transitions stay inside the drawing" {
+    let text = "cynefin-beta\n"
+    for i in 0..12 { text.push("  clear --> chaotic : \"label $i\"\n") }
+    assert scene.check(drawn_table(text)?).is_empty()
+}

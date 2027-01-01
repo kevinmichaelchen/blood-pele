@@ -1,0 +1,373 @@
+namespace swimlane
+
+pub fn corpus_swimlane_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("swimlane-beta LR\n  subgraph Customer\n    Browse[Browse catalogue]\n    Pay[Pay]\n  end\n  subgraph Warehouse\n    Pick[Pick items]\n    Ship[Ship order]\n  end\n  subgraph Finance\n    Invoice[Raise invoice]\n  end\n  Browse --> Pay\n  Pay --> Pick\n  Pick --> Ship\n  Pay --> Invoice\n")
+    out.push("---\nconfig:\n  theme: default\n  look: classic\n---\nswimlane-beta LR\n  subgraph Customer\n    Browse[Browse catalogue]\n    Pay[Pay]\n  end\n  subgraph Warehouse\n    Pick[Pick items]\n    Ship[Ship order]\n  end\n  subgraph Finance\n    Invoice[Raise invoice]\n  end\n  Browse --> Pay\n  Pay --> Pick\n  Pick --> Ship\n  Pay --> Invoice\n")
+    out.push("swimlane-beta LR\n  subgraph Customer\n    request[Request service]\n    receive[Receive update]\n  end\n\n  subgraph Support\n    triage[Triage request]\n    answer[Send answer]\n  end\n\n  subgraph Engineering\n    investigate[Investigate issue]\n    fix[Prepare fix]\n  end\n\n  request --> triage\n  triage -->|Known issue| answer\n  triage -->|Needs code change| investigate\n  investigate --> fix --> answer\n  answer --> receive\n")
+    out.push("swimlane-beta\n  subgraph Sales\n    lead[Qualify lead]\n    quote[Prepare quote]\n  end\n")
+    out.push("swimlane-beta LR\n  subgraph sales [Sales team]\n    lead[Qualify lead]\n    quote[Prepare quote]\n  end\n\n  subgraph finance [Finance team]\n    review[Review terms]\n    approve[Approve quote]\n  end\n\n  lead --> quote --> review --> approve\n")
+    out.push("swimlane-beta LR\n  subgraph Intake\n    start([Start])\n    task[Do work]\n    fix[Fix issues]\n  end\n\n  subgraph Review\n    decision{Ready?}\n  end\n\n  subgraph Complete\n    done((Done))\n  end\n\n  start --> task --> decision\n  decision -->|Yes| done\n  decision -->|No| fix\n  fix --> task\n")
+    out.push("swimlane-beta LR\n  subgraph Buyer\n    choose[Choose product]\n    pay[Pay invoice]\n  end\n\n  subgraph Store\n    reserve[Reserve stock]\n    ship[Ship product]\n  end\n\n  choose --> reserve\n  reserve -->|Invoice ready| pay\n  pay --> ship\n")
+    out.push("swimlane-beta LR\n  accTitle: Support escalation\n  accDescr: A request starts with the customer, is triaged by support, and may be escalated to engineering.\n\n  subgraph Customer\n    request[Open request]\n  end\n\n  subgraph Support\n    triage[Triage]\n  end\n\n  subgraph Engineering\n    resolve[Resolve]\n  end\n\n  request --> triage --> resolve\n")
+    out.push("swimlane-beta LR\n  subgraph Customer\n    submit[Submit order]\n    confirm[Confirm delivery]\n  end\n\n  subgraph Store\n    check[Check order]\n    pack[Pack items]\n  end\n\n  subgraph Carrier\n    collect[Collect package]\n    deliver[Deliver package]\n  end\n\n  submit --> check --> pack --> collect --> deliver --> confirm\n")
+    out.push("swimlane-beta LR\n  subgraph Applicant\n    apply[Submit application]\n    sign[Sign agreement]\n  end\n\n  subgraph Reviewer\n    screen[Screen application]\n    decide{Approved?}\n  end\n\n  subgraph System\n    create[Create account]\n    notify[Send welcome email]\n  end\n\n  apply -->|Application received| screen\n  screen --> decide\n  decide -->|Approved| create --> notify --> sign\n  decide -->|Needs changes| apply\n")
+    out.push("swimlane-beta TB\n  subgraph Intake\n    collect[Collect request]\n    validate[Validate details]\n  end\n\n  subgraph Review\n    review[Review request]\n    decide{Ready?}\n  end\n\n  subgraph Delivery\n    schedule[Schedule work]\n    complete[Complete work]\n  end\n\n  collect --> validate --> review --> decide\n  decide -->|Yes| schedule --> complete\n  decide -->|No| collect\n")
+    out.push("swimlane-beta LR\n  subgraph ops [Operations]\n    intake[Receive request]\n    plan[Plan work]\n  end\n\n  subgraph legal [Legal]\n    review[Review contract]\n  end\n\n  intake --> plan --> review\n\n  classDef attention fill:#fff2cc,stroke:#d6a500,color:#111;\n  class review attention;\n")
+    out.push("swimlane-beta LR\n  subgraph Support\n    classify{Can support solve it?}\n    respond[Respond to customer]\n  end\n\n  subgraph Product\n    prioritize[Prioritize fix]\n  end\n\n  subgraph Engineering\n    implement[Implement fix]\n  end\n\n  classify -->|Yes| respond\n  classify -->|No| prioritize --> implement --> respond\n")
+    out
+}
+
+priv fn drawn<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)?
+}
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> flowchart.Flowchart fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn rect_of(s: scene.Scene, id: str) -> scene.Rect {
+    let out = scene.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for item in s.items {
+        if item is .Open(g) && g.id == id && g.bounds is .Some(r) { out = r }
+    }
+    out
+}
+
+priv fn inside(r: scene.Rect, outer: scene.Rect) -> bool {
+    r.x >= outer.x - 0.7 && r.y >= outer.y - 0.7 && r.x + r.w <= outer.x + outer.w + 0.7 && r.y + r.h <= outer.y + outer.h + 0.7
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true,
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {}) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true,
+    }
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "every swimlane corpus example parses, draws and passes the checker" {
+    let inputs = corpus_swimlane_inputs()
+    assert inputs.len() == 13
+    let bad: Vec<str> = []
+    let faults: Vec<str> = []
+    for i in 0..inputs.len() {
+        let text = inputs[i].clone()
+        let s = drawn_table(text) catch {
+            e => { bad.push("${i}: ${e.message()}"); continue }
+        }
+        let fs = scene.check(s)
+        if !fs.is_empty() {
+            let first = fs[0].clone()
+            faults.push("${i}: ${first}")
+        }
+    }
+    for b in bad { dbg("swimlane corpus failed: $b") }
+    for f in faults { dbg("swimlane corpus fault: $f") }
+    assert bad.is_empty()
+    assert faults.is_empty()
+}
+
+test "lanes run across and down with nodes inside their own lanes" {
+    for dir in ["LR", "TB"] {
+        let text = "swimlane-beta ${dir}\n  subgraph Alpha\n    a1[First step]\n    a2[Second step]\n  end\n  subgraph Beta\n    b1[Other step]\n  end\n  a1 --> a2\n  a2 --> b1\n"
+        let s = drawn_table(text)?
+        assert scene.check(s).is_empty()
+        assert count_role(s, .Cluster) == 2
+        assert count_role(s, .Node) == 3
+        let la = rect_of(s, "Alpha")
+        let lb = rect_of(s, "Beta")
+        assert inside(rect_of(s, "a1"), la)
+        assert inside(rect_of(s, "a2"), la)
+        assert inside(rect_of(s, "b1"), lb)
+        let svg = scene.to_svg(s)
+        assert svg.contains(">Alpha<") && svg.contains(">Beta<")
+        if dir == "LR" { assert svg.contains("rotate(-90") } else { assert !svg.contains("rotate(-90") }
+    }
+}
+
+priv fn mid(r: scene.Rect) -> f64 { r.x + r.w / 2.0 }
+
+test "a step sits at the same place along the flow whatever lane it is in" {
+    let s = drawn_table("swimlane-beta LR\n  subgraph One\n    a[Ask]\n    d[Done]\n  end\n  subgraph Two\n    b[Check]\n    c[Reply]\n  end\n  subgraph Three\n    e[Log]\n  end\n  a --> b\n  b --> c\n  b --> e\n  c --> d\n")?
+    assert scene.check(s).is_empty()
+    assert mid(rect_of(s, "a")) < mid(rect_of(s, "b"))
+    assert mid(rect_of(s, "b")) < mid(rect_of(s, "c"))
+    assert std.f64.abs(mid(rect_of(s, "c")) - mid(rect_of(s, "e"))) < 0.5
+    assert mid(rect_of(s, "c")) < mid(rect_of(s, "d"))
+}
+
+test "an arrow between neighbouring lanes is long enough to see" {
+    let s = drawn_table("swimlane-beta TB\n  subgraph One\n    a[Ask]\n  end\n  subgraph Two\n    b[Check]\n  end\n  One --> Two\n")?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 1
+    assert scene.to_svg(s).contains("<path d=\"M")
+}
+
+test "lane titles stay at the top when the flow runs upwards" {
+    let s = drawn_table("swimlane-beta BT\n  subgraph One\n    a[Ask]\n    b[Check]\n  end\n  a --> b\n")?
+    let lane = rect_of(s, "One")
+    let a = rect_of(s, "a")
+    let b = rect_of(s, "b")
+    assert b.y < a.y
+    assert b.y - lane.y > lane.y + lane.h - a.y - a.h
+}
+
+test "groups inside a lane keep other steps out" {
+    for dir in ["LR", "RL", "TB", "BT"] {
+        let s = drawn_table("swimlane-beta ${dir}\n  subgraph Shop\n    a[Take]\n    subgraph Kitchen\n      b[Cook]\n      c[Plate]\n    end\n    z[Clean]\n  end\n  subgraph Rider\n    d[Ride]\n  end\n  a --> b --> c --> d\n  c --> z\n  d -->|late| a\n  a --> Kitchen\n  b -->|again| b\n")?
+        assert scene.check(s).is_empty()
+        let kitchen = rect_of(s, "Kitchen")
+        assert inside(kitchen, rect_of(s, "Shop"))
+        assert inside(rect_of(s, "b"), kitchen) && inside(rect_of(s, "c"), kitchen)
+        assert !inside(rect_of(s, "a"), kitchen) && !inside(rect_of(s, "z"), kitchen)
+    }
+}
+
+test "nodes outside lanes join one unnamed lane" {
+    let s = drawn_table("swimlane-beta LR\n  A[One] --> B[Two]\n")?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Cluster) == 1
+    assert scene.to_svg(s).contains("__swimlane_default__")
+    let lane = rect_of(s, "__swimlane_default__")
+    assert inside(rect_of(s, "A"), lane)
+    assert inside(rect_of(s, "B"), lane)
+}
+
+test "a direction inside a lane is ignored" {
+    let plain = "swimlane-beta LR\n  subgraph Lane\n    a[A] --> b[B]\n  end\n"
+    let with_dir = "swimlane-beta LR\n  subgraph Lane\n    direction TB\n    a[A] --> b[B]\n  end\n"
+    let s1 = drawn_table(plain)?
+    let s2 = drawn_table(with_dir)?
+    assert scene.check(s2).is_empty()
+    assert s1.width == s2.width
+    assert s1.height == s2.height
+}
+
+test "lane and node styles, shapes, links and edge labels draw" {
+    let text = "swimlane-beta LR\n  subgraph Lane\n    a([Start])\n    b{Ready?}\n    c[(Store)]\n  end\n  a -->|yes| b\n  b -->|no| c\n  classDef hot fill:#ffcc00,stroke:#aa0000,stroke-width:2px\n  class b hot\n  style Lane stroke:#0044aa\n  click a \"https://example.com/start\"\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert svg.contains("#ffcc00")
+    assert svg.contains("#aa0000")
+    assert svg.contains("#0044aa")
+    assert svg.contains("https://example.com/start")
+    assert svg.contains(">yes<") && svg.contains(">no<")
+}
+
+test "Pele issue 128 an edge to its enclosing lane stays visible" {
+    let s = drawn_table("swimlane-beta LR\n  subgraph Lane\n    N[Node]\n    N --> Lane\n  end\n")?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 1
+    assert scene.to_svg(s).contains("<path d=\"M")
+}
+
+test "Pele issue 110 lanes keep routes and labels inside the drawing" {
+    let text = "swimlane-beta LR\n  subgraph One\n    A[Start] --> B{Decide}\n    B -->|yes| C[Finish]\n    B -->|no| D[Retry]\n  end\n  subgraph Two\n    E[Track]\n  end\n  C --> E\n  D --> A\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert count_role(s, .Edge) == 5
+}
+
+test "Pele issue 152 styles drop var and accept rgb colours" {
+    let u = drawn_table("swimlane-beta LR\n  A[x]\n  style A fill:var(--color-red)\n")?
+    assert !scene.to_svg(u).contains("var(--color-red)")
+    let r = drawn_table("swimlane-beta LR\n  A[x]\n  style A fill:rgb(1,2,3)\n")?
+    let svg = scene.to_svg(r)
+    assert svg.contains("#010203")
+    assert !svg.contains("rgb(")
+}
+
+test "Pele issue 153 animation settings emit no animation" {
+    let text = "swimlane-beta LR\n  A e1@--> B\n  e1@{ animate: true }\n  classDef animate stroke-dasharray: 9,5,animation: dash 25s linear infinite;\n  class e1 animate\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let svg = scene.to_svg(s)
+    assert !svg.contains("anim")
+    assert svg.contains("stroke-dasharray")
+}
+
+test "max width turns and tightens a swimlane diagram" {
+    let wide = "swimlane-beta LR\n  subgraph One\n    A[The first long labelled box] --> B[The second long labelled box] --> C[The third long labelled box]\n  end\n  subgraph Two\n    D[Another long label here]\n  end\n  C --> D\n"
+    let natural = drawn_table(wide)?
+    let fitted = drawn_table(wide, scene.Options { max_width: .Some(600.0) })?
+    assert fitted.width <= 600.0
+    assert fitted.width < natural.width
+    assert scene.check(fitted).is_empty()
+}
+
+test "broken swimlane syntax reports a line" {
+    assert_syntax_err("swimlane-beta LR\n  A[never closed\n", 2)
+    assert_syntax_err("swimlane-beta\n  subgraph S\n    A\n", 2)
+    assert_syntax_err("swimlane-beta\n  end\n", 2)
+}
+
+test "random valid swimlane diagrams parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let words = ["start", "check", "data", "done", "split", "merge", "store", "longer label", "ok", "end"]
+    let shapes = ["[", "(", "([", "(((", "{", "[(("]
+    let dirs = ["LR", "TB", "RL", "BT"]
+    let rounds: u64 = 25
+    let iter: u64 = 0
+    while iter < rounds {
+        let lanes = random.pick(3) + 1
+        let per = random.pick(2) + 1
+        let n = lanes * per
+        let text = "swimlane-beta ${dirs[random.pick(dirs.len())]}\n"
+        for l in 0..lanes {
+            text.push("  subgraph L${l}[Lane ${l}]\n")
+            for p in 0..per {
+                let i = l * per + p
+                let w = "${words[random.pick(words.len())]} ${random.pick(99)}"
+                let sh = shapes[random.pick(shapes.len())]
+                if sh == "[" { text.push("    N${i}[\"${w}\"]\n") }
+                else if sh == "(" { text.push("    N${i}(\"${w}\")\n") }
+                else if sh == "([" { text.push("    N${i}([\"${w}\"])\n") }
+                else if sh == "(((" { text.push("    N${i}((\"${w}\"))\n") }
+                else if sh == "{" { text.push("    N${i}{\"${w}\"}\n") }
+                else { text.push("    N${i}[(\"${w}\")]\n") }
+            }
+            text.push("  end\n")
+        }
+        let edges = random.pick(8) + 1
+        for _ in 0..edges {
+            let a = random.pick(n)
+            let b = random.pick(n)
+            if random.pick(3) == 0 {
+                let l = words[random.pick(words.len())]
+                text.push("  N${a} -->|${l}| N${b}\n")
+            } else {
+                text.push("  N${a} --> N${b}\n")
+            }
+        }
+        if random.pick(4) == 0 { text.push("  classDef c fill:#fdd,stroke:#900\n  class N0 c\n") }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(160.0 + random.pick(260).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => {
+                dbg("random swimlane failed for: $text")
+                assert false
+                scene.Scene { kind: "swimlane", width: 1.0, height: 1.0 }
+            }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("random swimlane faults: ${faults[0]} for: $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+test "mutated swimlane text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_swimlane_inputs()
+    let fragments = ["-->", "---", "-.->", "==>", "~~~", "|x|", "@{ shape: diamond }", "\"", "`", "[", "]", "(", ")", "{", "}", "subgraph S\n", "end\n", ":::c\n", "style A fill:#f00\n", "click A \"u\"\n", ";", "--", "&", "|", "#quot;", "<br/>", "\u{394}", "\u{1F600}"]
+    let rounds: u64 = 40
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(4)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 || kind == 3 {
+                let frag = if kind == 3 { ["\u{394}", "\u{1F600}", "Δx", "😀y"][random.pick(4)] } else { fragments[random.pick(fragments.len())] }
+                next.push(frag)
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(6)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}
+
+test "Pele issue 119 self loops keep their labels inside the drawing" {
+    let text = "swimlane-beta LR\n  subgraph Lane\n    a[One]\n    b[Two]\n    b -->|l1<br>l2<br>l3<br>l4<br>l5| b\n    b --> a\n  end\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    assert scene.to_svg(s).contains("l1")
+}
+
+test "Pele issue 145 CJK labels wrap within the wrapping width" {
+    let text = "%%{init: {\"flowchart\": {\"wrappingWidth\": 120}}}%%\nswimlane-beta LR\n  subgraph Lane\n    A[\"主人读草稿后采纳成为新版本\"]\n  end\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let maxw = 0.0
+    for item in s.items { if item is .Text(t) { if t.width > maxw { maxw = t.width } } }
+    assert maxw <= 121.0
+}
+
+test "Pele issue 170 parallel edges and labels keep clear of boxes" {
+    let text = "swimlane-beta LR\n  subgraph Lane\n    A[One] -->|first| B[Two]\n    A -->|second| B\n    A -->|third| B\n    A --> C[Three]\n    C --> B\n  end\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let labels: Vec<scene.Rect> = []
+    let boxes: Vec<scene.Rect> = []
+    for item in s.items {
+        if item is .Open(g) {
+            if g.role == .Label && g.bounds is .Some(r) { labels.push(r) }
+            if g.role == .Node && g.bounds is .Some(r) { boxes.push(r) }
+        }
+    }
+    for l in labels { for b in boxes { assert !l.grow(-0.5).overlaps(b.grow(-0.5)) } }
+}
+
+test "Pele issue 175 linear curve has no rounded bends" {
+    let smooth = drawn_table("swimlane-beta LR\n  subgraph Lane\n    A --> B\n    B --> C\n    A --> C\n  end\n")?
+    let linear = drawn_table("%%{init: {\"flowchart\": {\"curve\": \"linear\"}}}%%\nswimlane-beta LR\n  subgraph Lane\n    A --> B\n    B --> C\n    A --> C\n  end\n")?
+    assert scene.check(smooth).is_empty()
+    assert scene.check(linear).is_empty()
+    let plain = scene.to_svg(linear)
+    assert !plain.contains(" C") && !plain.contains(" Q")
+}

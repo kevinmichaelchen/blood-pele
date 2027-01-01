@@ -1,0 +1,548 @@
+/// Flowchart measuring, layout and drawing.
+namespace flowchart
+
+@derive(Copy)
+pub struct Conf {
+    pub base: f64,
+    pub edge_size: f64,
+    pub wrap: f64,
+    pub node_gap: f64,
+    pub rank_gap: f64,
+    pub curve: Curve,
+    pub inherit_dir: bool,
+    pub pad: f64,
+}
+
+pub struct NodeView {
+    pub label: scene.Label,
+    pub style: Style,
+    pub w: f64,
+    pub h: f64,
+    pub dy: f64,
+    pub has_label: bool,
+}
+
+pub struct ClusterView {
+    pub label: scene.Label,
+    pub style: Style,
+    pub title_h: f64,
+}
+
+pub struct EdgeView {
+    pub label: scene.Label,
+    pub style: Style,
+    pub curve: Curve,
+    pub from_ep: graph.Endpoint,
+    pub to_ep: graph.Endpoint,
+}
+
+priv fn cfg_positive(src: scene.Source, key: str, fallback: f64) -> f64 {
+    if src.number(key) is .Some(v) {
+        if std.f64.is_finite(v) && v > 0.0 && v <= 2000.0 { return v }
+    }
+    fallback
+}
+
+pub fn make_conf(src: scene.Source, options: scene.Options) -> Conf {
+    let base = options.font_size
+    let curve = parse_curve_name(src.text("flowchart.curve") ?? "basis") ?? .Smooth
+    Conf {
+        base,
+        edge_size: std.f64.round(base * 0.875),
+        wrap: cfg_positive(src, "flowchart.wrappingWidth", 200.0),
+        node_gap: cfg_positive(src, "flowchart.nodeSpacing", 40.0),
+        rank_gap: cfg_positive(src, "flowchart.rankSpacing", 48.0),
+        curve,
+        inherit_dir: src.flag("flowchart.inheritDir") ?? false,
+        pad: options.padding,
+    }
+}
+
+pub fn graph_dir(d: Dir) -> graph.Direction {
+    match d {
+        .Tb => .Down,
+        .Bt => .Up,
+        .Lr => .Right,
+        .Rl => .Left,
+    }
+}
+
+priv fn resolve_style(model: Flowchart, base: Style, id: str, classes: Vec<str>, is_node: bool) -> Style {
+    let st = base
+    if is_node {
+        if model.class_defs.lookup("default") is .Some(s) { st = merge_style(st, s) }
+    }
+    for cls in classes {
+        if model.class_defs.lookup(cls) is .Some(s) { st = merge_style(st, s) }
+    }
+    if !id.is_empty() {
+        if model.styles.lookup(id) is .Some(s) { st = merge_style(st, s) }
+    }
+    st
+}
+
+priv fn node_style(model: Flowchart, id: str, classes: Vec<str>) -> Style {
+    resolve_style(model, Style {}, id, classes, true)
+}
+
+pub fn cluster_style(model: Flowchart, id: str, classes: Vec<str>) -> Style {
+    resolve_style(model, Style {}, id, classes, false)
+}
+
+priv fn edge_style(model: Flowchart, i: u64, e: Edge) -> Style {
+    let st = model.edge_default
+    if model.link_styles.lookup(i) is .Some(s) { st = merge_style(st, s) }
+    for cls in e.classes {
+        if model.class_defs.lookup(cls) is .Some(s) { st = merge_style(st, s) }
+    }
+    if !e.id.is_empty() && model.styles.lookup(e.id) is .Some(s) { st = merge_style(st, s) }
+    st
+}
+
+priv fn icon_set(name: str) -> bool {
+    match name { "fa" | "fab" | "fas" | "far" | "fal" | "fad" | "fak" => true, _ => false }
+}
+
+/// Takes icon codes such as `fa:fa-truck` out of a label, since no icon set is built in. A label
+/// that is nothing but an icon keeps the icon's name, so the box still says something.
+pub fn without_icons(text: str) -> str {
+    if !text.contains(":fa-") { return text.clone() }
+    let kept = ""
+    let name = ""
+    let lines = text.split("\n")
+    for line in lines {
+        if !kept.is_empty() { kept.push("\n") }
+        let first = true
+        let words = line.split(" ")
+        for word in words {
+            let cut = word.find(":fa-") catch { NotFound => word.len() }
+            if cut < word.len() && icon_set(word[0..cut]) {
+                if name.is_empty() { name.push(word[cut + 4..word.len()]) }
+                continue
+            }
+            if !first { kept.push(" ") }
+            kept.push(word)
+            first = false
+        }
+    }
+    if kept.trim().is_empty() { name } else { kept }
+}
+
+pub fn measure_nodes<M: scene.Measure>(model: Flowchart, conf: Conf, wrap: f64, m: M) -> Vec<NodeView> {
+    let out: Vec<NodeView> = []
+    for n in model.nodes {
+        let st = node_style(model, n.id, n.classes)
+        let font = style_font(scene.Font { size: conf.base }, st)
+        let show = shape_has_label(n.shape) || n.asset
+        let raw = if show { without_icons(n.label) } else { "" }
+        let label = if raw.is_empty() {
+            scene.Label {}
+        } else {
+            scene.layout(raw, font, .Some(wrap), n.markdown, m)
+        }
+        let size = shape_size(n.shape, label.width, label.height)
+        if n.asset {
+            let target = if n.asset_h is .Some(h) { h } else { 48.0 }
+            size = ShapeSize {
+                w: std.f64.max(label.width + 36.0, target + 16.0),
+                h: std.f64.max(label.height + 24.0, target),
+                dy: 0.0,
+            }
+        }
+        if !std.f64.is_finite(size.w) || size.w <= 0.0 { size.w = 1.0 }
+        if !std.f64.is_finite(size.h) || size.h <= 0.0 { size.h = 1.0 }
+        out.push(NodeView { label, style: st, w: size.w, h: size.h, dy: size.dy, has_label: show })
+    }
+    out
+}
+
+pub fn measure_clusters<M: scene.Measure>(model: Flowchart, conf: Conf, wrap: f64, m: M) -> Vec<ClusterView> {
+    let out: Vec<ClusterView> = []
+    for c in model.clusters {
+        let st = cluster_style(model, c.id, c.classes)
+        let font = style_font(scene.Font { size: conf.base }, st)
+        let label = if c.title.is_empty() {
+            scene.Label {}
+        } else {
+            scene.layout(c.title.clone(), font, .Some(wrap), c.markdown, m)
+        }
+        let title_h = if label.height > 0.0 { label.height + 4.0 } else { 0.0 }
+        out.push(ClusterView { label, style: st, title_h })
+    }
+    out
+}
+
+pub fn build_id_maps(model: Flowchart) -> (Map<str, u64>, Map<str, u64>) {
+    let nodes: Map<str, u64> = Map.new()
+    let clusters: Map<str, u64> = Map.new()
+    for i in 0..model.nodes.len() { nodes.insert(model.nodes[i].id.clone(), i) }
+    for i in 0..model.clusters.len() { clusters.insert(model.clusters[i].id.clone(), i) }
+    (nodes, clusters)
+}
+
+pub fn endpoint_for(id: str, nodes: Map<str, u64>, clusters: Map<str, u64>) -> graph.Endpoint {
+    if nodes.lookup(id) is .Some(i) { return .Node(i.to_u32()) }
+    if clusters.lookup(id) is .Some(c) { return .Cluster(c.to_u32()) }
+    .Node(0)
+}
+
+pub fn measure_edges<M: scene.Measure>(model: Flowchart, conf: Conf, wrap: f64, m: M, nodes: Map<str, u64>, clusters: Map<str, u64>) -> Vec<EdgeView> {
+    let out: Vec<EdgeView> = []
+    for i in 0..model.edges.len() {
+        let e = model.edges[i]
+        let st = edge_style(model, i, e)
+        let font = style_font(scene.Font { size: conf.edge_size }, st)
+        let raw = without_icons(e.label.trim())
+        let label = if raw.is_empty() {
+            scene.Label {}
+        } else {
+            scene.layout(raw, font, .Some(wrap), e.markdown, m)
+        }
+        let curve = e.curve ?? conf.curve
+        out.push(EdgeView {
+            label,
+            style: st,
+            curve,
+            from_ep: endpoint_for(e.from_id, nodes, clusters),
+            to_ep: endpoint_for(e.to_id, nodes, clusters),
+        })
+    }
+    out
+}
+
+priv fn graph_err(e: graph.Error) -> scene.Error {
+    match e {
+        .Limit { what, max } => scene.Error.Limit {
+            what: match what {
+                .Nodes => "nodes",
+                .Clusters => "subgraphs",
+                .ClusterDepth => "nested subgraphs",
+                .Edges => "edges",
+                .RankSpan => "edge length",
+            },
+            max,
+        },
+        .BadOptions => scene.Error.Syntax { line: 1, message: "The layout spacing is invalid." },
+        _ => scene.Error.Syntax { line: 1, message: "The diagram could not be laid out." },
+    }
+}
+
+pub fn try_layout(nodes: Vec<graph.Node>, clusters: Vec<graph.Cluster>, edges: Vec<graph.Edge>, opt: graph.Options) -> graph.Layout fails { scene.Error } {
+    graph.layout(nodes, clusters, edges, opt) catch { e => fail graph_err(e) }
+}
+
+pub fn try_lanes(nodes: Vec<graph.Node>, clusters: Vec<graph.Cluster>, edges: Vec<graph.Edge>, lanes: Vec<u32>, opt: graph.Options) -> graph.Layout fails { scene.Error } {
+    graph.lane_layout(nodes, clusters, edges, lanes, opt) catch { e => fail graph_err(e) }
+}
+
+priv fn effective_cluster_dir(model: Flowchart, conf: Conf, i: u64) -> Option<Dir> {
+    if model.clusters[i].direction is .Some(d) { return .Some(d) }
+    if !conf.inherit_dir { return .None }
+    if model.clusters[i].parent is .Some(p) {
+        if model.clusters[p].direction is .Some(d) { return .Some(d) }
+    }
+    .Some(model.direction)
+}
+
+priv fn make_graph_inputs(model: Flowchart, conf: Conf, views: Vec<NodeView>, cviews: Vec<ClusterView>, eviews: Vec<EdgeView>) -> (Vec<graph.Node>, Vec<graph.Cluster>, Vec<graph.Edge>) {
+    let gn: Vec<graph.Node> = []
+    for i in 0..views.len() {
+        let parent: Option<u32> = if model.nodes[i].parent is .Some(p) { .Some(p.to_u32()) } else { .None }
+        gn.push(graph.Node { width: views[i].w, height: views[i].h, parent })
+    }
+    let gc: Vec<graph.Cluster> = []
+    for i in 0..cviews.len() {
+        let parent: Option<u32> = if model.clusters[i].parent is .Some(p) { .Some(p.to_u32()) } else { .None }
+        let dir: Option<graph.Direction> = if effective_cluster_dir(model, conf, i) is .Some(d) { .Some(graph_dir(d)) } else { .None }
+        gc.push(graph.Cluster {
+            title_width: cviews[i].label.width,
+            title_height: cviews[i].title_h,
+            padding: 12.0,
+            parent,
+            direction: dir,
+        })
+    }
+    let ge: Vec<graph.Edge> = []
+    for i in 0..model.edges.len() {
+        let e = model.edges[i]
+        let lw = if eviews[i].label.width > 0.0 || eviews[i].label.height > 0.0 { eviews[i].label.width + 12.0 } else { 0.0 }
+        let lh = if lw > 0.0 { eviews[i].label.height + 4.0 } else { 0.0 }
+        ge.push(graph.Edge {
+            from: eviews[i].from_ep,
+            to: eviews[i].to_ep,
+            min_rank_span: e.min_span,
+            label_width: lw,
+            label_height: lh,
+        })
+    }
+    (gn, gc, ge)
+}
+
+priv fn paint_of_node(st: Style, shape: Shape) -> scene.Paint {
+    if !shape_filled(shape) { return .None }
+    if st.fill is .Some(c) { return style_paint_color(c) }
+    .Surface
+}
+
+priv fn stroke_of(st: Style, fallback: scene.Paint) -> scene.Paint {
+    if st.stroke is .Some(c) { return style_paint_color(c) }
+    fallback
+}
+
+priv fn edge_line_paint(st: Style) -> scene.Paint {
+    if st.stroke is .Some(c) { return style_paint_color(c) }
+    .Line
+}
+
+priv fn shift_rect(r: graph.Rect, ox: f64, oy: f64) -> scene.Rect {
+    scene.Rect { x: r.x + ox, y: r.y + oy, w: r.w, h: r.h }
+}
+
+priv fn shift_point(p: graph.Point, ox: f64, oy: f64) -> P {
+    P { x: p.x + ox, y: p.y + oy }
+}
+
+pub const TITLE_WORK: u64 = 2_000_000
+
+/// The leftmost place in a group's title strip where no line runs through the title, or the
+/// strip's left end if there is none. `hidden` may be shorter than the list of edges.
+pub fn title_place(strip: scene.Rect, width: f64, hidden: [bool], layout: graph.Layout, ox: f64, oy: f64) -> f64 {
+    let taken: Vec<(f64, f64)> = []
+    for i in 0..layout.edges.len() {
+        let pts = layout.edges[i].points
+        if (i < hidden.len() && hidden[i]) || pts.len() < 2 { continue }
+        let upright = std.f64.abs(pts[1].y - pts[0].y) > std.f64.abs(pts[1].x - pts[0].x)
+        for k in 1..pts.len() {
+            let a = shift_point(pts[k - 1], ox, oy)
+            let b = shift_point(pts[k], ox, oy)
+            if std.f64.max(a.y, b.y) <= strip.y || std.f64.min(a.y, b.y) >= strip.y + strip.h { continue }
+            let x0 = a.x
+            let x1 = b.x
+            if upright && a.y != b.y {
+                // In its second half an S-curve runs between the straight line and its own end,
+                // and in its first half between its start and the straight line.
+                let t = (strip.y - a.y) / (b.y - a.y)
+                let u = (strip.y + strip.h - a.y) / (b.y - a.y)
+                let from = std.f64.max(0.0, std.f64.min(t, u))
+                let to = std.f64.min(1.0, std.f64.max(t, u))
+                if from >= 0.5 { x0 = a.x + (b.x - a.x) * from }
+                if to <= 0.5 { x1 = a.x + (b.x - a.x) * to }
+            }
+            taken.push((std.f64.min(x0, x1) - 5.0, std.f64.max(x0, x1) + 5.0))
+        }
+    }
+    let at = strip.x
+    // A strip this busy has no quiet place worth the search.
+    if taken.len() > 200 { return at }
+    // Each round moves past at least one line for good, so this ends.
+    for _ in 0..taken.len() + 1 {
+        let next = at
+        for (from, to) in taken {
+            if from < at + width && to > at { next = std.f64.max(next, to) }
+        }
+        if next == at { return at }
+        if next + width > strip.x + strip.w { return strip.x }
+        at = next
+    }
+    strip.x
+}
+
+pub fn draw_clusters(mut s: scene.Scene, model: Flowchart, cviews: Vec<ClusterView>, layout: graph.Layout, ox: f64, oy: f64, pad: f64) {
+    let points: u64 = 0
+    for e in layout.edges { points += e.points.len() }
+    let quick = model.clusters.len() * points <= TITLE_WORK
+    let hidden: Vec<bool> = []
+    for e in model.edges { hidden.push(e.stroke == .Invisible) }
+    for i in 0..model.clusters.len() {
+        let rect = shift_rect(layout.clusters[i], ox, oy)
+        if rect.w <= 0.0 || rect.h <= 0.0 { continue }
+        let st = cviews[i].style
+        let fill: scene.Paint = if st.fill is .Some(c) { style_paint_color(c) } else { .Surface }
+        let stroke = stroke_of(st, .Border)
+        let width = st.stroke_width ?? 1.0
+        let dash: scene.Dash = st.dash ?? .Solid
+        let href: Option<str> = if model.links.lookup(model.clusters[i].id) is .Some(u) { .Some(u.clone()) } else { .None }
+        s.open(scene.Group { role: .Cluster, class: "cluster", id: model.clusters[i].id.clone(), bounds: .Some(rect), href })
+        s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill, stroke, width, dash })
+        if cviews[i].label.lines.len() > 0 {
+            let ink: scene.Paint = if st.color is .Some(c) { style_paint_color(c) } else { .Muted }
+            let title = scene.copy_label(cviews[i].label)
+            let strip = scene.Rect { x: rect.x + pad, y: rect.y + 6.0, w: rect.w - 2.0 * pad, h: title.height }
+            let at = if quick { title_place(strip, title.width, hidden, layout, ox, oy) } else { strip.x }
+            scene.put(mut s, title, at, strip.y + strip.h / 2.0, .Start, ink)
+        }
+        s.close()
+    }
+}
+
+priv fn node_ink(st: Style, shape: Shape) -> scene.Paint {
+    style_ink(st, shape_filled(shape))
+}
+
+pub fn draw_nodes(mut s: scene.Scene, model: Flowchart, views: Vec<NodeView>, layout: graph.Layout, ox: f64, oy: f64) {
+    for i in 0..model.nodes.len() {
+        let n = model.nodes[i]
+        let v = views[i]
+        let rect = shift_rect(layout.nodes[i], ox, oy)
+        let st = v.style
+        let fill: scene.Paint = paint_of_node(st, n.shape)
+        let stroke = stroke_of(st, .Border)
+        let width = st.stroke_width ?? 1.0
+        let dash: scene.Dash = st.dash ?? .Solid
+        let href: Option<str> = if model.links.lookup(n.id) is .Some(u) { .Some(u.clone()) } else { .None }
+        s.open(scene.Group { role: .Node, class: "node", id: n.id.clone(), bounds: .Some(rect), href })
+        if n.asset {
+            draw_shape(mut s, .Rect, rect, fill, stroke, width, dash)
+            // A small dashed picture mark makes the placeholder clear.
+            let inner = scene.Rect { x: rect.x + 8.0, y: rect.y + 8.0, w: rect.w - 16.0, h: rect.h - 16.0 }
+            if inner.w > 10.0 && inner.h > 10.0 {
+                s.shape(scene.Shape { geom: .Box { rect: inner, radius: 3.0 }, fill: .None, stroke: .Border, width: 1.0, dash: .Dashed })
+            }
+        } else {
+            draw_shape(mut s, n.shape, rect, fill, stroke, width, dash)
+        }
+        if v.has_label && v.label.lines.len() > 0 {
+            let ink = node_ink(st, n.shape)
+            let label = scene.copy_label(v.label)
+            scene.put(mut s, label, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0 + v.dy, .Middle, ink)
+        }
+        s.close()
+    }
+}
+
+pub fn node_outlines(model: Flowchart, views: Vec<NodeView>, layout: graph.Layout, ox: f64, oy: f64) -> (Vec<scene.Rect>, Vec<Vec<P>>) {
+    let rects: Vec<scene.Rect> = []
+    let polys: Vec<Vec<P>> = []
+    for i in 0..model.nodes.len() {
+        let r = shift_rect(layout.nodes[i], ox, oy)
+        rects.push(r)
+        polys.push(shape_outline(model.nodes[i].shape, r))
+    }
+    let _ = views
+    (rects, polys)
+}
+
+pub fn draw_edges(mut s: scene.Scene, model: Flowchart, eviews: Vec<EdgeView>, layout: graph.Layout, ox: f64, oy: f64, nrects: Vec<scene.Rect>, npolys: Vec<Vec<P>>) {
+    for i in 0..model.edges.len() {
+        let e = model.edges[i]
+        if e.stroke == .Invisible { continue }
+        let ev = eviews[i]
+        let raw_pts = layout.edges[i].points
+        if raw_pts.len() < 2 { continue }
+        let pts: Vec<P> = []
+        for p in raw_pts { pts.push(shift_point(p, ox, oy)) }
+        let route_pts = pts.clone()
+        match ev.from_ep {
+            .Node(n) => {
+                let ni = n.to_u64()
+                route_pts[0] = clip_edge_end(npolys[ni], nrects[ni], route_pts[1], route_pts[0])
+            }
+            .Cluster(_) => {}
+        }
+        let last = route_pts.len() - 1
+        match ev.to_ep {
+            .Node(n) => {
+                let ni = n.to_u64()
+                route_pts[last] = clip_edge_end(npolys[ni], nrects[ni], route_pts[last - 1], route_pts[last])
+            }
+            .Cluster(_) => {}
+        }
+        let rr = make_route(route_pts, ev.curve, e.start_marker, e.end_marker, nrects, if e.from_id == e.to_id { .Loop } else if layout.edges[i].curved { .Flowing } else { .Tight })
+        if !rr.has_line { continue }
+        let st = ev.style
+        let paint: scene.Paint = edge_line_paint(st)
+        let width = if st.stroke_width is .Some(w) { w } else if e.stroke == .Thick { 2.5 } else { 1.0 }
+        let dash: scene.Dash = if st.dash is .Some(d) { d } else if e.stroke == .Dotted { .Dotted } else { .Solid }
+        s.open(scene.Group { role: .Edge, class: "edge", id: e.id.clone(), from: e.from_id.clone(), to: e.to_id.clone() })
+        s.shape(scene.Shape { geom: .Path { segs: rr.segs }, fill: .None, stroke: paint, width, dash })
+        add_marker(mut s, e.start_marker, rr.start_tip, rr.start_out, paint, .Background, width)
+        add_marker(mut s, e.end_marker, rr.end_tip, rr.end_out, paint, .Background, width)
+        s.close()
+    }
+    let _ = eviews
+}
+
+pub fn draw_edge_labels(mut s: scene.Scene, eviews: Vec<EdgeView>, layout: graph.Layout, ox: f64, oy: f64) {
+    for i in 0..eviews.len() {
+        let ev = eviews[i]
+        if ev.label.lines.len() == 0 { continue }
+        let lr = layout.edges[i].label
+        if lr.w <= 0.0 || lr.h <= 0.0 { continue }
+        let r = shift_rect(lr, ox, oy)
+        let ink: scene.Paint = if ev.style.color is .Some(c) { style_paint_color(c) } else { .Ink }
+        s.open(scene.Group { role: .Label, class: "edge-label", bounds: .Some(r) })
+        s.shape(scene.Shape { geom: .Box { rect: r, radius: 3.0 }, fill: .Background, stroke: .None })
+        let label = scene.copy_label(ev.label)
+        scene.put(mut s, label, r.x + r.w / 2.0, r.y + r.h / 2.0, .Middle, ink)
+        s.close()
+    }
+}
+
+priv fn build_scene<M: scene.Measure>(model: Flowchart, conf: Conf, dir: Dir, wrap: f64, spacing: f64, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let wrap_text = wrap
+    let views = measure_nodes(model, conf, wrap_text, m)
+    let cviews = measure_clusters(model, conf, wrap_text, m)
+    let (node_at, cluster_at) = build_id_maps(model)
+    let eviews = measure_edges(model, conf, wrap_text, m, node_at, cluster_at)
+    let (gn, gc, ge) = make_graph_inputs(model, conf, views, cviews, eviews)
+    let rank_gap = conf.rank_gap * if spacing < 1.0 { 0.75 } else { 1.0 }
+    let node_gap = conf.node_gap * if spacing < 1.0 { 0.5 } else { 1.0 }
+    let opt = graph.Options {
+        direction: graph_dir(dir),
+        rank_gap,
+        neighbor_gap: node_gap,
+        max_nodes: options.max_nodes,
+        max_clusters: options.max_nodes,
+        max_cluster_depth: 101,
+        max_edges: options.max_edges,
+    }
+    let lay = try_layout(gn, gc, ge, opt)?
+
+    let title_font = scene.Font { size: options.font_size, bold: true }
+    let title_wrap = if options.max_width is .Some(w) { std.f64.max(40.0, w - 2.0 * conf.pad) } else { 4000.0 }
+    let title_label = if model.title is .Some(t) && !t.is_empty() {
+        scene.layout(t.clone(), title_font, .Some(title_wrap), false, m)
+    } else { scene.Label {} }
+    let title_h = if title_label.height > 0.0 { title_label.height + 12.0 } else { 0.0 }
+    let inner_w = std.f64.max(lay.width, title_label.width)
+    let width = std.f64.ceil(std.f64.max(inner_w + 2.0 * conf.pad, 2.0 * conf.pad + 1.0))
+    let height = std.f64.ceil(std.f64.max(lay.height + title_h + 2.0 * conf.pad, 2.0 * conf.pad + 1.0))
+    let ox = conf.pad + (inner_w - lay.width) / 2.0
+    let oy = conf.pad + title_h
+
+    let name: Option<str> = if model.acc_title is .Some(t) {
+        .Some(scene.decode_entities(t))
+    } else if model.title is .Some(t) {
+        .Some(scene.decode_entities(t))
+    } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let sc = scene.Scene { kind: "flowchart", width, height, title: name, descr }
+
+    if title_label.height > 0.0 {
+        scene.put(mut sc, scene.copy_label(title_label), width / 2.0, conf.pad + title_label.height / 2.0, .Middle, .Ink)
+    }
+    let (nrects, npolys) = node_outlines(model, views, lay, ox, oy)
+    draw_clusters(mut sc, model, cviews, lay, ox, oy, 12.0)
+    draw_edges(mut sc, model, eviews, lay, ox, oy, nrects, npolys)
+    draw_edge_labels(mut sc, eviews, lay, ox, oy)
+    draw_nodes(mut sc, model, views, lay, ox, oy)
+    // Labels and nodes are painted last so text stays above lines.
+    sc
+}
+
+pub fn draw<M: scene.Measure>(model: Flowchart, src: scene.Source, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let conf = make_conf(src, options)
+    let natural = build_scene(model, conf, model.direction, conf.wrap, 1.0, options, m)?
+    let avail = options.max_width ?? return natural
+    if !std.f64.is_finite(avail) || avail <= 0.0 || natural.width <= avail { return natural }
+    let tight_wrap = std.f64.max(40.0, std.f64.min(conf.wrap, std.f64.min(avail * 0.3, conf.wrap * 0.5)))
+    let tight = build_scene(model, conf, model.direction, tight_wrap, 0.5, options, m)?
+    if tight.width <= avail { return tight }
+    let best = if tight.width < natural.width { tight } else { natural }
+    let turned_dir: Dir = match model.direction { .Lr | .Rl => .Tb, .Tb | .Bt => .Lr }
+    let turned = build_scene(model, conf, turned_dir, conf.wrap, 1.0, options, m)?
+    if turned.width <= avail { return turned }
+    let turned_tight = build_scene(model, conf, turned_dir, tight_wrap, 0.5, options, m)?
+    let chosen = if turned.width < best.width { turned } else { best }
+    if turned_tight.width < chosen.width { turned_tight } else { chosen }
+}

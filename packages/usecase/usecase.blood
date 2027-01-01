@@ -1,0 +1,1806 @@
+/// Use case diagrams: model and parser.
+namespace usecase
+
+@derive(Copy, Eq, Show)
+pub enum ActorType { Normal, Hollow, Awesome, Icon }
+
+@derive(Copy, Eq, Show)
+pub enum UseShape { Ellipse, Rect }
+
+@derive(Copy, Eq, Show)
+pub enum BoundaryType { Rect, Package }
+
+@derive(Copy, Eq, Show)
+pub enum RelType { Association, Include, Extend, Generalization }
+
+@derive(Copy, Eq, Show)
+pub enum ArrowKind { SolidArrow, BackArrow, LineSolid, CircleArrow, CrossArrow, CircleArrowRev, CrossArrowRev }
+
+@derive(Copy, Eq, Show)
+pub enum Dir { Tb, Bt, Lr, Rl }
+
+pub struct Actor {
+    pub id: str,
+    pub label: str,
+    pub markdown: bool = false,
+    pub actor_type: ActorType = .Normal,
+    pub icon: Option<str> = .None,
+    pub business: bool = false,
+    pub stereotype: Option<str> = .None,
+    pub parent: Option<str> = .None,
+    pub classes: Vec<str> = [],
+    pub styles: Vec<str> = [],
+}
+
+pub struct Element {
+    pub id: str,
+    pub label: str,
+    pub markdown: bool = false,
+    pub shape: UseShape = .Ellipse,
+    pub business: bool = false,
+    pub stereotype: Option<str> = .None,
+    pub parent: Option<str> = .None,
+    pub classes: Vec<str> = [],
+    pub styles: Vec<str> = [],
+}
+
+pub struct Boundary {
+    pub id: str,
+    pub label: str,
+    pub markdown: bool = false,
+    pub btype: BoundaryType = .Rect,
+    pub parent: Option<str> = .None,
+    pub classes: Vec<str> = [],
+    pub styles: Vec<str> = [],
+    pub members: Vec<str> = [],
+}
+
+pub struct Relation {
+    pub id: str,
+    pub source: str,
+    pub target: str,
+    pub rtype: RelType = .Association,
+    pub arrow: ArrowKind = .SolidArrow,
+    pub label: Option<str> = .None,
+    pub label_markdown: bool = false,
+    pub minlen: u32 = 1,
+    pub classes: Vec<str> = [],
+    pub styles: Vec<str> = [],
+    pub animate: bool = false,
+    pub animation: Option<str> = .None,
+}
+
+pub struct Note {
+    pub id: str,
+    pub target: str,
+    pub label: str,
+    pub markdown: bool = false,
+}
+
+pub struct JsonRow { pub key: str, pub value: str }
+
+pub struct JsonNode {
+    pub id: str,
+    pub rows: Vec<JsonRow> = [],
+    pub classes: Vec<str> = [],
+    pub styles: Vec<str> = [],
+}
+
+pub struct Model {
+    pub title: Option<str> = .None,
+    pub acc_title: Option<str> = .None,
+    pub acc_descr: Option<str> = .None,
+    pub direction: Dir = .Lr,
+    pub actors: Vec<Actor> = [],
+    pub elements: Vec<Element> = [],
+    pub boundaries: Vec<Boundary> = [],
+    pub relations: Vec<Relation> = [],
+    pub notes: Vec<Note> = [],
+    pub jsons: Vec<JsonNode> = [],
+    pub class_defs: Map<str, Vec<str>>,
+    pub classes: Map<str, Vec<str>>,
+    pub styles: Map<str, Vec<str>>,
+}
+
+// ---- draft records collected before resolution ----
+
+struct MetaProp { key: str, value: str }
+
+struct Endpoint {
+    id: str,
+    label: str,
+    markdown: bool,
+    shape: Option<UseShape>,
+    metadata: Vec<MetaProp>,
+    stereotype: Option<str>,
+    classes: Vec<str>,
+    explicit: bool,
+    has_label: bool,
+}
+
+struct DraftElement {
+    id: str,
+    kind: u64, // 0 actor, 1 usecase
+    label: str,
+    markdown: bool,
+    shape: Option<UseShape>,
+    metadata: Vec<MetaProp>,
+    stereotype: Option<str>,
+    classes: Vec<str>,
+    parent: Option<str>,
+    line: u64,
+    order: u64,
+}
+
+struct DraftRelation {
+    id: Option<str>,
+    source: Endpoint,
+    target: Endpoint,
+    rtype: RelType,
+    arrow: ArrowKind,
+    label: Option<str>,
+    label_markdown: bool,
+    minlen: u32,
+    line: u64,
+    order: u64,
+}
+
+struct DraftBoundary {
+    id: str,
+    label: str,
+    markdown: bool,
+    metadata: Vec<MetaProp>,
+    classes: Vec<str>,
+    parent: Option<str>,
+    line: u64,
+    order: u64,
+}
+
+struct DraftNote { target: str, label: str, markdown: bool, line: u64, order: u64 }
+
+struct DraftJson { id: str, rows: Vec<JsonRow>, classes: Vec<str>, line: u64, order: u64 }
+
+struct DraftMeta { target: str, props: Vec<MetaProp>, line: u64 }
+
+struct DraftClass { targets: Vec<str>, classes: Vec<str>, line: u64 }
+
+struct DraftStyle { target: str, styles: Vec<str>, line: u64 }
+
+struct Builder {
+    model: Model,
+    elements: Vec<DraftElement>,
+    relations: Vec<DraftRelation>,
+    boundaries: Vec<DraftBoundary>,
+    notes: Vec<DraftNote>,
+    jsons: Vec<DraftJson>,
+    metadatas: Vec<DraftMeta>,
+    class_assigns: Vec<DraftClass>,
+    style_assigns: Vec<DraftStyle>,
+    class_defs: Map<str, Vec<str>>,
+    first_order: Map<str, u64>,
+    order_next: u64,
+    boundary_stack: Vec<str>,
+    boundary_lines: Vec<u64>,
+    note_count: u64,
+}
+
+priv fn fail_at(line: u64, msg: str) -> scene.Error {
+    .Syntax { line, message: msg.clone() }
+}
+
+priv fn new_builder(title: Option<str>) -> Builder {
+    Builder {
+        model: Model { title: title.clone(), class_defs: Map.new(), classes: Map.new(), styles: Map.new() },
+        elements: [], relations: [], boundaries: [], notes: [], jsons: [],
+        metadatas: [], class_assigns: [], style_assigns: [],
+        class_defs: Map.new(), first_order: Map.new(), order_next: 0,
+        boundary_stack: [], boundary_lines: [], note_count: 0,
+    }
+}
+
+priv fn touch(mut b: Builder, id: str) -> u64 {
+    if b.first_order.lookup(id) is .Some(o) { return o }
+    let o = b.order_next
+    b.order_next += 1
+    b.first_order.insert(id.clone(), o)
+    o
+}
+
+priv fn current_boundary(b: Builder) -> Option<str> {
+    if b.boundary_stack.is_empty() { return .None }
+    let n = b.boundary_stack.len()
+    .Some(b.boundary_stack[n - 1].clone())
+}
+
+// ---- small text helpers ----
+
+priv fn is_ws(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+priv fn is_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+pub fn generated_id(label: str) -> str {
+    let out = ""
+    for c in label.chars() {
+        let u: u32 = c
+        let keep = (u >= 48 && u <= 57) || (u >= 65 && u <= 90) || (u >= 97 && u <= 122) || u == 95
+        if keep { std.text.push_char(mut out, c) } else { out.push("_") }
+    }
+    out
+}
+
+priv fn starts_word_at(text: str, at: u64, word: str) -> bool {
+    if !scene.matches_at(text, at, word) { return false }
+    let after = at + word.len()
+    if after >= text.len() { return true }
+    let b = text.byte(after)
+    !is_word_byte(b)
+}
+
+/// A word keyword at the start, followed by whitespace or the end. Returns the rest trimmed.
+priv fn kw(text: str, word: str) -> Option<str> {
+    if !starts_word_at(text, 0, word) { return .None }
+    .Some(text[word.len()..text.len()].trim().clone())
+}
+
+priv fn skip_spaces(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && is_space(text.byte(at)) { at += 1 }
+    at
+}
+
+priv fn skip_blanks(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && (text.byte(at) == 32 || text.byte(at) == 9) { at += 1 }
+    at
+}
+
+struct Cur { text: str, at: u64, line: u64 }
+
+priv fn cur_skip(mut p: Cur) { p.at = skip_spaces(p.text, p.at) }
+
+priv fn at_end(p: Cur) -> bool { p.at >= p.text.len() }
+
+priv fn peek(p: Cur) -> u8 {
+    if p.at < p.text.len() { p.text.byte(p.at) } else { 0 }
+}
+
+priv fn starts_at(p: Cur, lit: str) -> bool {
+    scene.matches_at(p.text, p.at, lit)
+}
+
+priv fn read_word(mut p: Cur) -> str {
+    let start = p.at
+    while p.at < p.text.len() && is_word_byte(p.text.byte(p.at)) { p.at += 1 }
+    p.text[start..p.at].clone()
+}
+
+/// Reads a quoted label token: `"..."`, `'...'`, or `"`...`"` markdown.
+priv fn read_quoted_label(mut p: Cur) -> (str, bool) fails { scene.Error } {
+    let q = p.text.byte(p.at)
+    let start = p.at
+    let close = p.text.find_from(if q == 34 { "\"" } else { "'" }, p.at + 1) catch {
+        NotFound => fail fail_at(p.line, "This label has no closing quote.")
+    }
+    let body = p.text[p.at + 1..close].clone()
+    p.at = close + 1
+    let _ = start
+    if body.len() >= 2 && body.starts_with("`") && body.ends_with("`") {
+        (body[1..body.len() - 1].clone(), true)
+    } else {
+        (body, false)
+    }
+}
+
+/// Reads a label inside a shape or after a colon-like position.
+priv fn read_label_body(mut p: Cur, closer: u8) -> (str, bool) fails { scene.Error } {
+    cur_skip(mut p)
+    if p.at < p.text.len() && (p.text.byte(p.at) == 34 || p.text.byte(p.at) == 39) {
+        let (text, md) = read_quoted_label(mut p)?
+        cur_skip(mut p)
+        if peek(p) == closer { p.at += 1 }
+        return (text, md)
+    }
+    // Unquoted label runs to the matching closer, allowing nested pairs and quoted parts.
+    let start = p.at
+    let open = if closer == 41 { 40u8 } else { 91u8 }
+    let mut_depth: u64 = 0
+    let quote: u8 = 0
+    let mut_quote = quote
+    let mut_at = p.at
+    while mut_at < p.text.len() {
+        let b = p.text.byte(mut_at)
+        if mut_quote != 0 {
+            if b == mut_quote { mut_quote = 0 }
+            mut_at += 1
+            continue
+        }
+        if b == 34 || b == 39 { mut_quote = b; mut_at += 1; continue }
+        if b == open { mut_depth += 1; mut_at += 1; continue }
+        if b == closer {
+            if mut_depth == 0 { break }
+            mut_depth -= 1
+            mut_at += 1
+            continue
+        }
+        mut_at += 1
+    }
+    if mut_at >= p.text.len() { fail fail_at(p.line, "A shape label is not closed.") }
+    let raw = p.text[start..mut_at].trim().clone()
+    p.at = mut_at + 1
+    (raw, false)
+}
+
+/// Reads metadata `@{ key: value, ... }` starting at `@{`.
+priv fn read_metadata_props(raw: str, line: u64) -> Vec<MetaProp> fails { scene.Error } {
+    let out: Vec<MetaProp> = []
+    let p = Cur { text: raw.clone(), at: 0, line }
+    // raw excludes `@{` and `}`.
+    while true {
+        cur_skip(mut p)
+        if at_end(p) { break }
+        if peek(p) == 44 { p.at += 1; continue }
+        // key
+        let key = ""
+        if p.at < p.text.len() && (p.text.byte(p.at) == 34 || p.text.byte(p.at) == 39) {
+            let pair = read_quoted_label(mut p)?
+            key = pair.0
+        } else {
+            let start = p.at
+            while p.at < p.text.len() {
+                let b = p.text.byte(p.at)
+                if is_ws(b) || b == 58 || b == 44 || b == 125 { break }
+                p.at += 1
+            }
+            key = p.text[start..p.at].trim().clone()
+        }
+        cur_skip(mut p)
+        if peek(p) != 58 { fail fail_at(line, "Expected a colon in metadata.") }
+        p.at += 1
+        cur_skip(mut p)
+        let value = ""
+        if p.at < p.text.len() && (p.text.byte(p.at) == 34 || p.text.byte(p.at) == 39) {
+            let pair = read_quoted_label(mut p)?
+            value = pair.0
+        } else {
+            let start = p.at
+            while p.at < p.text.len() {
+                let b = p.text.byte(p.at)
+                if is_ws(b) || b == 44 || b == 125 { break }
+                p.at += 1
+            }
+            value = p.text[start..p.at].trim().clone()
+        }
+        if !key.is_empty() { out.push(MetaProp { key, value }) }
+    }
+    out
+}
+
+/// Reads the balanced `{...}` inside metadata starting at the `{` of `@{`.
+priv fn read_braced(text: str, from: u64, line: u64) -> (str, u64) fails { scene.Error } {
+    // from points at `{`.
+    let n = text.len()
+    let at = from
+    let mut_depth: u64 = 0
+    let quote: u8 = 0
+    let mut_quote = quote
+    let mut_at = from
+    while mut_at < n {
+        let b = text.byte(mut_at)
+        if mut_quote != 0 {
+            if b == 92 && mut_at + 1 < n { mut_at += 2; continue }
+            if b == mut_quote { mut_quote = 0 }
+            mut_at += 1
+            continue
+        }
+        if b == 34 || b == 39 { mut_quote = b; mut_at += 1; continue }
+        if b == 123 { mut_depth += 1 }
+        else if b == 125 {
+            if mut_depth == 0 { fail fail_at(line, "Metadata has no opening brace.") }
+            mut_depth -= 1
+            if mut_depth == 0 {
+                let _ = at
+                return (text[from + 1..mut_at].clone(), mut_at + 1)
+            }
+        }
+        mut_at += 1
+    }
+    fail fail_at(line, "Metadata has no closing brace.")
+}
+
+priv fn parse_metadata_at(mut p: Cur) -> (Vec<MetaProp>, u64) fails { scene.Error } {
+    // p.at points at `@`.
+    if !starts_at(p, "@{") { fail fail_at(p.line, "Expected metadata starting with @{.") }
+    let (inner, after) = read_braced(p.text, p.at + 1, p.line)?
+    p.at = after
+    (read_metadata_props(inner, p.line)?, after)
+}
+
+priv fn parse_class_suffix(mut p: Cur) -> Vec<str> {
+    let out: Vec<str> = []
+    if !starts_at(p, ":::") { return out }
+    p.at += 3
+    while true {
+        let start = p.at
+        while p.at < p.text.len() && is_word_byte(p.text.byte(p.at)) { p.at += 1 }
+        let name = p.text[start..p.at].trim().clone()
+        if !name.is_empty() { out.push(name) }
+        if peek(p) == 44 { p.at += 1; continue }
+        break
+    }
+    out
+}
+
+priv fn parse_stereotype(mut p: Cur) -> Option<str> fails { scene.Error } {
+    if !starts_at(p, "<<") { return .None }
+    let close = p.text.find_from(">>", p.at + 2) catch {
+        NotFound => fail fail_at(p.line, "A stereotype has no closing >>.")
+    }
+    let body = p.text[p.at + 2..close].trim().clone()
+    p.at = close + 2
+    if body.is_empty() { fail fail_at(p.line, "A stereotype cannot be empty.") }
+    .Some(body)
+}
+
+priv fn parse_endpoint(mut p: Cur, actor: bool, allow_brackets: bool) -> Endpoint fails { scene.Error } {
+    cur_skip(mut p)
+    if at_end(p) { fail fail_at(p.line, "Expected a name.") }
+    let id = ""
+    let label = ""
+    let markdown = false
+    let has_label = false
+    let shape: Option<UseShape> = .None
+    let c = p.text.byte(p.at)
+    if c == 34 || c == 39 {
+        let pair = read_quoted_label(mut p)?
+        label = pair.0
+        markdown = pair.1
+        id = generated_id(label)
+        has_label = true
+    } else if is_word_byte(c) {
+        id = read_word(mut p)
+        let save = p.at
+        let after_ws = skip_spaces(p.text, p.at)
+        if after_ws < p.text.len() && (p.text.byte(after_ws) == 40 || (allow_brackets && p.text.byte(after_ws) == 91)) {
+            let open = p.text.byte(after_ws)
+            p.at = after_ws + 1
+            let closer: u8 = if open == 40 { 41 } else { 93 }
+            let pair = read_label_body(mut p, closer)?
+            label = pair.0
+            markdown = pair.1
+            has_label = true
+            if !actor { shape = .Some(if open == 40 { .Ellipse } else { .Rect }) }
+        } else {
+            p.at = save
+            label = id.clone()
+        }
+    } else {
+        fail fail_at(p.line, "Expected a node name.")
+    }
+    let metadata: Vec<MetaProp> = []
+    let stereotype: Option<str> = .None
+    let classes: Vec<str> = []
+    while true {
+        let saved = p.at
+        let at = skip_spaces(p.text, p.at)
+        p.at = at
+        if starts_at(p, "@{") {
+            let props = parse_metadata_at(mut p)?
+            let pi: u64 = 0
+            while pi < props.0.len() {
+                metadata.push(MetaProp { key: props.0[pi].key.clone(), value: props.0[pi].value.clone() })
+                pi += 1
+            }
+            continue
+        }
+        if starts_at(p, "<<") {
+            stereotype = parse_stereotype(mut p)?
+            continue
+        }
+        if starts_at(p, ":::") {
+            for cl in parse_class_suffix(mut p) { classes.push(cl.clone()) }
+            continue
+        }
+        p.at = saved
+        break
+    }
+    let explicit = shape.is_some() || !metadata.is_empty() || stereotype is .Some(_)
+    Endpoint { id, label, markdown, shape, metadata, stereotype, classes, explicit, has_label }
+}
+
+// ---- labels and endpoint statements ----
+
+priv fn copy_meta(v: Vec<MetaProp>) -> Vec<MetaProp> {
+    let out: Vec<MetaProp> = []
+    for m in v { out.push(MetaProp { key: m.key.clone(), value: m.value.clone() }) }
+    out
+}
+
+priv fn copy_json_rows(v: Vec<JsonRow>) -> Vec<JsonRow> {
+    let out: Vec<JsonRow> = []
+    for r in v { out.push(JsonRow { key: r.key.clone(), value: r.value.clone() }) }
+    out
+}
+
+priv fn element_from_endpoint(mut b: Builder, ep: Endpoint, kind: u64, force: bool, line: u64) {
+    let explicit = ep.explicit || force
+    if !explicit { return }
+    let order = touch(mut b, ep.id)
+    let shape: Option<UseShape> = if kind == 1 { .Some(ep.shape ?? .Ellipse) } else { .None }
+    let label = if ep.has_label { ep.label.clone() } else { ep.id.clone() }
+    b.elements.push(DraftElement {
+        id: ep.id.clone(), kind, label, markdown: ep.markdown, shape,
+        metadata: copy_meta(ep.metadata), stereotype: ep.stereotype.clone(),
+        classes: ep.classes.clone(),
+        parent: current_boundary(b), line, order,
+    })
+}
+
+priv fn declare_actor(mut b: Builder, move ep: Endpoint, line: u64) {
+    let order = touch(mut b, ep.id)
+    let label = if ep.has_label { ep.label.clone() } else { ep.id.clone() }
+    b.elements.push(DraftElement {
+        id: ep.id.clone(), kind: 0, label, markdown: ep.markdown, shape: .None,
+        metadata: ep.metadata, stereotype: ep.stereotype, classes: ep.classes,
+        parent: current_boundary(b), line, order,
+    })
+}
+
+priv fn declare_usecase(mut b: Builder, ep: Endpoint, line: u64) {
+    let order = touch(mut b, ep.id)
+    let label = if ep.has_label { ep.label.clone() } else { ep.id.clone() }
+    let shape: Option<UseShape> = .Some(ep.shape ?? .Ellipse)
+    b.elements.push(DraftElement {
+        id: ep.id.clone(), kind: 1, label, markdown: ep.markdown, shape,
+        metadata: copy_meta(ep.metadata), stereotype: ep.stereotype.clone(),
+        classes: ep.classes.clone(),
+        parent: current_boundary(b), line, order,
+    })
+}
+
+// The real scan is a plain loop; kept separate to avoid a borrow of mutable state.
+priv fn scan_closer(text: str, from: u64) -> Option<(u64, u64, ArrowKind)> {
+    let n = text.len()
+    let mut_at = from
+    let mut_quote: u8 = 0
+    let mut_depth: i64 = 0
+    while mut_at < n {
+        let b = text.byte(mut_at)
+        if mut_quote != 0 {
+            if b == mut_quote { mut_quote = 0 }
+            mut_at += 1
+            continue
+        }
+        if b == 34 || b == 39 {
+            mut_quote = b; mut_at += 1; continue
+        }
+        if b == 40 || b == 91 || b == 123 { mut_depth += 1; mut_at += 1; continue }
+        if b == 41 || b == 93 || b == 125 { if mut_depth > 0 { mut_depth -= 1 }; mut_at += 1; continue }
+        if mut_depth == 0 {
+            if scene.matches_at(text, mut_at, "-->") {
+                return .Some((mut_at, mut_at + 3, .SolidArrow))
+            }
+            if scene.matches_at(text, mut_at, "--o") {
+                return .Some((mut_at, mut_at + 3, .CircleArrow))
+            }
+            if scene.matches_at(text, mut_at, "--x") {
+                return .Some((mut_at, mut_at + 3, .CrossArrow))
+            }
+            if scene.matches_at(text, mut_at, "--") {
+                // A markerless closer only counts when it is not the start of a longer dash run.
+                let after = mut_at + 2
+                if after >= n || text.byte(after) != 45 {
+                    if after >= n || text.byte(after) != 62 {
+                        return .Some((mut_at, mut_at + 2, .LineSolid))
+                    }
+                }
+            }
+        }
+        mut_at += 1
+    }
+    .None
+}
+
+// Remove the accidental placeholder above at compile time by not calling it.
+
+priv fn parse_operator_and_target(mut p: Cur, mut b: Builder) -> (RelType, ArrowKind, Option<str>, bool, u32, Endpoint) fails { scene.Error } {
+    let rtype: RelType = .Association
+    let arrow: ArrowKind = .SolidArrow
+    let label: Option<str> = .None
+    let label_md = false
+    let minlen: u32 = 1
+    cur_skip(mut p)
+    if at_end(p) { fail fail_at(p.line, "Expected a relationship operator.") }
+    if starts_at(p, "--|>") {
+        p.at += 4
+        rtype = .Generalization
+    } else if starts_at(p, "..>") {
+        p.at += 3
+        cur_skip(mut p)
+        if peek(p) != 58 { fail fail_at(p.line, "Expected : after ..>.") }
+        p.at += 1
+        cur_skip(mut p)
+        let word = read_word(mut p)
+        let low = std.text.ascii_lower_str(word)
+        if low == "include" { rtype = .Include }
+        else if low == "extend" { rtype = .Extend }
+        else { fail fail_at(p.line, "Expected include or extend after ..> :.") }
+        arrow = .SolidArrow
+    } else if starts_at(p, "o--") || starts_at(p, "x--") {
+        let was_circle = starts_at(p, "o--")
+        p.at += 3
+        arrow = if was_circle { .CircleArrowRev } else { .CrossArrowRev }
+        if scan_closer(p.text, p.at) is .Some((at, end, close_arrow)) {
+            let mid = p.text[p.at..at].trim().clone()
+            if !mid.is_empty() {
+                p.at = at
+                let after = p.text[end..p.text.len()].clone()
+                let _ = after
+                // A labelled backward relationship closes with `--`.
+                if close_arrow != .LineSolid { fail fail_at(p.line, "Expected -- after the relationship label.") }
+                let parsed = parse_label_text(mid, p.line)?
+                label = .Some(parsed.0)
+                label_md = parsed.1
+                p.at = end
+            }
+        }
+    } else if starts_at(p, "<--") {
+        p.at += 3
+        arrow = .BackArrow
+        if scan_closer(p.text, p.at) is .Some((at, end, close_arrow)) {
+            let mid = p.text[p.at..at].trim().clone()
+            if !mid.is_empty() {
+                p.at = at
+                if close_arrow != .LineSolid { fail fail_at(p.line, "Expected -- after the relationship label.") }
+                let parsed = parse_label_text(mid, p.line)?
+                label = .Some(parsed.0)
+                label_md = parsed.1
+                p.at = end
+            }
+        }
+    } else if peek(p) == 45 && p.at + 1 < p.text.len() && p.text.byte(p.at + 1) == 45 {
+        // Run of dashes.
+        let dashes: u64 = 0
+        while p.at < p.text.len() && p.text.byte(p.at) == 45 { p.at += 1; dashes += 1 }
+        let next = peek(p)
+        if next == 62 {
+            p.at += 1
+            arrow = .SolidArrow
+            let span = if dashes > 1 { dashes - 1 } else { 1 }
+            minlen = span.to_u32()
+        } else if dashes == 2 && (next == 111 || next == 120) {
+            p.at += 1
+            arrow = if next == 111 { .CircleArrow } else { .CrossArrow }
+        } else if dashes == 2 {
+            // Markerless solid: may carry a label before a closing operator.
+            if scan_closer(p.text, p.at) is .Some((at, end, close_arrow)) {
+                let mid = p.text[p.at..at].trim().clone()
+                if !mid.is_empty() {
+                    // Only take this as a label if what follows looks like a closing operator
+                    // and the text is not plainly the whole target.
+                    if close_arrow == .LineSolid || close_arrow == .SolidArrow || close_arrow == .CircleArrow || close_arrow == .CrossArrow {
+                        // `A -- B -- C` is a label in Pele only when label tokens are followed by a closer;
+                        // scan_closer already enforces that.
+                        p.at = at
+                        let parsed = parse_label_text(mid, p.line)?
+                        label = .Some(parsed.0)
+                        label_md = parsed.1
+                        arrow = close_arrow
+                        if close_arrow == .SolidArrow { minlen = 1 }
+                        p.at = end
+                    }
+                } else {
+                    arrow = .LineSolid
+                    p.at += 0
+                }
+            } else {
+                arrow = .LineSolid
+            }
+        } else {
+            // More than two dashes without an arrow is a syntax error.
+            fail fail_at(p.line, "Expected a relationship arrow." )
+        }
+    } else {
+        fail fail_at(p.line, "Expected a relationship operator.")
+    }
+    let target = parse_endpoint(mut p, false, true)?
+    (rtype, arrow, label, label_md, minlen, target)
+}
+
+priv fn parse_label_text(raw: str, line: u64) -> (str, bool) fails { scene.Error } {
+    let t = raw.trim().clone()
+    if t.is_empty() { return ("", false) }
+    if t.len() >= 2 && (t.starts_with("\"") || t.starts_with("'")) {
+        let q = t.byte(0)
+        let close = t.find(if q == 34 { "\"" } else { "'" }) catch {
+            NotFound => fail fail_at(line, "This label has no closing quote.")
+        }
+        // find_from needed when starting at 0 because find finds first char
+        let close2 = t.find_from(if q == 34 { "\"" } else { "'" }, 1) catch { NotFound => fail fail_at(line, "This label has no closing quote.") }
+        let _ = close
+        let body = t[1..close2].clone()
+        if body.len() >= 2 && body.starts_with("`") && body.ends_with("`") {
+            return (body[1..body.len() - 1].clone(), true)
+        }
+        return (body, false)
+    }
+    (t, false)
+}
+
+priv fn read_relation_line(mut b: Builder, text: str, line: u64) fails { scene.Error } {
+    let p = Cur { text: text.clone(), at: 0, line }
+    let src = parse_endpoint(mut p, false, true)?
+    cur_skip(mut p)
+    if at_end(p) {
+        // Standalone use case declaration.
+        let ep = src
+        if ep.id.is_empty() { fail fail_at(line, "Expected a use case name.") }
+        declare_usecase(mut b, ep, line)
+        return
+    }
+    // Optional edge id before the operator.
+    let edge_id: Option<str> = .None
+    let save = p.at
+    let wstart = p.at
+    let w = read_word(mut p)
+    if !w.is_empty() && peek(p) == 64 && !scene.matches_at(p.text, p.at, "@{") {
+        edge_id = .Some(w)
+        p.at += 1
+    } else {
+        p.at = save
+        let _ = wstart
+    }
+    let op = parse_operator_and_target(mut p, mut b)?
+    cur_skip(mut p)
+    if !at_end(p) { fail fail_at(line, "Unexpected text after the relationship: ${p.text[p.at..p.text.len()].trim()}") }
+    // Source explicit declarations (labels, shapes, metadata, stereotype) declare a use case.
+    let target = op.5
+    let order_s = touch(mut b, src.id)
+    let order_t = touch(mut b, target.id)
+    if src.explicit {
+        let src_label = if src.has_label { src.label.clone() } else { src.id.clone() }
+        b.elements.push(DraftElement {
+            id: src.id.clone(), kind: 1, label: src_label, markdown: src.markdown,
+            shape: .Some(src.shape ?? .Ellipse), metadata: copy_meta(src.metadata),
+            stereotype: src.stereotype.clone(), classes: src.classes.clone(),
+            parent: current_boundary(b), line, order: order_s,
+        })
+    }
+    if target.explicit {
+        let tgt_label = if target.has_label { target.label.clone() } else { target.id.clone() }
+        b.elements.push(DraftElement {
+            id: target.id.clone(), kind: 1, label: tgt_label, markdown: target.markdown,
+            shape: .Some(target.shape ?? .Ellipse), metadata: copy_meta(target.metadata),
+            stereotype: target.stereotype.clone(), classes: target.classes.clone(),
+            parent: current_boundary(b), line, order: order_t,
+        })
+    }
+    b.relations.push(DraftRelation {
+        id: edge_id, source: src, target, rtype: op.0, arrow: op.1,
+        label: op.2, label_markdown: op.3, minlen: op.4, line, order: order_s,
+    })
+}
+
+// ---- JSON reader ----
+
+priv fn json_err(line: u64, msg: str) -> scene.Error {
+    .Syntax { line, message: "Invalid JSON: ${msg}" }
+}
+
+struct JCur { text: str, at: u64, line: u64 }
+struct JItem { container: bool, scalar: str, key: str, rows: Vec<JsonRow> }
+
+priv fn j_skip(mut c: JCur) {
+    while c.at < c.text.len() {
+        let b = c.text.byte(c.at)
+        if b == 32 || b == 9 || b == 10 || b == 13 { c.at += 1 } else { break }
+    }
+}
+
+priv fn j_peek(c: JCur) -> u8 {
+    if c.at < c.text.len() { c.text.byte(c.at) } else { 0 }
+}
+
+priv fn hexv(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else { -1 }
+}
+
+
+priv fn utf8_of(cp: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    if cp < 0x80 { b.push_byte(cp.to_u8()) }
+    else if cp < 0x800 {
+        b.push_byte((0xC0 | (cp >> 6)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        b.push_byte((0xE0 | (cp >> 12)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        b.push_byte((0xF0 | (cp >> 18)).to_u8())
+        b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn j_string(mut c: JCur) -> str fails { scene.Error } {
+    if j_peek(c) != 34 { fail json_err(c.line, "expected a string") }
+    c.at += 1
+    let out = ""
+    let n = c.text.len()
+    while c.at < n {
+        let b = c.text.byte(c.at)
+        if b == 34 { c.at += 1; return out }
+        if b < 32 { fail json_err(c.line, "control character in a string") }
+        if b != 92 {
+            let start = c.at
+            c.at += 1
+            while c.at < n {
+                let x = c.text.byte(c.at)
+                if x == 34 || x == 92 || x < 32 { break }
+                c.at += 1
+            }
+            out.push(c.text[start..c.at].clone())
+            continue
+        }
+        c.at += 1
+        if c.at >= n { fail json_err(c.line, "unfinished string escape") }
+        let e = c.text.byte(c.at)
+        c.at += 1
+        if e == 34 { out.push("\"") }
+        else if e == 92 { out.push("\\") }
+        else if e == 47 { out.push("/") }
+        else if e == 98 { out.push("\u{8}") }
+        else if e == 102 { out.push("\u{c}") }
+        else if e == 110 { out.push("\n") }
+        else if e == 114 { out.push("\r") }
+        else if e == 116 { out.push("\t") }
+        else if e == 117 {
+            if c.at + 4 > n { fail json_err(c.line, "unfinished unicode escape") }
+            let cp: u32 = 0
+            for k in 0..4 {
+                let d = hexv(c.text.byte(c.at + k))
+                if d < 0 { fail json_err(c.line, "bad unicode escape") }
+                cp = cp * 16 + d.to_u32()
+            }
+            c.at += 4
+            // A lone surrogate is replaced so that output stays valid text.
+            if cp >= 0xD800 && cp <= 0xDFFF { cp = 0xFFFD }
+            out.push(utf8_of(cp))
+        } else {
+            fail json_err(c.line, "unknown string escape")
+        }
+    }
+    fail json_err(c.line, "unterminated string")
+}
+
+priv fn j_number(mut c: JCur) -> str fails { scene.Error } {
+    let start = c.at
+    let n = c.text.len()
+    if c.at < n && c.text.byte(c.at) == 45 { c.at += 1 }
+    if c.at >= n { fail json_err(c.line, "bad number") }
+    let b = c.text.byte(c.at)
+    if b == 48 { c.at += 1 }
+    else if b >= 49 && b <= 57 {
+        while c.at < n && c.text.byte(c.at) >= 48 && c.text.byte(c.at) <= 57 { c.at += 1 }
+    } else { fail json_err(c.line, "bad number") }
+    if c.at < n && c.text.byte(c.at) == 46 {
+        c.at += 1
+        if c.at >= n || c.text.byte(c.at) < 48 || c.text.byte(c.at) > 57 { fail json_err(c.line, "bad number") }
+        while c.at < n && c.text.byte(c.at) >= 48 && c.text.byte(c.at) <= 57 { c.at += 1 }
+    }
+    if c.at < n && (c.text.byte(c.at) == 101 || c.text.byte(c.at) == 69) {
+        c.at += 1
+        if c.at < n && (c.text.byte(c.at) == 43 || c.text.byte(c.at) == 45) { c.at += 1 }
+        if c.at >= n || c.text.byte(c.at) < 48 || c.text.byte(c.at) > 57 { fail json_err(c.line, "bad number") }
+        while c.at < n && c.text.byte(c.at) >= 48 && c.text.byte(c.at) <= 57 { c.at += 1 }
+    }
+    c.text[start..c.at].clone()
+}
+
+@derive(Copy, Eq)
+priv enum JKind { Scalar, Container }
+
+pub fn parse_json_rows(text: str, line: u64) -> Vec<JsonRow> fails { scene.Error } {
+    let c = JCur { text: text.clone(), at: 0, line }
+    j_skip(mut c)
+    if j_peek(c) != 123 { fail json_err(line, "the root value must be an object") }
+    let rows: Vec<JsonRow> = []
+    let kind = j_value(mut c, 0, "", mut rows)?
+    let _ = kind
+    j_skip(mut c)
+    if c.at != text.len() { fail json_err(line, "unexpected text after the JSON object") }
+    rows
+}
+
+priv fn j_value(mut c: JCur, depth: u64, path: str, mut out: Vec<JsonRow>) -> JKind fails { scene.Error } {
+    if depth > 64 { fail json_err(c.line, "nested too deeply") }
+    j_skip(mut c)
+    let b = j_peek(c)
+    if b == 123 {
+        c.at += 1
+        j_skip(mut c)
+        if j_peek(c) == 125 { c.at += 1; out.push(JsonRow { key: path.clone(), value: "{}" }); return .Container }
+        while true {
+            j_skip(mut c)
+            let key = j_string(mut c)?
+            let full = if path.is_empty() { key.clone() } else { "${path}.${key}" }
+            j_skip(mut c)
+            if j_peek(c) != 58 { fail json_err(c.line, "expected : after an object key") }
+            c.at += 1
+            let k = j_value(mut c, depth + 1, full, mut out)?
+            let _ = k
+            j_skip(mut c)
+            let sep = j_peek(c)
+            if sep == 44 { c.at += 1; continue }
+            if sep == 125 { c.at += 1; break }
+            fail json_err(c.line, "expected , or } in an object")
+        }
+        return .Container
+    }
+    if b == 91 {
+        c.at += 1
+        j_skip(mut c)
+        if j_peek(c) == 93 { c.at += 1; out.push(JsonRow { key: path.clone(), value: "[]" }); return .Container }
+        let items: Vec<JItem> = []
+        let idx: u64 = 0
+        while true {
+            j_skip(mut c)
+            let first = j_peek(c)
+            let item_path = "${path}[${idx}]"
+            if first == 123 || first == 91 {
+                let sub: Vec<JsonRow> = []
+                let k = j_value(mut c, depth + 1, item_path.clone(), mut sub)?
+                let _ = k
+                items.push(JItem { container: true, scalar: "", key: item_path, rows: sub })
+            } else {
+                let sub: Vec<JsonRow> = []
+                let k = j_value(mut c, depth + 1, path, mut sub)?
+                let scalar = if !sub.is_empty() { sub[0].value.clone() } else { "" }
+                let _ = k
+                let _ = sub
+                items.push(JItem { container: false, scalar, key: item_path, rows: [] })
+            }
+            idx += 1
+            j_skip(mut c)
+            let sep = j_peek(c)
+            if sep == 44 { c.at += 1; continue }
+            if sep == 93 { c.at += 1; break }
+            fail json_err(c.line, "expected , or ] in an array")
+        }
+        let any_container = false
+        for it in items { if it.container { any_container = true } }
+        if !any_container {
+            for i in 0..items.len() {
+                let key = if i == 0 { path.clone() } else { "" }
+                out.push(JsonRow { key, value: items[i].scalar.clone() })
+            }
+        } else {
+            for it in items {
+                if it.container {
+                    let ri: u64 = 0
+                    while ri < it.rows.len() {
+                        out.push(JsonRow { key: it.rows[ri].key.clone(), value: it.rows[ri].value.clone() })
+                        ri += 1
+                    }
+                } else {
+                    out.push(JsonRow { key: it.key.clone(), value: it.scalar.clone() })
+                }
+            }
+        }
+        return .Container
+    }
+    if b == 34 {
+        let s = j_string(mut c)?
+        out.push(JsonRow { key: path.clone(), value: s })
+        return .Scalar
+    }
+    if b == 116 {
+        if scene.matches_at(c.text, c.at, "true") { c.at += 4; out.push(JsonRow { key: path.clone(), value: "true" }); return .Scalar }
+        fail json_err(c.line, "bad literal")
+    }
+    if b == 102 {
+        if scene.matches_at(c.text, c.at, "false") { c.at += 5; out.push(JsonRow { key: path.clone(), value: "false" }); return .Scalar }
+        fail json_err(c.line, "bad literal")
+    }
+    if b == 110 {
+        if scene.matches_at(c.text, c.at, "null") { c.at += 4; out.push(JsonRow { key: path.clone(), value: "null" }); return .Scalar }
+        fail json_err(c.line, "bad literal")
+    }
+    if b == 45 || (b >= 48 && b <= 57) {
+        let num = j_number(mut c)?
+        out.push(JsonRow { key: path.clone(), value: num })
+        return .Scalar
+    }
+    fail json_err(c.line, "unexpected token")
+}
+
+// ---- statement reader ----
+
+priv fn balanced(text: str) -> bool {
+    let n = text.len()
+    let at: u64 = 0
+    let mut_quote: u8 = 0
+    let mut_depth: i64 = 0
+    while at < n {
+        let b = text.byte(at)
+        if mut_quote != 0 {
+            if b == 92 && at + 1 < n { at += 2; continue }
+            if b == mut_quote { mut_quote = 0 }
+            at += 1
+            continue
+        }
+        if b == 34 || b == 39 {
+            // A quote only opens at a token boundary; this keeps apostrophes in words harmless.
+            let prev_ok = at == 0 || is_ws(text.byte(at - 1)) || text.byte(at - 1) == 40 || text.byte(at - 1) == 91 || text.byte(at - 1) == 58 || text.byte(at - 1) == 44 || text.byte(at - 1) == 61
+            if prev_ok { mut_quote = b; at += 1; continue }
+            at += 1; continue
+        }
+        if b == 40 || b == 91 || b == 123 { mut_depth += 1 }
+        else if b == 41 || b == 93 || b == 125 { if mut_depth > 0 { mut_depth -= 1 } }
+        at += 1
+    }
+    mut_quote == 0 && mut_depth == 0
+}
+
+priv fn styles_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let at: u64 = 0
+    let start: u64 = 0
+    let depth: i64 = 0
+    while at <= n {
+        let b: u8 = if at < n { raw.byte(at) } else { 44 }
+        if b == 40 || b == 91 || b == 123 { depth += 1 }
+        else if b == 41 || b == 93 || b == 125 { if depth > 0 { depth -= 1 } }
+        else if b == 44 && depth == 0 {
+            let piece = raw[start..at].trim().clone()
+            if !piece.is_empty() { out.push(piece) }
+            start = at + 1
+        }
+        at += 1
+    }
+    out
+}
+
+priv fn read_ident_list(mut p: Cur) -> Vec<str> {
+    let out: Vec<str> = []
+    cur_skip(mut p)
+    while !at_end(p) {
+        let w = read_word(mut p)
+        if w.is_empty() { break }
+        out.push(w)
+        let save = p.at
+        cur_skip(mut p)
+        if peek(p) == 44 { p.at += 1; cur_skip(mut p) } else { p.at = save; break }
+    }
+    out
+}
+
+priv fn parse_one_statement(mut b: Builder, text: str, line: u64) fails { scene.Error } {
+    let s = text.trim().clone()
+    if s.is_empty() { return }
+    if kw(s, "direction") is .Some(rest) {
+        let tok = flowchart.first_token(rest)
+        let low = std.text.ascii_lower_str(tok)
+        if low == "lr" { b.model.direction = .Lr }
+        else if low == "rl" { b.model.direction = .Rl }
+        else if low == "tb" || low == "td" { b.model.direction = .Tb }
+        else if low == "bt" { b.model.direction = .Bt }
+        else { fail fail_at(line, "\"${tok}\" is not a direction.") }
+        return
+    }
+    if kw(s, "accTitle") is .Some(rest) {
+        let r = rest.trim().clone()
+        if r.starts_with(":") { b.model.acc_title = .Some(r[1..r.len()].trim().clone()) }
+        else { fail fail_at(line, "Expected accTitle: text.") }
+        return
+    }
+    if kw(s, "accDescr") is .Some(rest) {
+        let r = rest.trim().clone()
+        if r.starts_with(":") { b.model.acc_descr = .Some(r[1..r.len()].trim().clone()); return }
+        if r.starts_with("{") {
+            let close = r.rfind("}") ?? std.u64.MAX
+            if close == std.u64.MAX { fail fail_at(line, "accDescr has no closing brace.") }
+            let body = r[1..close].trim().clone()
+            // Drop indentation after line breaks, as Pele does.
+            let norm = ""
+            let first = true
+            for part in body.split("\n") {
+                if !first { norm.push("\n") }
+                norm.push(part.trim().clone())
+                first = false
+            }
+            b.model.acc_descr = .Some(norm)
+            return
+        }
+        fail fail_at(line, "accDescr needs a colon or a block.")
+    }
+    if kw(s, "end") is .Some(rest) {
+        if !rest.trim().is_empty() { fail fail_at(line, "Unexpected text after end.") }
+        if b.boundary_stack.is_empty() { fail fail_at(line, "end has no system boundary to close.") }
+        let _ = b.boundary_stack.pop() ?? ""
+        let _ = b.boundary_lines.pop() ?? 0
+        return
+    }
+    if kw(s, "note") is .Some(rest) {
+        let p = Cur { text: rest.clone(), at: 0, line }
+        let w = read_word(mut p)
+        if w != "for" { fail fail_at(line, "Expected for after note.") }
+        cur_skip(mut p)
+        let target = read_word(mut p)
+        if target.is_empty() { fail fail_at(line, "A note needs a target.") }
+        cur_skip(mut p)
+        let raw = p.text[p.at..p.text.len()].trim().clone()
+        let parsed = parse_label_text(raw, line)?
+        if parsed.0.is_empty() { fail fail_at(line, "A note needs text.") }
+        let order = touch(mut b, target)
+        b.notes.push(DraftNote { target, label: parsed.0, markdown: parsed.1, line, order })
+        return
+    }
+    if kw(s, "json") is .Some(rest) {
+        let p = Cur { text: rest.clone(), at: 0, line }
+        cur_skip(mut p)
+        let id = read_word(mut p)
+        if id.is_empty() { fail fail_at(line, "A json declaration needs an id.") }
+        cur_skip(mut p)
+        if !starts_at(p, "@{") { fail fail_at(line, "Expected @{ after the json id.") }
+        let (inner, after) = read_braced(p.text, p.at + 1, line)?
+        p.at = after
+        cur_skip(mut p)
+        let classes: Vec<str> = []
+        if starts_at(p, ":::") {
+            for c in parse_class_suffix(mut p) { classes.push(c.clone()) }
+        }
+        cur_skip(mut p)
+        if !at_end(p) { fail fail_at(line, "Unexpected text after the JSON object.") }
+        let full_json = "{${inner}}"
+        let rows = parse_json_rows(full_json, line)?
+        let order = touch(mut b, id)
+        b.jsons.push(DraftJson { id, rows, classes, line, order })
+        return
+    }
+    if kw(s, "classDef") is .Some(rest) {
+        let p = Cur { text: rest.clone(), at: 0, line }
+        let names = read_ident_list(mut p)
+        if names.is_empty() { fail fail_at(line, "classDef needs a class name.") }
+        cur_skip(mut p)
+        let raw = p.text[p.at..p.text.len()].trim().clone()
+        if raw.is_empty() { fail fail_at(line, "classDef needs styles.") }
+        let sts = styles_list(raw)
+        for name in names {
+            let base = b.class_defs.lookup(name) ?? Vec.new<str>()
+            for st in sts { base.push(st.clone()) }
+            b.class_defs.insert(name.clone(), base)
+        }
+        return
+    }
+    if kw(s, "class") is .Some(rest) {
+        let p = Cur { text: rest.clone(), at: 0, line }
+        let targets = read_ident_list(mut p)
+        cur_skip(mut p)
+        let classes = read_ident_list(mut p)
+        if targets.is_empty() || classes.is_empty() { fail fail_at(line, "class needs targets and class names.") }
+        b.class_assigns.push(DraftClass { targets, classes, line })
+        return
+    }
+    if kw(s, "style") is .Some(rest) {
+        let p = Cur { text: rest.clone(), at: 0, line }
+        let target = read_word(mut p)
+        if target.is_empty() { fail fail_at(line, "style needs a target.") }
+        cur_skip(mut p)
+        let raw = p.text[p.at..p.text.len()].trim().clone()
+        if raw.is_empty() { fail fail_at(line, "style needs styles.") }
+        b.style_assigns.push(DraftStyle { target, styles: styles_list(raw), line })
+        return
+    }
+    if kw(s, "systemBoundary") is .Some(rest) {
+        let p = Cur { text: rest.clone(), at: 0, line }
+        let ep = parse_endpoint(mut p, false, true)?
+        cur_skip(mut p)
+        // Any trailing text is an error (metadata/classes were read by parse_endpoint).
+        if !at_end(p) { fail fail_at(line, "Unexpected text after the boundary name.") }
+        let order = touch(mut b, ep.id)
+        b.boundaries.push(DraftBoundary {
+            id: ep.id.clone(), label: ep.label.clone(), markdown: ep.markdown,
+            metadata: ep.metadata, classes: ep.classes,
+            parent: current_boundary(b), line, order,
+        })
+        b.boundary_stack.push(ep.id)
+        b.boundary_lines.push(line)
+        return
+    }
+    if kw(s, "actor") is .Some(rest) {
+        let p = Cur { text: rest.clone(), at: 0, line }
+        let ep = parse_endpoint(mut p, true, false)?
+        if ep.id.is_empty() { fail fail_at(line, "Expected an actor name.") }
+        cur_skip(mut p)
+        if at_end(p) {
+            declare_actor(mut b, move ep, line)
+            return
+        }
+        if peek(p) == 44 {
+            declare_actor(mut b, move ep, line)
+            while peek(p) == 44 {
+                p.at += 1
+                cur_skip(mut p)
+                let next = parse_endpoint(mut p, true, false)?
+                declare_actor(mut b, next, line)
+                cur_skip(mut p)
+            }
+            if !at_end(p) { fail fail_at(line, "Unexpected text after actor declarations.") }
+            return
+        }
+        // Actor with relation: parse edge id and operator like read_relation_line.
+        let edge_id: Option<str> = .None
+        let save = p.at
+        let w = read_word(mut p)
+        if !w.is_empty() && peek(p) == 64 && !scene.matches_at(p.text, p.at, "@{") {
+            edge_id = .Some(w)
+            p.at += 1
+        } else { p.at = save }
+        declare_actor(mut b, move ep, line)
+        let src_backup = b.elements[b.elements.len() - 1]
+        let _ = src_backup
+        let op = parse_operator_and_target(mut p, mut b)?
+        cur_skip(mut p)
+        if !at_end(p) { fail fail_at(line, "Unexpected text after the relationship.") }
+        let target = op.5
+        if target.explicit { element_from_endpoint(mut b, target, 1, false, line) }
+        // The actor declaration above already carries the source endpoint; build a lean source.
+        let lean = Endpoint {
+            id: last_actor_id(b), label: "", markdown: false, shape: .None,
+            metadata: [], stereotype: .None, classes: [], explicit: false, has_label: false,
+        }
+        b.relations.push(DraftRelation {
+            id: edge_id, source: lean, target, rtype: op.0, arrow: op.1,
+            label: op.2, label_markdown: op.3, minlen: op.4, line, order: touch(mut b, last_actor_id(b)),
+        })
+        return
+    }
+    if kw(s, "classDef") is .Some(_) { return }
+
+    // Metadata statement `id@{...}`? Only if the first token is followed by @{.
+    {
+        let p = Cur { text: s.clone(), at: 0, line }
+        cur_skip(mut p)
+        let save = p.at
+        let c = peek(p)
+        let id = ""
+        if c == 34 || c == 39 {
+            let pair = read_quoted_label(mut p)?
+            id = generated_id(pair.0)
+        } else {
+            id = read_word(mut p)
+        }
+        let after = skip_spaces(p.text, p.at)
+        if !id.is_empty() && after + 1 < p.text.len() && p.text.byte(after) == 64 && p.text.byte(after + 1) == 123 {
+            p.at = after
+            let props = parse_metadata_at(mut p)?
+            cur_skip(mut p)
+            if !at_end(p) { fail fail_at(line, "Unexpected text after metadata.") }
+            b.metadatas.push(DraftMeta { target: id, props: props.0, line })
+            return
+        }
+        p.at = save
+    }
+    read_relation_line(mut b, s, line)?
+}
+
+priv fn last_actor_id(b: Builder) -> str {
+    if b.elements.is_empty() { return "" }
+    b.elements[b.elements.len() - 1].id.clone()
+}
+
+// ---- resolution ----
+
+priv fn meta_bool(v: str, line: u64, key: str) -> bool fails { scene.Error } {
+    if v == "true" { true } else if v == "false" { false }
+    else { fail fail_at(line, "${key} must be true or false.") }
+}
+
+@derive(Copy, Eq)
+priv enum SymKind { Actor, Usecase, Boundary, Json, Edge }
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let low = std.text.ascii_lower_str(src.header)
+    if low != "usecase-beta" { fail .Unsupported { header: src.header.clone() } }
+    let b = new_builder(src.title)
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let start_line = src.lines[i].at
+        let parts: Vec<str> = []
+        parts.push(src.lines[i].text.clone())
+        i += 1
+        while !balanced(std.text.join(parts, "\n")) && i < src.lines.len() {
+            parts.push(src.lines[i].text.clone())
+            i += 1
+        }
+        let stmt = std.text.join(parts, "\n")
+        if !balanced(stmt) { fail fail_at(start_line, "A quote or bracket is not closed.") }
+        parse_one_statement(mut b, stmt, start_line)?
+        if b.elements.len() + b.boundaries.len() + b.jsons.len() + b.relations.len() > options.max_nodes * 4 + 64 {
+            fail .Limit { what: "statements", max: options.max_nodes * 4 + 64 }
+        }
+    }
+    if !b.boundary_stack.is_empty() {
+        let n = b.boundary_lines.len()
+        fail fail_at(b.boundary_lines[n - 1], "A system boundary has no end.")
+    }
+
+    b.model.class_defs = b.class_defs
+    let sym: Map<str, SymKind> = Map.new()
+    let sym_label: Map<str, str> = Map.new()
+    let sym_line: Map<str, u64> = Map.new()
+    let parent_of: Map<str, str> = Map.new()
+
+    // Register explicit elements. Two declarations of the same id must agree on kind.
+    for de in b.elements {
+        if sym.lookup(de.id) is .Some(old) {
+            let want: SymKind = if de.kind == 0 { .Actor } else { .Usecase }
+            if old != want {
+                fail fail_at(de.line, "ID '${de.id}' is declared as both ${kind_name(old)} and ${kind_name(want)}.")
+            }
+            if sym_label.lookup(de.id) is .Some(prev) && prev != de.label {
+                fail fail_at(de.line, "ID '${de.id}' has conflicting labels.")
+            }
+            continue
+        }
+        let k: SymKind = if de.kind == 0 { .Actor } else { .Usecase }
+        sym.insert(de.id.clone(), k)
+        sym_label.insert(de.id.clone(), de.label.clone())
+        sym_line.insert(de.id.clone(), de.line)
+        if de.parent is .Some(p) { parent_of.insert(de.id.clone(), p.clone()) }
+    }
+    for db in b.boundaries {
+        if sym.lookup(db.id) is .Some(old) {
+            if old != .Boundary {
+                fail fail_at(db.line, "ID '${db.id}' is already a ${kind_name(old)}, not a boundary.")
+            }
+        } else {
+            sym.insert(db.id.clone(), .Boundary)
+            sym_label.insert(db.id.clone(), db.label.clone())
+            sym_line.insert(db.id.clone(), db.line)
+        }
+        if db.parent is .Some(p) { parent_of.insert(db.id.clone(), p.clone()) }
+    }
+    for dj in b.jsons {
+        if sym.lookup(dj.id) is .Some(old) {
+            fail fail_at(dj.line, "ID '${dj.id}' is already a ${kind_name(old)}, not a json node.")
+        }
+        sym.insert(dj.id.clone(), .Json)
+        sym_label.insert(dj.id.clone(), dj.id.clone())
+        sym_line.insert(dj.id.clone(), dj.line)
+    }
+    // Edge ids from explicit relationship ids.
+    let rel_ids: Vec<Option<str>> = []
+    let mut_ridx: u64 = 0
+    for dr in b.relations {
+        let id: Option<str> = if dr.id is .Some(eid) {
+            if sym.lookup(eid) is .Some(_) { fail fail_at(dr.line, "ID '${eid}' is already used by another element.") }
+            sym.insert(eid.clone(), .Edge)
+            sym_line.insert(eid.clone(), dr.line)
+            .Some(eid.clone())
+        } else {
+            .None
+        }
+        rel_ids.push(id)
+        mut_ridx += 1
+    }
+    let _ = mut_ridx
+
+    // Relationship endpoints not declared anywhere become use cases.
+    for dr in b.relations {
+        if dr.source.classes.len() > 0 && !dr.source.explicit && dr.source.shape is .None && dr.source.metadata.is_empty() && dr.source.stereotype is .None && sym.lookup(dr.source.id) is .None {
+            // A classed endpoint must declare the node; a bare reference is an error.
+            fail fail_at(dr.line, "Relationship endpoint '${dr.source.id}' uses ::: without declaring the node.")
+        }
+        if dr.target.classes.len() > 0 && !dr.target.explicit && sym.lookup(dr.target.id) is .None {
+            fail fail_at(dr.line, "Relationship endpoint '${dr.target.id}' uses ::: without declaring the node.")
+        }
+        if sym.lookup(dr.source.id) is .None {
+            sym.insert(dr.source.id.clone(), .Usecase)
+            sym_label.insert(dr.source.id.clone(), if dr.source.has_label { dr.source.label.clone() } else { dr.source.id.clone() })
+            sym_line.insert(dr.source.id.clone(), dr.line)
+            if dr.source.explicit { parent_of.insert(dr.source.id.clone(), "") }
+        }
+        if sym.lookup(dr.target.id) is .None {
+            sym.insert(dr.target.id.clone(), .Usecase)
+            sym_label.insert(dr.target.id.clone(), if dr.target.has_label { dr.target.label.clone() } else { dr.target.id.clone() })
+            sym_line.insert(dr.target.id.clone(), dr.line)
+        }
+    }
+
+    // Build actors / use cases lists in first mention order, applying inline metadata.
+    // Collect info keyed by id from draft elements.
+    let actor_ids: Vec<str> = []
+    let uc_ids: Vec<str> = []
+    let boundary_ids: Vec<str> = []
+    let json_ids: Vec<str> = []
+    let mut_seen: Map<str, bool> = Map.new()
+    // Include all relation mentions so ordering sees them too.
+    for dr in b.relations {
+        touch_order(mut mut_seen, mut actor_ids, mut uc_ids, mut boundary_ids, mut json_ids, dr.source.id, sym)
+        touch_order(mut mut_seen, mut actor_ids, mut uc_ids, mut boundary_ids, mut json_ids, dr.target.id, sym)
+    }
+    for de in b.elements {
+        touch_order(mut mut_seen, mut actor_ids, mut uc_ids, mut boundary_ids, mut json_ids, de.id, sym)
+    }
+    for db in b.boundaries {
+        touch_order(mut mut_seen, mut actor_ids, mut uc_ids, mut boundary_ids, mut json_ids, db.id, sym)
+    }
+    for dj in b.jsons {
+        touch_order(mut mut_seen, mut actor_ids, mut uc_ids, mut boundary_ids, mut json_ids, dj.id, sym)
+    }
+    // Sort each id list by first_order.
+    actor_ids = sort_by_order(actor_ids, b.first_order)
+    uc_ids = sort_by_order(uc_ids, b.first_order)
+    boundary_ids = sort_by_order(boundary_ids, b.first_order)
+    json_ids = sort_by_order(json_ids, b.first_order)
+
+    // Temporary maps to hold assembled records.
+    let actors: Map<str, Actor> = Map.new()
+    let elems: Map<str, Element> = Map.new()
+    let bounds: Map<str, Boundary> = Map.new()
+    let jsons: Map<str, JsonNode> = Map.new()
+
+    for id in actor_ids {
+        actors.insert(id.clone(), Actor { id: id.clone(), label: sym_label.lookup(id) ?? id.clone() })
+    }
+    for id in uc_ids {
+        elems.insert(id.clone(), Element { id: id.clone(), label: sym_label.lookup(id) ?? id.clone() })
+    }
+    for id in boundary_ids {
+        bounds.insert(id.clone(), Boundary { id: id.clone(), label: sym_label.lookup(id) ?? id.clone() })
+    }
+    for id in json_ids {
+        jsons.insert(id.clone(), JsonNode { id: id.clone() })
+    }
+
+    // Apply draft elements over the defaults.
+    for de in b.elements {
+        if de.kind == 0 {
+            if actors.lookup(de.id) is .Some(a) {
+                a.label = de.label.clone()
+                a.markdown = de.markdown
+                a.stereotype = de.stereotype.clone()
+                a.classes = de.classes.clone()
+                a.parent = de.parent.clone()
+                actors.insert(de.id.clone(), a)
+            }
+        } else {
+            if elems.lookup(de.id) is .Some(e) {
+                e.label = de.label.clone()
+                e.markdown = de.markdown
+                e.shape = de.shape ?? .Ellipse
+                e.stereotype = de.stereotype.clone()
+                e.classes = de.classes.clone()
+                e.parent = de.parent.clone()
+                elems.insert(de.id.clone(), e)
+            }
+        }
+        apply_element_meta(mut actors, mut elems, de.id, de.metadata, de.line, sym)?
+    }
+    // Relationship explicit endpoints that didn't come through draft elements (e.g. conflict handled above)
+    for dr in b.relations {
+        if dr.source.explicit {
+            apply_element_meta(mut actors, mut elems, dr.source.id, dr.source.metadata, dr.line, sym)?
+        }
+        if dr.target.explicit {
+            apply_element_meta(mut actors, mut elems, dr.target.id, dr.target.metadata, dr.line, sym)?
+            if dr.target.classes.len() > 0 {
+                if elems.lookup(dr.target.id) is .Some(e) {
+                    for c in dr.target.classes { e.classes.push(c.clone()) }
+                    elems.insert(dr.target.id.clone(), e)
+                }
+            }
+        }
+        if dr.source.classes.len() > 0 {
+            if actors.lookup(dr.source.id) is .Some(a) { for c in dr.source.classes { a.classes.push(c.clone()) }; actors.insert(dr.source.id.clone(), a) }
+            else if elems.lookup(dr.source.id) is .Some(e) { for c in dr.source.classes { e.classes.push(c.clone()) }; elems.insert(dr.source.id.clone(), e) }
+        }
+    }
+    for db in b.boundaries {
+        if bounds.lookup(db.id) is .Some(x) {
+            x.label = db.label.clone()
+            x.markdown = db.markdown
+            x.parent = db.parent.clone()
+            x.classes = db.classes.clone()
+            bounds.insert(db.id.clone(), x)
+        }
+        apply_boundary_meta(mut bounds, db.id, db.metadata, db.line)?
+    }
+    for dj in b.jsons {
+        if jsons.lookup(dj.id) is .Some(j) {
+            j.rows = copy_json_rows(dj.rows)
+            j.classes = dj.classes.clone()
+            jsons.insert(dj.id.clone(), j)
+        }
+    }
+
+    // Build relationships in source order, validating kinds.
+    let relations: Vec<Relation> = []
+    let edge_map: Map<str, u64> = Map.new()
+    let mut_relno: u64 = 0
+    for dr in b.relations {
+        let sk = sym.get(dr.source.id) ?? .Usecase
+        let tk = sym.get(dr.target.id) ?? .Usecase
+        let related = for_related(sk) && for_related(tk)
+        if !related {
+            fail fail_at(dr.line, "Relationship endpoints '${dr.source.id}' and '${dr.target.id}' cannot be joined.")
+        }
+        if (dr.rtype == .Include || dr.rtype == .Extend) && (sk != .Usecase || tk != .Usecase) {
+            fail fail_at(dr.line, "An include or extend relationship needs use case endpoints.")
+        }
+        if dr.rtype == .Generalization {
+            if sk == .Json || tk == .Json || sk != tk {
+                fail fail_at(dr.line, "Generalization needs actor-to-actor or use-case-to-use-case endpoints.")
+            }
+        }
+        let id = match rel_ids[mut_relno] { .Some(eid) => eid.clone(), .None => "edge-${mut_relno}" }
+        let rr = Relation {
+            id: id.clone(), source: dr.source.id.clone(), target: dr.target.id.clone(),
+            rtype: dr.rtype, arrow: dr.arrow, label: dr.label.clone(),
+            label_markdown: dr.label_markdown, minlen: dr.minlen,
+        }
+        relations.push(rr)
+        edge_map.insert(id, relations.len() - 1)
+        mut_relno += 1
+    }
+
+    // Notes.
+    let notes: Vec<Note> = []
+    let mut_note: u64 = 0
+    for dn in b.notes {
+        let k = sym.get(dn.target) ?? .Usecase
+        if sym.lookup(dn.target) is .None {
+            fail fail_at(dn.line, "Note target '${dn.target}' is unresolved.")
+        }
+        if k != .Actor && k != .Usecase {
+            fail fail_at(dn.line, "Note target '${dn.target}' must be an actor or use case.")
+        }
+        notes.push(Note { id: "note-${mut_note}", target: dn.target.clone(), label: dn.label.clone(), markdown: dn.markdown })
+        mut_note += 1
+    }
+
+    // Standalone metadata statements.
+    for dm in b.metadatas {
+        let k = sym.get(dm.target) ?? {
+            fail fail_at(dm.line, "Metadata target '${dm.target}' is unresolved.")
+            .Usecase
+        }
+        if k == .Actor || k == .Usecase {
+            apply_element_meta(mut actors, mut elems, dm.target, dm.props, dm.line, sym)?
+        } else if k == .Boundary {
+            apply_boundary_meta(mut bounds, dm.target, dm.props, dm.line)?
+        } else if k == .Edge {
+            if edge_map.lookup(dm.target) is .Some(ei) {
+                for mp in dm.props {
+                    if mp.key == "animate" {
+                        relations[ei].animate = meta_bool(mp.value, dm.line, "animate")?
+                    } else if mp.key == "animation" {
+                        if mp.value == "fast" || mp.value == "slow" { relations[ei].animation = .Some(mp.value.clone()); relations[ei].animate = true }
+                        else { fail fail_at(dm.line, "animation must be fast or slow.") }
+                    } else {
+                        fail fail_at(dm.line, "Metadata property '${mp.key}' is invalid for edge '${dm.target}'.")
+                    }
+                }
+            }
+        } else {
+            fail fail_at(dm.line, "Metadata target '${dm.target}' cannot take metadata.")
+        }
+    }
+
+    // Apply classes and styles.
+    for ca in b.class_assigns {
+        for tid in ca.targets {
+            let ok = apply_classes(mut actors, mut elems, mut bounds, mut jsons, mut relations, edge_map, tid, ca.classes)
+            if !ok { fail fail_at(ca.line, "Class target '${tid}' is unresolved.") }
+        }
+    }
+    for sa in b.style_assigns {
+        let ok = apply_styles(mut actors, mut elems, mut bounds, mut jsons, mut relations, edge_map, sa.target, sa.styles)
+        if !ok { fail fail_at(sa.line, "Style target '${sa.target}' is unresolved.") }
+    }
+
+    // Build final ordered vectors and boundary membership.
+    let out_actors: Vec<Actor> = []
+    for id in actor_ids {
+        if actors.lookup(id) is .Some(a) {
+            out_actors.push(Actor {
+                id: a.id.clone(), label: a.label.clone(), markdown: a.markdown,
+                actor_type: a.actor_type, icon: a.icon.clone(), business: a.business,
+                stereotype: a.stereotype.clone(), parent: a.parent.clone(),
+                classes: a.classes.clone(), styles: a.styles.clone(),
+            })
+        }
+    }
+    let out_ucs: Vec<Element> = []
+    for id in uc_ids {
+        if elems.lookup(id) is .Some(e) {
+            out_ucs.push(Element {
+                id: e.id.clone(), label: e.label.clone(), markdown: e.markdown,
+                shape: e.shape, business: e.business, stereotype: e.stereotype.clone(),
+                parent: e.parent.clone(), classes: e.classes.clone(), styles: e.styles.clone(),
+            })
+        }
+    }
+    let out_bounds: Vec<Boundary> = []
+    for id in boundary_ids {
+        if bounds.lookup(id) is .Some(x) {
+            let bd = x
+            // Members are elements whose parent is this boundary.
+            let members: Vec<str> = []
+            for eid in uc_ids {
+                if elems.lookup(eid) is .Some(e) {
+                    if e.parent is .Some(p) && p == bd.id { members.push(eid.clone()) }
+                }
+            }
+            let mut_ok = false
+            for aid in actor_ids {
+                if actors.lookup(aid) is .Some(a) {
+                    if a.parent is .Some(p) && p == bd.id {
+                        if !members.contains(aid) { members.push(aid.clone()) }
+                        let _ = mut_ok
+                    }
+                }
+            }
+            let bd2 = Boundary {
+                id: bd.id.clone(), label: bd.label.clone(), markdown: bd.markdown,
+                btype: bd.btype, parent: bd.parent.clone(), classes: bd.classes.clone(),
+                styles: bd.styles.clone(), members,
+            }
+            out_bounds.push(bd2)
+        }
+    }
+    let out_jsons: Vec<JsonNode> = []
+    for id in json_ids {
+        if jsons.lookup(id) is .Some(j) {
+            out_jsons.push(JsonNode { id: j.id.clone(), rows: copy_json_rows(j.rows), classes: j.classes.clone(), styles: j.styles.clone() })
+        }
+    }
+
+    // Actors without explicit declarations (created from relationships) default to normal.
+    let m = b.model
+    m.actors = out_actors
+    m.elements = out_ucs
+    m.boundaries = out_bounds
+    m.relations = relations
+    m.notes = notes
+    m.jsons = out_jsons
+    m
+}
+
+priv fn kind_name(k: SymKind) -> str {
+    match k {
+        .Actor => "actor", .Usecase => "use case", .Boundary => "system boundary",
+        .Json => "json node", .Edge => "edge",
+    }
+}
+
+priv fn for_related(k: SymKind) -> bool {
+    k == .Actor || k == .Usecase || k == .Json
+}
+
+priv fn touch_order(mut seen: Map<str, bool>, mut actors: Vec<str>, mut ucs: Vec<str>, mut bounds: Vec<str>, mut jsons: Vec<str>, id: str, sym: Map<str, SymKind>) {
+    if seen.lookup(id) is .Some(_) { return }
+    seen.insert(id.clone(), true)
+    let k = sym.get(id) ?? .Usecase
+    match k {
+        .Actor => actors.push(id.clone()),
+        .Usecase => ucs.push(id.clone()),
+        .Boundary => bounds.push(id.clone()),
+        .Json => jsons.push(id.clone()),
+        .Edge => {}
+    }
+}
+
+priv fn sort_by_order(ids_in: Vec<str>, order: Map<str, u64>) -> Vec<str> {
+    let a = ids_in.clone()
+    let n = a.len()
+    if n <= 1 { return a }
+    let tmp: Vec<str> = Vec.filled(n, "")
+    let width: u64 = 1
+    while width < n {
+        let i: u64 = 0
+        while i < n {
+            let mid = if i + width < n { i + width } else { n }
+            let hi = if i + 2 * width < n { i + 2 * width } else { n }
+            let l = i
+            let r = mid
+            let k = i
+            while k < hi {
+                let take_left = if l >= mid { false }
+                    else if r >= hi { true }
+                    else { (order.lookup(a[l]) ?? 0) <= (order.lookup(a[r]) ?? 0) }
+                if take_left { tmp[k] = a[l].clone(); l += 1 } else { tmp[k] = a[r].clone(); r += 1 }
+                k += 1
+            }
+            i += 2 * width
+        }
+        for k in 0..n { a[k] = tmp[k].clone() }
+        width *= 2
+    }
+    a
+}
+
+priv fn apply_element_meta(mut actors: Map<str, Actor>, mut elems: Map<str, Element>, id: str, props: Vec<MetaProp>, line: u64, sym: Map<str, SymKind>) fails { scene.Error } {
+    let k = sym.get(id) ?? .Usecase
+    for mp in props {
+        if k == .Actor {
+            if actors.lookup(id) is .Some(a) {
+                if mp.key == "type" {
+                    if mp.value == "normal" { a.actor_type = if a.icon is .Some(_) { .Icon } else { .Normal } }
+                    else if mp.value == "hollow" {
+                        if a.icon is .Some(_) { fail fail_at(line, "Actor '$id' cannot combine an icon with another type.") }
+                        a.actor_type = .Hollow
+                    }
+                    else if mp.value == "awesome" {
+                        if a.icon is .Some(_) { fail fail_at(line, "Actor '$id' cannot combine an icon with another type.") }
+                        a.actor_type = .Awesome
+                    }
+                    else { fail fail_at(line, "Metadata property 'type' is invalid for actor '$id'.") }
+                } else if mp.key == "icon" {
+                    a.icon = .Some(mp.value.clone())
+                    a.actor_type = .Icon
+                }
+                else if mp.key == "business" { a.business = meta_bool(mp.value, line, "business")? }
+                else { fail fail_at(line, "Metadata property '${mp.key}' is invalid for actor '$id'.") }
+                if a.icon is .Some(_) && a.actor_type != .Normal && a.actor_type != .Icon {
+                    fail fail_at(line, "Actor '$id' cannot combine an icon with another type.")
+                }
+                if a.icon is .Some(_) && a.actor_type == .Normal { a.actor_type = .Icon }
+                actors.insert(id.clone(), a)
+            }
+        } else if k == .Usecase {
+            if elems.lookup(id) is .Some(e) {
+                if mp.key == "business" { e.business = meta_bool(mp.value, line, "business")? }
+                else { fail fail_at(line, "Metadata property '${mp.key}' is invalid for use case '$id'.") }
+                elems.insert(id.clone(), e)
+            }
+        } else {
+            fail fail_at(line, "Metadata property '${mp.key}' is invalid for '${id}'.")
+        }
+    }
+}
+
+priv fn apply_boundary_meta(mut bounds: Map<str, Boundary>, id: str, props: Vec<MetaProp>, line: u64) fails { scene.Error } {
+    for mp in props {
+        if bounds.lookup(id) is .Some(x) {
+            if mp.key == "type" {
+                if mp.value == "rect" { x.btype = .Rect }
+                else if mp.value == "package" { x.btype = .Package }
+                else { fail fail_at(line, "Metadata property 'type' is invalid for boundary '$id'.") }
+            } else {
+                fail fail_at(line, "Metadata property '${mp.key}' is invalid for boundary '$id'.")
+            }
+            bounds.insert(id.clone(), x)
+        }
+    }
+}
+
+priv fn apply_classes(mut actors: Map<str, Actor>, mut elems: Map<str, Element>, mut bounds: Map<str, Boundary>, mut jsons: Map<str, JsonNode>, mut relations: Vec<Relation>, edge_map: Map<str, u64>, id: str, classes: Vec<str>) -> bool {
+    if actors.lookup(id) is .Some(a) { for c in classes { a.classes.push(c.clone()) }; actors.insert(id.clone(), a); return true }
+    if elems.lookup(id) is .Some(e) { for c in classes { e.classes.push(c.clone()) }; elems.insert(id.clone(), e); return true }
+    if bounds.lookup(id) is .Some(x) { for c in classes { x.classes.push(c.clone()) }; bounds.insert(id.clone(), x); return true }
+    if jsons.lookup(id) is .Some(j) { for c in classes { j.classes.push(c.clone()) }; jsons.insert(id.clone(), j); return true }
+    if edge_map.lookup(id) is .Some(ei) { for c in classes { relations[ei].classes.push(c.clone()) }; return true }
+    false
+}
+
+priv fn apply_styles(mut actors: Map<str, Actor>, mut elems: Map<str, Element>, mut bounds: Map<str, Boundary>, mut jsons: Map<str, JsonNode>, mut relations: Vec<Relation>, edge_map: Map<str, u64>, id: str, styles: Vec<str>) -> bool {
+    if actors.lookup(id) is .Some(a) { for s in styles { a.styles.push(s.clone()) }; actors.insert(id.clone(), a); return true }
+    if elems.lookup(id) is .Some(e) { for s in styles { e.styles.push(s.clone()) }; elems.insert(id.clone(), e); return true }
+    if bounds.lookup(id) is .Some(x) { for s in styles { x.styles.push(s.clone()) }; bounds.insert(id.clone(), x); return true }
+    if jsons.lookup(id) is .Some(j) { for s in styles { j.styles.push(s.clone()) }; jsons.insert(id.clone(), j); return true }
+    if edge_map.lookup(id) is .Some(ei) { for s in styles { relations[ei].styles.push(s.clone()) }; return true }
+    false
+}

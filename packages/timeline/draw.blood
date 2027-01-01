@@ -1,0 +1,687 @@
+/// Timeline layout and drawing.
+namespace timeline
+
+priv const PAD_X: f64 = 12.0
+priv const PAD_Y: f64 = 8.0
+priv const MIN_TEXT: f64 = 152.0
+priv const MAX_TEXT: f64 = 216.0
+priv const GAP: f64 = 20.0
+priv const AXIS: f64 = 20.0
+priv const SPINE: f64 = 14.0
+priv const EVENT_GAP: f64 = 8.0
+priv const SECTION_GAP: f64 = 8.0
+priv const TAIL: f64 = 12.0
+priv const ARROW: f64 = 8.0
+
+priv fn is_br_at(raw: str, at: u64) -> Option<u64> {
+    let n = raw.len()
+    if at + 3 > n || raw.byte(at) != 60 { return .None }
+    let b1 = raw.byte(at + 1) | 32
+    let b2 = raw.byte(at + 2) | 32
+    if b1 != 98 || b2 != 114 { return .None }
+    let i = at + 3
+    let j = i
+    while j < n && (raw.byte(j) == 32 || raw.byte(j) == 9) { j += 1 }
+    let k = if j < n && raw.byte(j) == 47 { j + 1 } else { j }
+    let m = k
+    while m < n && (raw.byte(m) == 32 || raw.byte(m) == 9) { m += 1 }
+    if m < n && raw.byte(m) == 62 { return .Some(m + 1) }
+    .None
+}
+
+/// Leaves `<br>` as markup and shows every other tag as literal text.
+priv fn plain_text(raw: str) -> str {
+    let out = ""
+    let n = raw.len()
+    let at: u64 = 0
+    while at < n {
+        if raw.byte(at) == 60 {
+            if is_br_at(raw, at) is .Some(end) {
+                out.push(raw[at..end].clone())
+                at = end
+                continue
+            }
+            out.push("&lt;")
+            at += 1
+            continue
+        }
+        let d = std.text.decode_char(raw, at)
+        std.text.push_char(mut out, d.c)
+        at += d.len
+    }
+    out
+}
+
+priv fn wrapped(raw: str, font: scene.Font, room: f64, m: scene.TableMeasure) -> scene.Label {
+    let safe = std.f64.max(room, 8.0)
+    scene.shorten(scene.layout(plain_text(raw), font, .Some(safe), false, m), safe, m)
+}
+
+priv fn wrapped_g<M: scene.Measure>(raw: str, font: scene.Font, room: f64, m: M) -> scene.Label {
+    let safe = std.f64.max(room, 8.0)
+    scene.shorten(scene.layout(plain_text(raw), font, .Some(safe), false, m), safe, m)
+}
+
+priv fn hex_digit(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return b.to_i64() - 48 }
+    if b >= 97 && b <= 102 { return b.to_i64() - 87 }
+    if b >= 65 && b <= 70 { return b.to_i64() - 55 }
+    -1
+}
+
+priv fn parse_color(raw: str) -> Option<u32> {
+    let s = raw.trim().clone()
+    if !s.starts_with("#") { return .None }
+    let n = s.len()
+    if n == 4 {
+        let r = hex_digit(s.byte(1)); let g = hex_digit(s.byte(2)); let b = hex_digit(s.byte(3))
+        if r < 0 || g < 0 || b < 0 { return .None }
+        let rv = (r * 17).to_u32(); let gv = (g * 17).to_u32(); let bv = (b * 17).to_u32()
+        return .Some((rv << 24) | (gv << 16) | (bv << 8) | 0xff)
+    }
+    if n == 7 || n == 9 {
+        let r0 = hex_digit(s.byte(1)); let r1 = hex_digit(s.byte(2))
+        let g0 = hex_digit(s.byte(3)); let g1 = hex_digit(s.byte(4))
+        let b0 = hex_digit(s.byte(5)); let b1 = hex_digit(s.byte(6))
+        if r0 < 0 || r1 < 0 || g0 < 0 || g1 < 0 || b0 < 0 || b1 < 0 { return .None }
+        let rv = (r0 * 16 + r1).to_u32(); let gv = (g0 * 16 + g1).to_u32(); let bv = (b0 * 16 + b1).to_u32()
+        let av: u32 = if n == 9 {
+            let a0 = hex_digit(s.byte(7)); let a1 = hex_digit(s.byte(8))
+            if a0 < 0 || a1 < 0 { return .None }
+            (a0 * 16 + a1).to_u32()
+        } else { 0xff }
+        return .Some((rv << 24) | (gv << 16) | (bv << 8) | av)
+    }
+    .None
+}
+
+priv fn palette_of(src: scene.Source, idx: u32) -> Option<u32> {
+    let key = "themeVariables.cScale${idx % 8}"
+    if src.text(key) is .Some(v) { return parse_color(v) }
+    .None
+}
+
+priv fn series_paint(src: scene.Source, idx: u32) -> scene.Paint {
+    if palette_of(src, idx) is .Some(rgba) { return .Fixed(rgba) }
+    .Series(idx)
+}
+
+priv fn tint_paint(src: scene.Source, idx: u32) -> scene.Paint {
+    if palette_of(src, idx) is .Some(rgba) { return .Fixed((rgba & 0xffffff00) | 0x29) }
+    .Tint(idx)
+}
+
+priv fn on_paint(src: scene.Source, idx: u32) -> scene.Paint {
+    if palette_of(src, idx) is .Some(rgba) {
+        let r = ((rgba >> 24) & 0xff).to_f64()
+        let g = ((rgba >> 16) & 0xff).to_f64()
+        let b = ((rgba >> 8) & 0xff).to_f64()
+        if 0.299 * r + 0.587 * g + 0.114 * b > 140.0 { return .Ink }
+        return .Background
+    }
+    .OnSeries(idx)
+}
+
+priv fn series_of(section: i64, period: u64, has_sections: bool, multicolor: bool) -> Option<u32> {
+    if section >= 0 {
+        if multicolor { .Some((section.to_u64() % 8).to_u32()) } else { .Some(0) }
+    } else if has_sections {
+        .None
+    } else if multicolor {
+        .Some((period % 8).to_u32())
+    } else {
+        .Some(0)
+    }
+}
+
+priv fn header_series(section: u64, multicolor: bool) -> u32 {
+    if multicolor { (section % 8).to_u32() } else { 0 }
+}
+
+struct Group { section: i64, periods: Vec<u64> }
+
+priv fn make_groups(m: Timeline) -> Vec<Group> {
+    let groups: Vec<Group> = []
+    let leading: Vec<u64> = []
+    for pi in 0..m.periods.len() {
+        if m.periods[pi].section_index < 0 { leading.push(pi) }
+    }
+    if leading.len() > 0 { groups.push(Group { section: -1, periods: std.mem.take(mut leading) }) }
+    for si in 0..m.sections.len() {
+        let list: Vec<u64> = []
+        for pi in 0..m.periods.len() {
+            if m.periods[pi].section_index == si.to_i64() { list.push(pi) }
+        }
+        groups.push(Group { section: si.to_i64(), periods: list })
+    }
+    groups
+}
+
+pub fn draw<M: scene.Measure>(model: Timeline, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    if model.direction == .Td {
+        return vertical(model, src, options, m)
+    }
+    let horiz = horizontal(model, src, options, MIN_TEXT, m)
+    if options.max_width is .Some(w) {
+        if std.f64.is_finite(w) && w > 0.0 && horiz.width > w {
+            if w < 640.0 {
+                let vert = vertical(model, src, options, m)
+                if vert.width < horiz.width { return vert }
+                return horiz
+            }
+            // Shrink columns to fit a wider available room.
+            let pad = options.padding
+            let groups = make_groups(model)
+            let slots: u64 = 0
+            for g in groups { slots += std.num.max(g.periods.len(), 1) }
+            if slots > 0 {
+                let drawn = model.periods.len() > 0
+                let extra = (TAIL + ARROW) * if drawn { 1.0 } else { 0.0 }
+                let avail_body = std.f64.max(w - 2.0 * pad - extra + GAP, 20.0)
+                let per_slot = avail_body / slots.to_f64()
+                let text_w = per_slot - 2.0 * PAD_X - GAP - 1.0
+                if text_w >= 32.0 {
+                    let shrunk = horizontal(model, src, options, text_w, m)
+                    if shrunk.width <= w { return shrunk }
+                }
+            }
+            let vert = vertical(model, src, options, m)
+            if vert.width <= w { return vert }
+            return horiz
+        }
+    }
+    horiz
+}
+
+priv fn title_label<M: scene.Measure>(model: Timeline, room: f64, m: M) -> scene.Label {
+    if model.title is .Some(t) && !t.is_empty() {
+        wrapped_g(t, scene.Font { size: 16.0, bold: true }, room, m)
+    } else { scene.Label {} }
+}
+
+priv fn vertical<M: scene.Measure>(model: Timeline, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let base = options.font_size
+    let small = std.f64.round(base * 0.875)
+    let pad = options.padding
+    if options.max_width is .Some(w) {
+        if std.f64.is_finite(w) && w > 0.0 { pad = std.f64.min(pad, std.f64.max(1.0, w * 0.04)) }
+    }
+    let has_sections = !model.sections.is_empty()
+    let multicolor = !(src.flag("timeline.disableMulticolor") ?? false)
+    let group_list = make_groups(model)
+
+    let period_text_w: f64 = MIN_TEXT
+    let event_text_w: f64 = 264.0
+    let pad_x: f64 = PAD_X
+    let pad_y: f64 = PAD_Y
+    let axis_gap: f64 = AXIS
+    let spine_gap: f64 = SPINE
+    let max_room_opt: Option<f64> = .None
+    if options.max_width is .Some(w) {
+        if std.f64.is_finite(w) && w > 0.0 {
+            let inner_room = std.f64.max(w - 2.0 * pad, 16.0)
+            pad_x = std.f64.clamp(inner_room * 0.023, 3.0, 12.0)
+            pad_y = std.f64.clamp(inner_room * 0.016, 2.0, 8.0)
+            axis_gap = std.f64.clamp(inner_room * 0.04, 6.0, 20.0)
+            spine_gap = std.f64.clamp(inner_room * 0.027, 4.0, 14.0)
+            let fixed = 4.0 * pad_x + axis_gap + 2.0 * spine_gap
+            let avail = std.f64.max(inner_room - fixed, 8.0)
+            if avail >= 416.0 {
+                period_text_w = 152.0
+                event_text_w = 264.0
+            } else {
+                period_text_w = std.f64.clamp(std.f64.round(avail * 0.36), 8.0, 152.0)
+                event_text_w = std.f64.max(8.0, std.f64.min(264.0, avail - period_text_w))
+            }
+            max_room_opt = .Some(inner_room)
+        } else {
+            pad_x = PAD_X; pad_y = PAD_Y; axis_gap = AXIS; spine_gap = SPINE
+            period_text_w = MIN_TEXT; event_text_w = 264.0; max_room_opt = .None
+        }
+    } else {
+        pad_x = PAD_X; pad_y = PAD_Y; axis_gap = AXIS; spine_gap = SPINE
+        period_text_w = MIN_TEXT; event_text_w = 264.0; max_room_opt = .None
+    }
+    let col_w = period_text_w + 2.0 * pad_x
+    let event_w = event_text_w + 2.0 * pad_x
+    let body_w = col_w + axis_gap + 2.0 * spine_gap + event_w
+
+    // Labels.
+    let period_font = scene.Font { size: base }
+    let event_font = scene.Font { size: small }
+    let section_font = scene.Font { size: base, bold: true }
+    let section_labels: Vec<scene.Label> = []
+    for sec in model.sections {
+        section_labels.push(wrapped_g(sec, section_font, std.f64.max(body_w - 2.0 * pad_x, 8.0), m))
+    }
+    let period_labels: Vec<scene.Label> = []
+    for p in model.periods {
+        period_labels.push(wrapped_g(p.text, period_font, period_text_w, m))
+    }
+    let event_labels: Vec<Vec<scene.Label>> = []
+    for p in model.periods {
+        let list: Vec<scene.Label> = []
+        for ev in p.events {
+            list.push(wrapped_g(ev, event_font, event_text_w, m))
+        }
+        event_labels.push(list)
+    }
+    let line_base = base * 1.5
+    let line_small = small * 1.5
+    let title_room = 512.0
+    if max_room_opt is .Some(inner_room) {
+        title_room = std.f64.max(body_w, std.f64.min(320.0, inner_room))
+    } else {
+        title_room = std.f64.max(body_w, 320.0)
+    }
+    let tlabel = if model.title is .Some(t) && !t.is_empty() {
+        wrapped_g(t, scene.Font { size: base, bold: true }, title_room, m)
+    } else { scene.Label {} }
+    let title_h = if tlabel.height > 0.0 && tlabel.width > 0.0 { tlabel.height + 16.0 } else { 0.0 }
+    let width_inner = std.f64.max(body_w, tlabel.width)
+    let width = width_inner + 2.0 * pad
+    let total_width = if options.max_width is .Some(w) && std.f64.is_finite(w) && w > 0.0 {
+        std.f64.min(std.f64.ceil(width), w)
+    } else { std.f64.ceil(width) }
+    let left = pad + (width_inner - body_w) / 2.0
+    let top = pad + title_h
+
+    // Plan vertical positions.
+    let period_y: Vec<f64> = Vec.filled(model.periods.len(), 0.0)
+    let period_cy: Vec<f64> = Vec.filled(model.periods.len(), 0.0)
+    let period_h: Vec<f64> = Vec.filled(model.periods.len(), 0.0)
+    let event_y: Vec<Vec<f64>> = Vec.filled(model.periods.len(), Vec.new<f64>())
+    let group_top: Vec<f64> = Vec.filled(group_list.len(), 0.0)
+    let group_bottom: Vec<f64> = Vec.filled(group_list.len(), 0.0)
+    let group_header_h: Vec<f64> = Vec.filled(group_list.len(), 0.0)
+    let y = top
+    for gi in 0..group_list.len() {
+        let g = group_list[gi]
+        group_top[gi] = y
+        let content_bottom = y
+        let header_h: f64 = 0.0
+        if g.section >= 0 {
+            let sl = section_labels[g.section.to_u64()]
+            header_h = std.f64.max(sl.height, line_base) + 2.0 * pad_y
+            y = y + header_h + SECTION_GAP + 4.0
+        }
+        group_header_h[gi] = header_h
+        if g.periods.is_empty() {
+            y += GAP - SECTION_GAP - 4.0
+        } else {
+            for pi in g.periods {
+                let pidx = pi
+                let ph = std.f64.max(period_labels[pidx].height, line_base) + 2.0 * pad_y
+                let evs = event_labels[pidx]
+                let first_h = if evs.len() > 0 { std.f64.max(evs[0].height, line_small) + 2.0 * pad_y } else { ph }
+                let cy = y + std.f64.max(ph, first_h) / 2.0
+                period_y[pidx] = cy - ph / 2.0
+                period_cy[pidx] = cy
+                period_h[pidx] = ph
+                let ey = cy - first_h / 2.0
+                let tops: Vec<f64> = []
+                for j in 0..evs.len() {
+                    let eh = std.f64.max(evs[j].height, line_small) + 2.0 * pad_y
+                    tops.push(ey)
+                    if ey + eh > content_bottom { content_bottom = ey + eh }
+                    ey += eh + EVENT_GAP
+                }
+                event_y[pidx] = tops
+                if cy + ph / 2.0 > content_bottom { content_bottom = cy + ph / 2.0 }
+                y = std.f64.max(cy + ph / 2.0, ey - EVENT_GAP) + GAP
+            }
+        }
+        group_bottom[gi] = content_bottom
+    }
+    if group_list.len() > 0 { y -= GAP }
+    let drawn = model.periods.len() > 0
+    let tip = if drawn { y + TAIL + ARROW } else { y }
+    let height = std.f64.ceil(std.f64.max(if drawn { tip } else { y } + pad, 2.0 * pad))
+
+    let name: Option<str> = if model.acc_title is .Some(t) {
+        .Some(scene.decode_entities(t))
+    } else if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let s = scene.Scene { kind: "timeline", width: total_width, height, title: name, descr }
+    if tlabel.width > 0.0 {
+        scene.put(mut s, tlabel, total_width / 2.0, pad + tlabel.height / 2.0, .Middle, .Ink)
+    }
+    let axis_x = left + col_w + axis_gap
+    let spine_x = axis_x + spine_gap
+    let events_x = spine_x + spine_gap
+    if drawn {
+        s.open(scene.Group { role: .Plain, class: "axis" })
+        s.shape(scene.Shape {
+            geom: .Path { segs: [.Move { x: axis_x, y: top }, .Line { x: axis_x, y: tip - ARROW + 1.0 }] },
+            stroke: .Line, width: 1.0,
+        })
+        s.shape(scene.Shape {
+            geom: .Path { segs: [
+                .Move { x: axis_x, y: tip }, .Line { x: axis_x - 4.0, y: tip - ARROW },
+                .Line { x: axis_x + 4.0, y: tip - ARROW }, .Close,
+            ] },
+            fill: .Line,
+        })
+        s.close()
+    }
+    for gi in 0..group_list.len() {
+        let g = group_list[gi]
+        let sec = g.section
+        if sec >= 0 {
+            let sl = section_labels[sec.to_u64()]
+            let h = std.f64.max(group_bottom[gi] - group_top[gi], 1.0)
+            s.open(scene.Group {
+                role: .Cluster, class: "section", id: model.sections[sec.to_u64()].trim().clone(),
+                bounds: .Some(scene.Rect { x: left, y: group_top[gi], w: body_w, h }),
+            })
+            let hh = group_header_h[gi]
+            let sidx = header_series(sec.to_u64(), multicolor)
+            s.shape(scene.Shape {
+                geom: .Box { rect: scene.Rect { x: left, y: group_top[gi], w: body_w, h: hh }, radius: 4.0 },
+                fill: series_paint(src, sidx),
+            })
+            if sl.width > 0.0 {
+                scene.put(mut s, sl, left + body_w / 2.0, group_top[gi] + hh / 2.0, .Middle, on_paint(src, sidx))
+            }
+        }
+        for pi in g.periods {
+            let sidx_opt = series_of(sec, pi, has_sections, multicolor)
+            let fill: scene.Paint = if sidx_opt is .Some(i) { series_paint(src, i) } else { .Muted }
+            let ink: scene.Paint = if sidx_opt is .Some(i) { on_paint(src, i) } else { .Background }
+            let plabel = period_labels[pi]
+            let cy = period_cy[pi]
+            let ph = period_h[pi]
+            let prect = scene.Rect { x: left, y: period_y[pi], w: col_w, h: ph }
+            s.open(scene.Group { role: .Node, class: "period", id: "period-${pi}", bounds: .Some(prect) })
+            s.shape(scene.Shape { geom: .Box { rect: prect, radius: 4.0 }, fill })
+            if plabel.width > 0.0 {
+                scene.put(mut s, plabel, left + col_w / 2.0, cy, .Middle, ink)
+            }
+            s.close()
+            let evs = event_labels[pi]
+            if evs.len() == 0 {
+                s.open(scene.Group { role: .Plain, class: "stem" })
+                s.shape(scene.Shape {
+                    geom: .Path { segs: [.Move { x: left + col_w, y: cy }, .Line { x: axis_x, y: cy }] },
+                    stroke: .Line, width: 1.0,
+                })
+                s.close()
+            } else {
+                for j in 0..evs.len() {
+                    let card_y = event_y[pi][j]
+                    let eh = std.f64.max(evs[j].height, line_small) + 2.0 * pad_y
+                    let ev_cy = card_y + eh / 2.0
+                    let ev_id = "event-${pi}-${j}"
+                    let p_id = "period-${pi}"
+                    let edge_from = if j == 0 { p_id } else { "event-${pi}-${j - 1}" }
+                    let start_y = if j == 0 { cy } else { card_y - EVENT_GAP }
+                    let edge_id = "edge-${pi}-${j}"
+                    s.open(scene.Group { role: .Edge, class: "edge", id: edge_id, from: edge_from.clone(), to: ev_id.clone() })
+                    if j == 0 {
+                        s.shape(scene.Shape {
+                            geom: .Path { segs: [
+                                .Move { x: left + col_w, y: cy },
+                                .Line { x: spine_x, y: cy },
+                                .Line { x: spine_x, y: ev_cy },
+                                .Line { x: events_x, y: ev_cy },
+                            ] },
+                            stroke: .Line, width: 1.0,
+                        })
+                    } else {
+                        s.shape(scene.Shape {
+                            geom: .Path { segs: [
+                                .Move { x: events_x + event_w / 2.0, y: start_y },
+                                .Line { x: events_x + event_w / 2.0, y: card_y },
+                            ] },
+                            stroke: .Line, width: 1.0,
+                        })
+                    }
+                    s.close()
+                    let crect = scene.Rect { x: events_x, y: card_y, w: event_w, h: eh }
+                    s.open(scene.Group { role: .Node, class: "event", id: ev_id.clone(), bounds: .Some(crect) })
+                    let fill: scene.Paint = if sidx_opt is .Some(i) { tint_paint(src, i) } else { .Surface }
+                    s.shape(scene.Shape { geom: .Box { rect: crect, radius: 4.0 }, fill })
+                    scene.put(mut s, evs[j], events_x + event_w / 2.0, ev_cy, .Middle, .Ink)
+                    s.close()
+                }
+            }
+            s.open(scene.Group { role: .Plain, class: "dot" })
+            let dot_fill: scene.Paint = if sidx_opt is .Some(i) { series_paint(src, i) } else { .Muted }
+            s.shape(scene.Shape {
+                geom: .Ellipse { cx: axis_x, cy, rx: 4.0, ry: 4.0 },
+                fill: dot_fill, stroke: .Background, width: 2.0,
+            })
+            s.close()
+        }
+        if sec >= 0 { s.close() }
+    }
+    s
+}
+
+priv fn horizontal<M: scene.Measure>(model: Timeline, src: scene.Source, options: scene.Options, text_w: f64, m: M) -> scene.Scene {
+    let base = options.font_size
+    let small = std.f64.round(base * 0.875)
+    let pad = options.padding
+    let has_sections = !model.sections.is_empty()
+    let multicolor = !(src.flag("timeline.disableMulticolor") ?? false)
+    let groups = make_groups(model)
+    let col_w = text_w + 2.0 * PAD_X
+    let pitch = col_w + GAP
+
+    let period_font = scene.Font { size: base }
+    let event_font = scene.Font { size: small }
+    let section_font = scene.Font { size: base, bold: true }
+    let period_labels: Vec<scene.Label> = []
+    for p in model.periods {
+        period_labels.push(wrapped_g(p.text, period_font, text_w, m))
+    }
+    let event_labels: Vec<Vec<scene.Label>> = []
+    for p in model.periods {
+        let list: Vec<scene.Label> = []
+        for ev in p.events {
+            list.push(wrapped_g(ev, event_font, text_w, m))
+        }
+        event_labels.push(list)
+    }
+
+    let line_base = base * 1.5
+    let line_small = small * 1.5
+    let slots: u64 = 0
+    for g in groups { slots += std.num.max(g.periods.len(), 1) }
+    let drawn = model.periods.len() > 0
+    let body_w = if slots > 0 {
+        slots.to_f64() * pitch - GAP + if drawn { TAIL + ARROW } else { 0.0 }
+    } else { 0.0 }
+
+    // Section labels and global header height.
+    let section_labels: Vec<scene.Label> = []
+    let header_h: f64 = 0.0
+    let slot_cursor: u64 = 0
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        let span = std.num.max(g.periods.len(), 1)
+        if g.section >= 0 {
+            let gw = span.to_f64() * pitch - GAP
+            let l = wrapped_g(model.sections[g.section.to_u64()], section_font, std.f64.max(gw - 2.0 * PAD_X, 8.0), m)
+            header_h = std.f64.max(header_h, std.f64.max(l.height, line_base) + 2.0 * PAD_Y)
+            section_labels.push(l)
+        }
+        slot_cursor += span
+    }
+    let _ = slot_cursor
+    let chip_h: f64 = 0.0
+    for l in period_labels { chip_h = std.f64.max(chip_h, std.f64.max(l.height, line_base) + 2.0 * PAD_Y) }
+
+    let title_room: f64 = if options.max_width is .Some(w) && std.f64.is_finite(w) && w > 0.0 {
+        let avail = std.f64.max(w - 2.0 * pad, 40.0)
+        std.f64.max(body_w, std.f64.min(320.0, avail))
+    } else {
+        std.f64.max(body_w, 320.0)
+    }
+    let tlabel = if model.title is .Some(t) && !t.is_empty() {
+        wrapped_g(t, scene.Font { size: base, bold: true }, title_room, m)
+    } else { scene.Label {} }
+    let title_h = if tlabel.height > 0.0 && tlabel.width > 0.0 { tlabel.height + 16.0 } else { 0.0 }
+    let width_inner = std.f64.max(body_w, tlabel.width)
+    let total_width = std.f64.ceil(width_inner + 2.0 * pad)
+    let left = pad + (width_inner - body_w) / 2.0
+    let top = pad + title_h
+
+    let periods_y = top + if has_sections { header_h + SECTION_GAP } else { 0.0 };
+    let axis_y = periods_y + chip_h + if chip_h > 0.0 { AXIS } else { 0.0 };
+    let events_y = axis_y + AXIS;
+
+    // Event positions and group extents.
+    let event_y: Vec<Vec<f64>> = Vec.filled(model.periods.len(), Vec.new<f64>())
+    let group_x: Vec<f64> = Vec.filled(groups.len(), 0.0)
+    let group_w: Vec<f64> = Vec.filled(groups.len(), 0.0)
+    let group_bottom: Vec<f64> = Vec.filled(groups.len(), 0.0)
+    let slot: u64 = 0
+    let bottom = if drawn { axis_y + TAIL } else { top + header_h };
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        let span = std.num.max(g.periods.len(), 1)
+        let gx = left + slot.to_f64() * pitch
+        let gw = span.to_f64() * pitch - GAP
+        group_x[gi] = gx
+        group_w[gi] = gw
+        let gb = top + if g.section >= 0 { header_h } else { 0.0 };
+        if g.periods.len() > 0 { gb = std.f64.max(gb, axis_y + TAIL) }
+        for pi in g.periods {
+            let evs = event_labels[pi]
+            let tops: Vec<f64> = []
+            let ey = events_y
+            for j in 0..evs.len() {
+                let eh = std.f64.max(evs[j].height, line_small) + 2.0 * PAD_Y
+                tops.push(ey)
+                if ey + eh > bottom { bottom = ey + eh }
+                if ey + eh > gb { gb = ey + eh }
+                ey += eh + EVENT_GAP
+            }
+            event_y[pi] = tops
+        }
+        group_bottom[gi] = gb
+        slot += span
+    }
+    let height = std.f64.ceil(std.f64.max(bottom + pad, 2.0 * pad))
+
+    let name: Option<str> = if model.acc_title is .Some(t) {
+        .Some(scene.decode_entities(t))
+    } else if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let s = scene.Scene { kind: "timeline", width: total_width, height, title: name, descr }
+    if tlabel.width > 0.0 {
+        scene.put(mut s, tlabel, total_width / 2.0, pad + tlabel.height / 2.0, .Middle, .Ink)
+    }
+    if drawn {
+        let tip = left + body_w;
+        s.open(scene.Group { role: .Plain, class: "axis" })
+        s.shape(scene.Shape {
+            geom: .Path { segs: [.Move { x: left, y: axis_y }, .Line { x: tip - ARROW + 1.0, y: axis_y }] },
+            stroke: .Line, width: 1.0,
+        })
+        s.shape(scene.Shape {
+            geom: .Path { segs: [
+                .Move { x: tip, y: axis_y }, .Line { x: tip - ARROW, y: axis_y - 4.0 },
+                .Line { x: tip - ARROW, y: axis_y + 4.0 }, .Close,
+            ] },
+            fill: .Line,
+        })
+        s.close()
+    }
+    let slot2: u64 = 0
+    let sec_label_index: u64 = 0
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        let sec = g.section
+        let gx = group_x[gi]
+        let gw = group_w[gi]
+        if sec >= 0 {
+            let h = std.f64.max(group_bottom[gi] - top, 1.0)
+            s.open(scene.Group {
+                role: .Cluster, class: "section", id: model.sections[sec.to_u64()].trim().clone(),
+                bounds: .Some(scene.Rect { x: gx, y: top, w: gw, h }),
+            })
+            let sidx = header_series(sec.to_u64(), multicolor)
+            s.shape(scene.Shape {
+                geom: .Box { rect: scene.Rect { x: gx, y: top, w: gw, h: header_h }, radius: 4.0 },
+                fill: series_paint(src, sidx),
+            })
+            let sl = section_labels[sec_label_index]
+            if sl.width > 0.0 {
+                scene.put(mut s, sl, gx + gw / 2.0, top + header_h / 2.0, .Middle, on_paint(src, sidx))
+            }
+            sec_label_index += 1
+        }
+        for k in 0..g.periods.len() {
+            let pi = g.periods[k]
+            let sidx_opt = series_of(sec, pi, has_sections, multicolor)
+            let fill: scene.Paint = if sidx_opt is .Some(i) { series_paint(src, i) } else { .Muted }
+            let ink: scene.Paint = if sidx_opt is .Some(i) { on_paint(src, i) } else { .Background }
+            let x = gx + k.to_f64() * pitch
+            let cx = x + col_w / 2.0
+            let plabel = period_labels[pi]
+            let prect = scene.Rect { x, y: periods_y, w: col_w, h: chip_h }
+            s.open(scene.Group { role: .Node, class: "period", id: "period-${pi}", bounds: .Some(prect) })
+            s.shape(scene.Shape { geom: .Box { rect: prect, radius: 4.0 }, fill })
+            if plabel.width > 0.0 {
+                scene.put(mut s, plabel, cx, periods_y + chip_h / 2.0, .Middle, ink)
+            }
+            s.close()
+            let evs = event_labels[pi]
+            if evs.len() == 0 {
+                s.open(scene.Group { role: .Plain, class: "stem" })
+                s.shape(scene.Shape {
+                    geom: .Path { segs: [.Move { x: cx, y: periods_y + chip_h }, .Line { x: cx, y: axis_y }] },
+                    stroke: .Line, width: 1.0,
+                })
+                s.close()
+            } else {
+                let e0 = event_y[pi][0]
+                let ev0_id = "event-${pi}-0"
+                let p_id = "period-${pi}"
+                s.open(scene.Group { role: .Edge, class: "edge", id: "edge-${pi}-0", from: p_id, to: ev0_id })
+                s.shape(scene.Shape {
+                    geom: .Path { segs: [.Move { x: cx, y: periods_y + chip_h }, .Line { x: cx, y: e0 }] },
+                    stroke: .Line, width: 1.0,
+                })
+                s.close()
+                for j in 0..evs.len() {
+                    let card_y = event_y[pi][j]
+                    let eh = std.f64.max(evs[j].height, line_small) + 2.0 * PAD_Y
+                    let ev_id = "event-${pi}-${j}"
+                    if j > 0 {
+                        let start_y = card_y - EVENT_GAP
+                        s.open(scene.Group {
+                            role: .Edge, class: "edge", id: "edge-${pi}-${j}",
+                            from: "event-${pi}-${j - 1}", to: ev_id.clone(),
+                        })
+                        s.shape(scene.Shape {
+                            geom: .Path { segs: [.Move { x: cx, y: start_y }, .Line { x: cx, y: card_y }] },
+                            stroke: .Line, width: 1.0,
+                        })
+                        s.close()
+                    }
+                    let crect = scene.Rect { x, y: card_y, w: col_w, h: eh }
+                    s.open(scene.Group { role: .Node, class: "event", id: ev_id.clone(), bounds: .Some(crect) })
+                    let fill: scene.Paint = if sidx_opt is .Some(i) { tint_paint(src, i) } else { .Surface }
+                    s.shape(scene.Shape { geom: .Box { rect: crect, radius: 4.0 }, fill })
+                    scene.put(mut s, evs[j], cx, card_y + eh / 2.0, .Middle, .Ink)
+                    s.close()
+                }
+            }
+            s.open(scene.Group { role: .Plain, class: "dot" })
+            let dot_fill: scene.Paint = if sidx_opt is .Some(i) { series_paint(src, i) } else { .Muted }
+            s.shape(scene.Shape {
+                geom: .Ellipse { cx, cy: axis_y, rx: 4.0, ry: 4.0 },
+                fill: dot_fill, stroke: .Background, width: 2.0,
+            })
+            s.close()
+        }
+        if sec >= 0 { s.close() }
+        slot += 0
+        let _ = slot
+        let _ = slot2
+    }
+    s
+}

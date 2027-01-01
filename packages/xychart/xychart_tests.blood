@@ -1,0 +1,398 @@
+namespace xychart
+
+priv fn drawn_xy<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)?
+}
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn_xy(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_class(s: scene.Scene, class: str) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.class == class { n += 1 } }
+    n
+}
+
+priv fn bar_rects(s: scene.Scene) -> Vec<scene.Rect> {
+    let out: Vec<scene.Rect> = []
+    for item in s.items {
+        if item is .Shape(sh) && sh.geom is .Box { rect, radius } {
+            if radius == 0.0 { out.push(rect) }
+        }
+    }
+    out
+}
+
+priv fn texts_in_class(s: scene.Scene, class: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let inside: u64 = 0
+    for item in s.items {
+        if item is .Open(g) { if g.class == class && inside == 0 { inside = 1 } }
+        else if item is .Close { if inside == 1 { inside = 0 } }
+        else if item is .Text(t) && inside == 1 { out.push(t.text.clone()) }
+    }
+    out
+}
+
+priv fn corpus_xychart_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("xychart\n    title \"Sales Revenue\"\n    x-axis [jan, feb, mar, apr, may, jun, jul, aug, sep, oct, nov, dec]\n    y-axis \"Revenue (in $)\" 4000 --> 11000\n    bar [5000, 6000, 7500, 8200, 9500, 10500, 11000, 10200, 9200, 8500, 7000, 6000]\n    line [5000, 6000, 7500, 8200, 9500, 10500, 11000, 10200, 9200, 8500, 7000, 6000]\n")
+    out.push("xychart-beta\n  title \"An Example Chart\"\n  x-axis [\"90d\", \"60d\", \"30d\", \"7d\", \"1d\", \"Current\"]\n  y-axis \"Seconds\" 0 --> 198.2\n  line \"avg\" [48.1, 41.5, 45.7, 72.8, 67.7, 59.9]\n  line \"p50\" [38.2, 36.8, 39.7, 54.5, 49.0, 38.4]\n  line \"p95\" [112.2, 75.3, 103.0, 177.0, 180.2, 109.4]\n")
+    out.push("---\nconfig:\n  themeVariables:\n    xyChart:\n      plotColorPalette: '#000000, #0000FF, #00FF00, #FF0000'\n---\nxychart\ntitle \"Different Colors in xyChart\"\nx-axis \"categoriesX\" [\"Category 1\", \"Category 2\", \"Category 3\", \"Category 4\"]\ny-axis \"valuesY\" 0 --> 50\n%% Black line\nline [10,20,30,40]\n%% Blue bar\nbar [20,30,25,35]\n%% Green bar\nbar [15,25,20,30]\n%% Red line\nline [5,15,25,35]\n")
+    out.push("---\nconfig:\n    xyChart:\n        showDataLabel: true\n---\nxychart\n    title \"Genres in top 100 book survey of 2025\"\n    x-axis [comedy, romance, mystery, crime, \"non fiction\", other]\n    y-axis \"Number of Books\" 0 --> 30\n    bar [12,2,20,25,17,24]\n")
+    out.push("---\nconfig:\n    xyChart:\n        showDataLabel: true\n        showDataLabelOutsideBar: true\n---\nxychart\n    title \"Genres in top 100 book survey of 2025\"\n    x-axis [comedy, romance, mystery, crime, \"non fiction\", other]\n    y-axis \"Number of Books\" 0 --> 30\n    bar [12,2,20,25,17,24]\n")
+    out.push("xychart\n    title \"Smallest AI models scoring above 60% on MMLU\"\n    x-axis \"Date\" [\"Apr 2022\", \"Feb 2023\", \"Jul 2023\", \"Sep 2023\", \"Apr 2024\"]\n    y-axis \"Parameters (B)\" 0 --> 600\n    line [540 \"PaLM\", 65 \"LLaMA-65B\", 34 \"Llama 2 34B\", 7 \"Mistral 7B\", 3.8 \"Phi-3-mini\"]\n")
+    out.push("xychart\n    title \"Quarterly Performance\"\n    x-axis [Q1, Q2, Q3, Q4]\n    y-axis \"Revenue ($$M)\" 0 --> 100\n    line [25 \"Launch\", 45, 72, 90 \"Target Hit\"]\n")
+    out.push("---\nconfig:\n    xyChart:\n        width: 900\n        height: 600\n        showDataLabel: true\n    themeVariables:\n        xyChart:\n            titleColor: \"#ff0000\"\n---\nxychart\n    title \"Sales Revenue\"\n    x-axis [jan, feb, mar, apr, may, jun, jul, aug, sep, oct, nov, dec]\n    y-axis \"Revenue (in $)\" 4000 --> 11000\n    bar [5000, 6000, 7500, 8200, 9500, 10500, 11000, 10200, 9200, 8500, 7000, 6000]\n    line [5000, 6000, 7500, 8200, 9500, 10500, 11000, 10200, 9200, 8500, 7000, 6000]\n")
+    out
+}
+
+test "every xychart corpus example parses, draws and passes the checker" {
+    let inputs = corpus_xychart_inputs()
+    assert inputs.len() == 8
+    for i in 0..inputs.len() {
+        let s = drawn_table(inputs[i].clone()) catch {
+            e => { dbg("xychart corpus $i failed: ${e.message()}"); assert false; scene.Scene { kind: "xychart", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("xychart corpus $i: ${faults[0]}") }
+        assert faults.is_empty()
+    }
+}
+
+test "model reads titles, axes, categories, ranges and series" {
+    let m = model_of("xychart-beta\n  title \"Chart\"\n  x-axis \"Month\" [jan, feb, mar]\n  y-axis \"Sales\" -10 --> 50\n  bar \"Bars\" [1, 2, 3]\n  line \"Line\" [4, 5, 6]\n")?
+    assert m.title == .Some("Chart")
+    assert m.x_title == "Month"
+    assert m.x_is_band
+    assert m.x_categories.len() == 3 && m.x_categories[1] == "feb"
+    assert m.y_title == "Sales" && m.y_min == -10.0 && m.y_max == 50.0
+    assert m.plots.len() == 2 && m.plots[0].bar && m.plots[1].title == "Line"
+    assert m.plots[1].values.len() == 3 && m.plots[1].values[2] == 6.0
+    let s = drawn_table("xychart-beta\n  title \"Chart\"\n  x-axis \"Month\" [jan, feb, mar]\n  y-axis \"Sales\" -10 --> 50\n  bar \"Bars\" [1, 2, 3]\n  line \"Line\" [4, 5, 6]\n")?
+    assert scene.check(s).is_empty()
+}
+
+test "bar heights match the data values" {
+    let text = "---\nconfig:\n  xyChart:\n    width: 500\n    height: 400\n---\nxychart\n  x-axis [a, b, c]\n  y-axis 0 --> 100\n  bar [25, 50, 100]\n"
+    let s = drawn_table(text)?
+    let rects = bar_rects(s)
+    assert rects.len() == 3
+    let h0 = rects[0].h
+    assert std.f64.abs(rects[1].h - 2.0 * h0) < 0.1
+    assert std.f64.abs(rects[2].h - 4.0 * h0) < 0.1
+    // All bars sit on the zero baseline.
+    assert std.f64.abs(rects[0].bottom() - rects[2].bottom()) < 0.01
+}
+
+test "negative bars go below the zero line and lines follow the data" {
+    let text = "xychart\n  x-axis [a, b, c]\n  y-axis -10 --> 10\n  bar [5, -5, 10]\n  line [5, -5, 5]\n"
+    let s = drawn_table(text)?
+    let rects = bar_rects(s)
+    assert rects.len() == 3
+    let zero_y = rects[0].bottom()
+    assert rects[1].y >= zero_y - 0.01 && rects[1].bottom() > zero_y + 1.0
+    assert std.f64.abs(rects[1].h - rects[0].h) < 0.1
+    // The line path has three data points across the category centres.
+    let pts: Vec<(f64, f64)> = []
+    for item in s.items {
+        if item is .Shape(sh) && sh.geom is .Path { segs } && sh.stroke is .Series(_) {
+            for seg in segs {
+                if seg is .Move { x, y } { pts.push((x, y)) }
+                else if seg is .Line { x, y } { pts.push((x, y)) }
+            }
+        }
+    }
+    assert pts.len() == 3
+    assert pts[0].1 < pts[1].1 && pts[2].1 < pts[1].1
+    assert scene.check(s).is_empty()
+}
+
+test "several series, legend and point labels" {
+    let text = "xychart-beta\n  title \"An Example Chart\"\n  x-axis [\"90d\", \"60d\", \"30d\"]\n  y-axis \"Seconds\" 0 --> 200\n  line \"avg\" [48.1 \"start\", 41.5, 45.7]\n  line \"p50\" [38.2, 36.8, 39.7]\n  bar \"count\" [10, 20, 30]\n"
+    let m = model_of(text)?
+    assert m.plots.len() == 3
+    assert m.plots[0].labels[0] == "start"
+    let s = drawn_table(text)?
+    assert count_class(s, "series line") == 2
+    assert count_class(s, "series bars") == 1
+    assert count_class(s, "legend-item") == 3
+    let svg = scene.to_svg(s)
+    assert svg.contains("start") && svg.contains("avg") && svg.contains("count")
+    assert scene.check(s).is_empty()
+}
+
+test "horizontal orientation swaps axes and draws horizontal bars" {
+    let text = "xychart horizontal\n  x-axis [a, b, c]\n  y-axis \"Value\" 0 --> 100\n  bar \"Bars\" [20, 50, 100]\n"
+    let m = model_of(text)?
+    assert m.horizontal == .Some(true)
+    let s = drawn_table(text)?
+    let rects = bar_rects(s)
+    assert rects.len() == 3
+    // Bar length increases with value and height is the same for every bar.
+    assert rects[2].w > rects[1].w && rects[1].w > rects[0].w
+    assert std.f64.abs(rects[0].h - rects[2].h) < 0.01
+    let svg = scene.to_svg(s)
+    assert svg.contains("Value")
+    assert scene.check(s).is_empty()
+}
+
+test "tick values are sensible round numbers" {
+    let text = "xychart\n  x-axis [a, b]\n  y-axis 0 --> 1000\n  line [100, 900]\n"
+    let s = drawn_table(text)?
+    let found = false
+    for item in s.items {
+        if item is .Text(t) && t.text == "400" { found = true }
+    }
+    assert found
+    // No tick labels are NaN or infinite.
+    let svg = scene.to_svg(s)
+    assert !svg.contains("NaN") && !svg.contains("inf")
+    assert scene.check(s).is_empty()
+}
+
+test "config keys control size, labels, title and legend" {
+    let text = "---\nconfig:\n  xyChart:\n    width: 450\n    height: 350\n    showDataLabel: true\n    showTitle: false\n    showLegend: false\n    xAxis:\n      showLabel: false\n---\nxychart\n  title Hidden\n  x-axis [a, b, c]\n  y-axis 0 --> 30\n  bar \"S\" [10, 20, 30]\n"
+    let s = drawn_table(text)?
+    assert s.width == 450.0 && s.height == 350.0
+    let svg = scene.to_svg(s)
+    let hidden_text = false
+    for item in s.items { if item is .Text(t) && t.text == "Hidden" { hidden_text = true } }
+    assert !hidden_text
+    assert count_class(s, "legend-item") == 0
+    assert count_class(s, "data-label") == 3
+    assert svg.contains("10") && svg.contains("30")
+    assert count_class(s, "axis-label") >= 4
+    assert scene.check(s).is_empty()
+}
+
+test "unnamed series draw without legend entries and data labels show values" {
+    let s = drawn_table("---\nconfig:\n  xyChart:\n    showDataLabel: true\n---\nxychart\n  x-axis [a, b]\n  y-axis 0 --> 20\n  bar [5, 15]\n")?
+    assert count_class(s, "legend-item") == 0
+    let seen5 = false
+    let seen15 = false
+    for item in s.items {
+        if item is .Text(t) {
+            if t.text == "5" { seen5 = true }
+            if t.text == "15" { seen15 = true }
+        }
+    }
+    assert seen5 && seen15
+    assert scene.check(s).is_empty()
+}
+
+test "missing axes are derived from the first series" {
+    let m = model_of("xychart\n  bar [10, 20, 30]\n")?
+    assert !m.x_is_band && m.x_min == 1.0 && m.x_max == 3.0
+    assert m.y_min == 10.0 && m.y_max == 30.0
+    let s = drawn_table("xychart\n  bar [10, 20, 30]\n")?
+    assert scene.check(s).is_empty()
+}
+
+test "max_width is respected in both orientations" {
+    for orient in ["", "horizontal"] {
+        let text = "xychart ${orient}\n  title A fairly long chart title\n  x-axis [\"A long category\", \"Another category\"]\n  y-axis \"Values\" 0 --> 100\n  bar \"Long series name\" [50, 80]\n  line \"Another long series\" [20, 60]\n"
+        let s = drawn_table(text, scene.Options { max_width: .Some(260.0) })?
+        assert s.width <= 260.0
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("xychart narrow ${orient}: ${faults[0]}") }
+        assert faults.is_empty()
+    }
+}
+
+test "empty plots and broken syntax give clear errors with lines" {
+    let empty = try { let _ = model_of("xychart\n  x-axis [a]\n  y-axis 0 --> 10\n")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert empty == 1
+    let bad = try { let _ = model_of("xychart\n  title x\n  line [1, two]")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert bad == 3
+    let bad2 = try { let _ = model_of("xychart\n  y-axis 0 --> nope\n  bar [1]")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert bad2 == 2
+    let bad3 = try { let _ = model_of("xychart\n  bar [1, 2")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert bad3 == 2
+}
+
+test "hostile ranges and values finish safely or give clear errors" {
+    let nan = try { let _ = model_of("xychart\n  y-axis 0 --> NaN\n  bar [1, 2]")?; 0u64 } catch { scene.Error.Syntax { .. } => 1, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 2 }
+    assert nan == 1
+    let inf = try { let _ = model_of("xychart\n  y-axis 0 --> inf\n  bar [1, 2]")?; 0u64 } catch { scene.Error.Syntax { .. } => 1, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 2 }
+    assert inf == 1
+    let huge = try { let _ = model_of("xychart\n  y-axis 0 --> 1e308\n  bar [1, 2]")?; 0u64 } catch { scene.Error.Syntax { .. } => 1, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 2 }
+    assert huge == 1
+    // Zero-width and reversed ranges draw sanely.
+    let zero = drawn_table("xychart\n  x-axis [a, b]\n  y-axis 5 --> 5\n  bar [5, 5]\n")?
+    assert scene.check(zero).is_empty()
+    let rev = drawn_table("xychart\n  x-axis [a, b]\n  y-axis 100 --> 0\n  line [20, 80]\n")?
+    assert scene.check(rev).is_empty()
+    let revx = drawn_table("xychart\n  x-axis \"X\" 5 --> 1\n  y-axis 0 --> 10\n  line [1, 5, 9]\n")?
+    assert scene.check(revx).is_empty()
+}
+
+test "Pele shared issue 123 emoji labels still fit" {
+    let s = drawn_table("xychart\n  title 🚀 Rocket sales\n  x-axis [\"🚀\", \"Growth 🚀\"]\n  y-axis \"🚀 Count\" 0 --> 10\n  bar \"🚀 Bars\" [4, 8]\n  line [2, 9 \"🚀 top\"]\n")?
+    assert scene.to_svg(s).contains("🚀")
+    assert scene.check(s).is_empty()
+}
+
+test "Pele issue 28 legend stays inside the drawing" {
+    let wide = drawn_table("xychart\n  x-axis [a, b]\n  y-axis 0 --> 10\n  line \"A very long legend entry for the first series\" [1, 2]\n  bar \"Another very long legend entry here\" [2, 3]\n")?
+    assert scene.check(wide).is_empty()
+    let narrow = drawn_table("xychart\n  x-axis [a, b]\n  y-axis 0 --> 10\n  line \"A very long legend entry for the first series\" [1, 2]\n  bar \"Another very long legend entry here\" [2, 3]\n", scene.Options { max_width: .Some(220.0) })?
+    assert narrow.width <= 220.0
+    assert scene.check(narrow).is_empty()
+    // Every legend label is inside the canvas.
+    let legend_bounds = 0u64
+    for item in narrow.items {
+        if item is .Open(g) && g.role == .Label && g.class == "legend-label" && g.bounds is .Some(r) {
+            assert r.x >= 0.0 && r.right() <= narrow.width && r.y >= 0.0 && r.bottom() <= narrow.height
+            legend_bounds += 1
+        }
+    }
+    assert legend_bounds == 2
+}
+
+test "plotColorPalette colours the series" {
+    let s = drawn_table(corpus_xychart_inputs()[2].clone())?
+    let svg = scene.to_svg(s)
+    assert svg.contains("#000000") && svg.contains("#0000ff")
+    assert svg.contains("#00ff00") && svg.contains("#ff0000")
+    assert scene.check(s).is_empty()
+}
+
+test "chartOrientation config turns the chart horizontal" {
+    let text = "---\nconfig:\n  xyChart:\n    chartOrientation: horizontal\n---\nxychart\n  x-axis [a, b]\n  y-axis 0 --> 10\n  bar [5, 8]\n"
+    let s = drawn_table(text)?
+    let rects = bar_rects(s)
+    assert rects.len() == 2
+    assert rects[1].w > rects[0].w
+    assert scene.check(s).is_empty()
+}
+
+test "diagram text cannot emit scripts or unsafe palette values" {
+    let text = "---\nconfig:\n  themeVariables:\n    xyChart:\n      plotColorPalette: 'var(--x), #ff0000, expression(1)'\n---\nxychart\n  title <script>alert(1)</script>\n  x-axis [\"<a href=\\\"javascript:alert(1)\\\">x</a>\", b]\n  y-axis 0 --> 10\n  bar \"<b>S</b>\" [2, 4]\n"
+    let s = drawn_table(text)?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<script") && !svg.contains("<a href")
+    assert !svg.contains("var(--x)")
+    assert scene.check(s).is_empty()
+}
+
+test "random valid xycharts parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let names = ["avg", "p50", "Long series name", "count", "🚀"]
+    let rounds: u64 = 20
+    let iter: u64 = 0
+    while iter < rounds {
+        let band = random.pick(2) == 0
+        let horizontal = random.pick(4) == 0
+        let text = if horizontal { "xychart-beta horizontal\n" } else { "xychart-beta\n" }
+        if random.pick(3) == 0 { text.push("  title Random chart ${iter}\n") }
+        if band {
+            text.push("  x-axis [")
+            let nc = random.pick(8) + 1
+            for i in 0..nc {
+                if i > 0 { text.push(", ") }
+                text.push("\"C${i}\"")
+            }
+            text.push("]\n")
+        } else {
+            let a = (random.pick(20)).to_f64() - 5.0
+            let b = a + (random.pick(50) + 1).to_f64()
+            text.push("  x-axis \"X\" ${a} --> ${b}\n")
+        }
+        let lo = (random.pick(20)).to_f64() - 10.0
+        let hi = lo + (random.pick(40) + 1).to_f64()
+        text.push("  y-axis \"Y\" ${lo} --> ${hi}\n")
+        let ns = random.pick(3) + 1
+        for si in 0..ns {
+            let is_bar = random.pick(2) == 0
+            let nm = names[random.pick(names.len())]
+            if is_bar { text.push("  bar \"${nm} ${si}\" [") } else { text.push("  line \"${nm} ${si}\" [") }
+            let nv = random.pick(6) + 1
+            for vi in 0..nv {
+                if vi > 0 { text.push(", ") }
+                let v = lo + (random.pick(41)).to_f64()
+                text.push("${v}")
+                if !is_bar && random.pick(4) == 0 { text.push(" \"pt${vi}\"") }
+            }
+            text.push("]\n")
+        }
+        if random.pick(4) == 0 { text.push("%%{init: {\"xyChart\": {\"showDataLabel\": true}}}%%\n") }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(200.0 + random.pick(500).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            e => { dbg("random xychart failed: ${e.message()} for $text"); assert false; scene.Scene { kind: "xychart", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("xychart fault: ${faults[0]} for $text") }
+        assert faults.is_empty()
+        if opts.max_width is .Some(mw) { assert s.width <= mw }
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {}) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "mutated xychart text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_xychart_inputs()
+    let fragments = ["[", "]", ",", "\"", "-->", "bar ", "line ", "x-axis ", "y-axis ", "title ", "1e308", "NaN", "inf", "%%{init:", "}", "horizontal\n", ";" , "\n"]
+    let rounds: u64 = 25
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(8)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}
+
+test "a value axis may have only a title" {
+    let src = scene.read("xychart-beta\nx-axis [a, b]\ny-axis \"Score\"\nbar [3, 8]")?
+    let model = parse(src)?
+    assert model.y_title == "Score"
+    assert !model.has_set_y
+}

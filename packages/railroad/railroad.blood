@@ -1,0 +1,1634 @@
+/// Railroad diagrams: syntax diagrams in four grammar notations.
+namespace railroad
+
+@derive(Copy, Eq)
+pub enum NodeKind { Terminal, NonTerminal, Special, Sequence, Choice, Optional, Repetition }
+
+pub struct RNode {
+    pub kind: NodeKind,
+    pub kids: Vec<u64> = [],
+    pub text: str = "",
+    pub min: u64 = 0,
+    pub max: u64 = 0,
+    pub has_max: bool = false,
+}
+
+pub struct Rule {
+    pub name: str,
+    pub root: u64,
+}
+
+pub struct Model {
+    pub notation: str = "railroad",
+    pub title: Option<str> = .None,
+    pub acc_title: Option<str> = .None,
+    pub acc_descr: Option<str> = .None,
+    pub nodes: Vec<RNode> = [],
+    pub rules: Vec<Rule> = [],
+}
+
+@derive(Copy, Eq)
+enum RTokKind {
+    Id, Str, Special, Percent, Repeat,
+    Eq, Define, Semi, Bar, Comma, LParen, RParen, LBracket, RBracket, LBrace, RBrace,
+    Question, Star, Plus, Minus, Slash, Arrow, And, Not, Dot,
+}
+
+struct RTok { kind: RTokKind, text: str, line: u64 }
+
+struct RState {
+    nodes: Vec<RNode>,
+    max_nodes: u64,
+    max_rules: u64,
+}
+
+priv fn add_node(mut st: RState, kind: NodeKind, text: str, kids: Vec<u64>, min: u64, max: u64, has_max: bool) -> u64 fails { scene.Error } {
+    if st.nodes.len() >= st.max_nodes {
+        fail .Limit { what: "grammar nodes", max: st.max_nodes }
+    }
+    let idx = st.nodes.len()
+    st.nodes.push(RNode { kind, kids: kids.clone(), text: text.clone(), min, max, has_max })
+    idx
+}
+
+priv fn leaf_node(mut st: RState, kind: NodeKind, text: str) -> u64 fails { scene.Error } {
+    add_node(mut st, kind, text, [], 0, 0, false)?
+}
+
+priv fn unary_node(mut st: RState, kind: NodeKind, kid: u64, min: u64, max: u64, has_max: bool) -> u64 fails { scene.Error } {
+    let kids: Vec<u64> = []
+    kids.push(kid)
+    add_node(mut st, kind, "", kids, min, max, has_max)?
+}
+
+priv fn seq_node(mut st: RState, kids: Vec<u64>) -> u64 fails { scene.Error } {
+    if kids.len() == 1 { return kids[0] }
+    add_node(mut st, .Sequence, "", kids, 0, 0, false)?
+}
+
+priv fn choice_node(mut st: RState, kids: Vec<u64>) -> u64 fails { scene.Error } {
+    if kids.len() == 1 { return kids[0] }
+    add_node(mut st, .Choice, "", kids, 0, 0, false)?
+}
+
+priv fn opt_node(mut st: RState, kid: u64) -> u64 fails { scene.Error } {
+    unary_node(mut st, .Optional, kid, 0, 0, false)?
+}
+
+priv fn repeat_node(mut st: RState, kid: u64, min: u64, max: u64, has_max: bool) -> u64 fails { scene.Error } {
+    unary_node(mut st, .Repetition, kid, min, max, has_max)?
+}
+
+priv fn is_ws(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+priv fn is_alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn is_id_start(b: u8) -> bool { is_alpha(b) || b == 95 }
+priv fn is_id_byte(b: u8) -> bool { is_alpha(b) || is_digit(b) || b == 95 || b == 45 }
+
+priv fn line_for(starts: Vec<u64>, ats: Vec<u64>, pos: u64) -> u64 {
+    if starts.len() == 0 { return 1 }
+    let lo = 0u64
+    let hi = starts.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if starts[mid] <= pos { lo = mid } else { hi = mid }
+    }
+    ats[lo]
+}
+
+priv fn unquote_rail(raw: str) -> str {
+    if raw.len() < 2 { return raw.clone() }
+    let body = raw[1..raw.len() - 1].clone()
+    if !body.contains("\\") { return body }
+    let out = ""
+    let at: u64 = 0
+    let n = body.len()
+    while at < n {
+        let d = std.text.decode_char(body, at)
+        if d.len == 0 { break }
+        if d.c == 92 && at + d.len < n {
+            let at2 = at + d.len
+            let e = std.text.decode_char(body, at2)
+            if e.len == 0 { break }
+            let mapped: u32 = match e.c {
+                110 => 10, 114 => 13, 116 => 9,
+                _ => e.c,
+            }
+            std.text.push_scalar(mut out, mapped)
+            at = at2 + e.len
+            continue
+        }
+        std.text.push_scalar(mut out, d.c)
+        at += d.len
+    }
+    out
+}
+
+priv fn unquote_abnf(raw: str) -> str {
+    if raw.len() < 2 { return raw.clone() }
+    raw[1..raw.len() - 1].clone()
+}
+
+/// Reads a quoted token at `pos`, returning its raw text (with quotes) and end.
+priv fn scan_quoted(code: str, pos: u64, line: u64) -> (str, u64) fails { scene.Error } {
+    let n = code.len()
+    let q = code.byte(pos)
+    let i = pos + 1
+    while i < n {
+        let b = code.byte(i)
+        if b == 92 && i + 1 < n { i += 2; continue }
+        if b == q { return (code[pos..i + 1].clone(), i + 1) }
+        if b == 10 || b == 13 { break }
+        i += 1
+    }
+    fail .Syntax { line, message: "The quoted string has no closing quote." }
+}
+
+priv fn scan_special_ebnf(code: str, pos: u64) -> u64 {
+    // ? text with at least one non-space, no ? or ; inside, then ?
+    let n = code.len()
+    let i = pos + 1
+    let solid = false
+    while i < n {
+        let b = code.byte(i)
+        if b == 63 { return if solid { i + 1 } else { 0 } }
+        if b == 59 { return 0 }
+        if !is_ws(b) { solid = true }
+        i += 1
+    }
+    0
+}
+
+priv fn tokenize(code: str, starts: Vec<u64>, ats: Vec<u64>, notation: str) -> Vec<RTok> fails { scene.Error } {
+    let toks: Vec<RTok> = []
+    let pos = 0u64
+    let n = code.len()
+    while pos < n {
+        let b = code.byte(pos)
+        if is_ws(b) { pos += 1; continue }
+        let line = line_for(starts, ats, pos)
+        // Comments shared by all four notations.
+        if b == 37 && pos + 1 < n && code.byte(pos + 1) == 37 {
+            while pos < n && code.byte(pos) != 10 && code.byte(pos) != 13 { pos += 1 }
+            continue
+        }
+        if notation == "railroad" || notation == "ebnf" {
+            if b == 47 && pos + 1 < n && code.byte(pos + 1) == 42 {
+                let start_line = line
+                pos += 2
+                let closed = false
+                while pos + 1 < n {
+                    if code.byte(pos) == 42 && code.byte(pos + 1) == 47 { pos += 2; closed = true; break }
+                    pos += 1
+                }
+                if !closed { fail .Syntax { line: start_line, message: "The block comment has no closing */." } }
+                continue
+            }
+        }
+        if notation == "ebnf" && b == 40 && pos + 1 < n && code.byte(pos + 1) == 42 {
+            let start_line = line
+            pos += 2
+            let closed = false
+            while pos + 1 < n {
+                if code.byte(pos) == 42 && code.byte(pos + 1) == 41 { pos += 2; closed = true; break }
+                pos += 1
+            }
+            if !closed { fail .Syntax { line: start_line, message: "The ISO comment has no closing *)." } }
+            continue
+        }
+        if notation == "peg" && b == 35 {
+            while pos < n && code.byte(pos) != 10 && code.byte(pos) != 13 { pos += 1 }
+            continue
+        }
+        if notation == "abnf" && b == 59 {
+            // A semicolon closes a rule only when nothing else is on its line.
+            let mut_i = pos + 1
+            while mut_i < n && code.byte(mut_i) != 10 && code.byte(mut_i) != 13 { mut_i += 1 }
+            if mut_i > pos + 1 { pos = mut_i; continue }
+            toks.push(RTok { kind: .Semi, text: ";", line })
+            pos += 1
+            continue
+        }
+        if b == 34 || b == 39 {
+            if notation == "abnf" && b == 39 { fail .Syntax { line, message: "ABNF strings use double quotes." } }
+            let (raw, next) = scan_quoted(code, pos, line)?
+            toks.push(RTok { kind: .Str, text: raw, line })
+            pos = next
+            continue
+        }
+        if notation == "ebnf" && b == 63 {
+            let end = scan_special_ebnf(code, pos)
+            if end > pos {
+                toks.push(RTok { kind: .Special, text: code[pos..end].clone(), line })
+                pos = end
+                continue
+            }
+        }
+        if notation == "abnf" && b == 37 {
+            if pos + 2 < n {
+                let c1 = code.byte(pos + 1)
+                if c1 == 120 || c1 == 88 || c1 == 100 || c1 == 68 || c1 == 98 || c1 == 66 {
+                    let i = pos + 2
+                    while i < n {
+                        let c = code.byte(i)
+                        let hex = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+                        if hex || c == 45 || c == 46 { i += 1 } else { break }
+                    }
+                    if i > pos + 2 {
+                        toks.push(RTok { kind: .Percent, text: code[pos..i].clone(), line })
+                        pos = i
+                        continue
+                    }
+                }
+            }
+        }
+        if notation == "abnf" && (is_digit(b) || b == 42) {
+            let i = pos
+            let mut_saw = false
+            if b == 42 {
+                i += 1
+                mut_saw = true
+                while i < n && is_digit(code.byte(i)) { i += 1 }
+            } else {
+                while i < n && is_digit(code.byte(i)) { i += 1 }
+            }
+            if i < n && code.byte(i) == 42 {
+                i += 1
+                mut_saw = true
+                while i < n && is_digit(code.byte(i)) { i += 1 }
+            }
+            toks.push(RTok { kind: .Repeat, text: code[pos..i].clone(), line })
+            pos = i
+            let _ = mut_saw
+            continue
+        }
+        if is_id_start(b) {
+            let i = pos + 1
+            while i < n && is_id_byte(code.byte(i)) { i += 1 }
+            toks.push(RTok { kind: .Id, text: code[pos..i].clone(), line })
+            pos = i
+            continue
+        }
+        if is_digit(b) {
+            // EBNF/PEG/IR have no bare numbers, but ABNF handled repeats above.
+            fail .Syntax { line, message: "Unexpected number." }
+        }
+        // Symbols.
+        if b == 58 && notation == "ebnf" && pos + 2 < n && code.byte(pos + 1) == 58 && code.byte(pos + 2) == 61 {
+            toks.push(RTok { kind: .Define, text: "::=", line }); pos += 3; continue
+        }
+        if b == 60 && notation == "peg" && pos + 1 < n && code.byte(pos + 1) == 45 {
+            toks.push(RTok { kind: .Define, text: "<-", line }); pos += 2; continue
+        }
+        if b == 45 && notation == "ebnf" && pos + 1 < n && code.byte(pos + 1) == 62 {
+            toks.push(RTok { kind: .Arrow, text: "->", line }); pos += 2; continue
+        }
+        let k: Option<RTokKind> = match b {
+            61 => .Some(.Eq),
+            59 => .Some(.Semi),
+            44 => .Some(.Comma),
+            40 => .Some(.LParen),
+            41 => .Some(.RParen),
+            91 => .Some(.LBracket),
+            93 => .Some(.RBracket),
+            123 => .Some(.LBrace),
+            125 => .Some(.RBrace),
+            63 => .Some(.Question),
+            42 => .Some(.Star),
+            43 => .Some(.Plus),
+            45 => .Some(.Minus),
+            47 => .Some(.Slash),
+            38 => .Some(.And),
+            33 => .Some(.Not),
+            46 => .Some(.Dot),
+            124 => .Some(.Bar),
+            _ => .None,
+        }
+        if k is Some(kind) {
+            toks.push(RTok { kind, text: code[pos..pos + 1].clone(), line })
+            pos += 1
+            continue
+        }
+        fail .Syntax { line, message: "Unexpected character in the grammar." }
+    }
+    toks
+}
+
+priv fn tok_line(toks: Vec<RTok>, i: u64, fallback: u64) -> u64 {
+    if i < toks.len() { toks[i].line } else { fallback }
+}
+
+priv fn expect_tok(toks: Vec<RTok>, i: u64, kind: RTokKind, what: str, fallback: u64) -> (RTok, u64) fails { scene.Error } {
+    if i >= toks.len() { fail .Syntax { line: fallback, message: "Expected $what." } }
+    let t = toks[i]
+    if t.kind != kind {
+        fail .Syntax { line: t.line, message: "Expected $what." }
+    }
+    (t.clone(), i + 1)
+}
+
+// ---------------------------------------------------------------------------
+// Grammar parsing
+
+struct IrFrame { kind: u8, kids: Vec<u64> }
+
+priv fn parse_ir_expr(mut st: RState, toks: Vec<RTok>, start: u64, fallback: u64) -> (u64, u64) fails { scene.Error } {
+    let i = start
+    let n = toks.len()
+    let stack: Vec<IrFrame> = []
+    let has_value = false
+    let value = 0u64
+    while true {
+        if !has_value {
+            if i >= n { fail .Syntax { line: fallback, message: "Expected an expression." } }
+            let t = toks[i]
+            if t.kind != .Id { fail .Syntax { line: t.line, message: "Expected an expression." } }
+            let kw = t.text.clone()
+            if kw == "terminal" || kw == "nonterminal" || kw == "special" {
+                i += 1
+                let (_, p1) = expect_tok(toks, i, .LParen, "(", t.line)?; i = p1
+                let (arg, p2) = expect_tok(toks, i, .Str, "a quoted string", t.line)?; i = p2
+                let (_, p3) = expect_tok(toks, i, .RParen, ")", t.line)?; i = p3
+                let text = unquote_rail(arg.text)
+                if kw == "terminal" { value = leaf_node(mut st, .Terminal, text)? }
+                else if kw == "nonterminal" { value = leaf_node(mut st, .NonTerminal, text)? }
+                else { value = leaf_node(mut st, .Special, text)? }
+                has_value = true
+            } else if kw == "sequence" || kw == "choice" || kw == "optional" || kw == "oneOrMore" || kw == "zeroOrMore" {
+                i += 1
+                let (_, p1) = expect_tok(toks, i, .LParen, "(", t.line)?; i = p1
+                let kind: u8 = if kw == "sequence" { 0 } else if kw == "choice" { 1 } else if kw == "optional" { 2 } else if kw == "oneOrMore" { 3 } else { 4 }
+                stack.push(IrFrame { kind, kids: [] })
+                continue
+            } else {
+                fail .Syntax { line: t.line, message: "Expected an expression." }
+            }
+        }
+        // Attach the value through any closed containers.
+        let returned = false
+        let final = value
+        while true {
+            if stack.len() == 0 { returned = true; break }
+            let top = stack.len() - 1
+            let kind = stack[top].kind
+            if kind >= 2 {
+                // Unary wrapper: exactly one value, then ).
+                let line = if i < n { toks[i].line } else { fallback }
+                let (_, ni) = expect_tok(toks, i, .RParen, ")", line)?
+                i = ni
+                let child = value
+                let _ = stack.pop() catch { NotFound => IrFrame { kind: 0, kids: [] } }
+                if kind == 2 { value = opt_node(mut st, child)? }
+                else if kind == 3 { value = repeat_node(mut st, child, 1, 0, false)? }
+                else { value = repeat_node(mut st, child, 0, 0, false)? }
+                continue
+            }
+            stack[top].kids.push(value)
+            // sequence or choice: comma or closing parenthesis
+            if i < n && toks[i].kind == .Comma {
+                i += 1
+                has_value = false
+                break
+            }
+            let line = if i < n { toks[i].line } else { fallback }
+            let (_, ni) = expect_tok(toks, i, .RParen, ")", line)?
+            i = ni
+            let frame = stack.pop() catch { NotFound => IrFrame { kind: 0, kids: [] } }
+            if kind == 0 { value = seq_node(mut st, frame.kids)? }
+            else { value = choice_node(mut st, frame.kids)? }
+            continue
+        }
+        if returned { return (value, i) }
+        let _ = final
+    }
+    (0, i)
+}
+
+priv fn parse_ir_rules(mut st: RState, toks: Vec<RTok>, fallback: u64) -> Vec<Rule> fails { scene.Error } {
+    let out: Vec<Rule> = []
+    let k = 0u64
+    while k < toks.len() {
+        let t = toks[k]
+        if t.kind != .Id { fail .Syntax { line: t.line, message: "Expected a rule name." } }
+        let (_, p1) = expect_tok(toks, k + 1, .Eq, "=", t.line)?
+        let (root, p2) = parse_ir_expr(mut st, toks, p1, fallback)?
+        let (_, p3) = expect_tok(toks, p2, .Semi, ";", fallback)?
+        out.push(Rule { name: t.text.clone(), root })
+        if out.len() > st.max_rules { fail .Limit { what: "rules", max: st.max_rules } }
+        k = p3
+    }
+    out
+}
+
+// EBNF ----------------------------------------------------------------------
+
+struct EFrame {
+    kind: u8, // 0 root, 1 (), 2 [], 3 {}
+    alts: Vec<u64>,
+    seq: Vec<u64>,
+    except_next: bool,
+}
+
+priv fn ebnf_finish_seq(mut st: RState, f: EFrame, line: u64) -> Vec<u64> fails { scene.Error } {
+    if f.seq.len() == 0 { fail .Syntax { line, message: "Expected an expression." } }
+    let s = seq_node(mut st, f.seq)?
+    let mut_alts = f.alts.clone()
+    mut_alts.push(s)
+    mut_alts
+}
+
+priv fn parse_ebnf_definition(mut st: RState, toks: Vec<RTok>, start: u64, fallback: u64) -> (u64, u64) fails { scene.Error } {
+    let i = start
+    let n = toks.len()
+    let frames: Vec<EFrame> = []
+    let r0 = EFrame { kind: 0, alts: [], seq: [], except_next: false }
+    frames.push(r0)
+    let has_in = false
+    let val = 0u64
+    while true {
+        if !has_in {
+            if i >= n { fail .Syntax { line: fallback, message: "Expected a terminal, a name, or an opening bracket." } }
+            let t = toks[i]
+            if t.kind == .Str {
+                i += 1
+                val = leaf_node(mut st, .Terminal, unquote_rail(t.text))?
+            } else if t.kind == .Id {
+                i += 1
+                val = leaf_node(mut st, .NonTerminal, t.text)?
+            } else if t.kind == .Special {
+                i += 1
+                let raw = t.text.clone()
+                val = leaf_node(mut st, .Special, raw[1..raw.len() - 1].trim().clone())?
+            } else if t.kind == .LParen || t.kind == .LBracket || t.kind == .LBrace {
+                let kind: u8 = if t.kind == .LParen { 1 } else if t.kind == .LBracket { 2 } else { 3 }
+                i += 1
+                frames.push(EFrame { kind, alts: [], seq: [], except_next: false })
+                continue
+            } else {
+                fail .Syntax { line: t.line, message: "Expected a terminal, a name, or an opening bracket." }
+            }
+            has_in = true
+        }
+        let top = frames.len() - 1
+        // Attach incoming value to the top frame.
+        if frames[top].except_next {
+            if frames[top].seq.len() == 0 { fail .Syntax { line: if i < n { toks[i].line } else { fallback }, message: "Expected a term before -." } }
+            let prev = frames[top].seq.pop() catch { NotFound => 0 }
+            let dash = leaf_node(mut st, .Terminal, "-")?
+            let kids: Vec<u64> = []
+            kids.push(prev); kids.push(dash); kids.push(val)
+            val = seq_node(mut st, kids)?
+            frames[top].except_next = false
+        }
+        frames[top].seq.push(val)
+        // Postfix operators apply to the last element.
+        while i < n {
+            let k = toks[i].kind
+            if k != .Question && k != .Star && k != .Plus { break }
+            i += 1
+            if frames[top].seq.len() == 0 { fail .Syntax { line: toks[i - 1].line, message: "Expected a term before a postfix operator." } }
+            let prev = frames[top].seq.pop() catch { NotFound => 0 }
+            if k == .Question { val = opt_node(mut st, prev)? }
+            else if k == .Star { val = repeat_node(mut st, prev, 0, 0, false)? }
+            else { val = repeat_node(mut st, prev, 1, 0, false)? }
+            frames[top].seq.push(val)
+        }
+        if i >= n { fail .Syntax { line: fallback, message: "Expected ;." } }
+        let t = toks[i]
+        if t.kind == .Minus {
+            i += 1
+            frames[top].except_next = true
+            has_in = false
+            continue
+        }
+        if t.kind == .Comma {
+            i += 1
+            has_in = false
+            continue
+        }
+        if t.kind == .Bar {
+            i += 1
+            let line = t.line
+            let mut_f = frames.pop() catch { NotFound => EFrame { kind: 0, alts: [], seq: [], except_next: false } }
+            let mut_alts = ebnf_finish_seq(mut st, mut_f, line)?
+            let nf = EFrame { kind: mut_f.kind, alts: mut_alts, seq: [], except_next: false }
+            frames.push(nf)
+            has_in = false
+            continue
+        }
+        let top_kind = frames[top].kind
+        let closing = (top_kind == 1 && t.kind == .RParen) || (top_kind == 2 && t.kind == .RBracket) || (top_kind == 3 && t.kind == .RBrace)
+        if closing {
+            i += 1
+            let line = t.line
+            let mut_f = frames.pop() catch { NotFound => EFrame { kind: 0, alts: [], seq: [], except_next: false } }
+            let mut_alts = ebnf_finish_seq(mut st, mut_f, line)?
+            let combined = choice_node(mut st, mut_alts)?
+            if top_kind == 1 { val = combined }
+            else if top_kind == 2 { val = opt_node(mut st, combined)? }
+            else { val = repeat_node(mut st, combined, 0, 0, false)? }
+            has_in = true
+            continue
+        }
+        if top_kind == 0 && t.kind == .Semi {
+            let line = t.line
+            let mut_f = frames.pop() catch { NotFound => EFrame { kind: 0, alts: [], seq: [], except_next: false } }
+            let mut_alts = ebnf_finish_seq(mut st, mut_f, line)?
+            let result = choice_node(mut st, mut_alts)?
+            return (result, i)
+        }
+        // Adjacency: another primary may follow in the same sequence.
+        if t.kind == .Str || t.kind == .Id || t.kind == .Special || t.kind == .LParen || t.kind == .LBracket || t.kind == .LBrace {
+            has_in = false
+            continue
+        }
+        fail .Syntax { line: t.line, message: "Unexpected token in the grammar definition." }
+    }
+    (0, i)
+}
+
+priv fn parse_ebnf_rules(mut st: RState, toks: Vec<RTok>, fallback: u64) -> Vec<Rule> fails { scene.Error } {
+    let out: Vec<Rule> = []
+    let k = 0u64
+    while k < toks.len() {
+        let t = toks[k]
+        if t.kind != .Id { fail .Syntax { line: t.line, message: "Expected a rule name." } }
+        let mut_p = k + 1
+        if mut_p < toks.len() && toks[mut_p].kind == .Eq { mut_p += 1 }
+        else {
+            let (_, p) = expect_tok(toks, mut_p, .Define, "= or ::=", t.line)?
+            mut_p = p
+        }
+        let (root, p2) = parse_ebnf_definition(mut st, toks, mut_p, fallback)?
+        let (_, p3) = expect_tok(toks, p2, .Semi, ";", fallback)?
+        out.push(Rule { name: t.text.clone(), root })
+        if out.len() > st.max_rules { fail .Limit { what: "rules", max: st.max_rules } }
+        k = p3
+    }
+    out
+}
+
+// ABNF ----------------------------------------------------------------------
+
+struct AFrame {
+    kind: u8, // 0 root, 1 (), 2 []
+    alts: Vec<u64>,
+    seq: Vec<u64>,
+    repeat: Option<str>,
+}
+
+priv fn abnf_finish_seq(mut st: RState, f: AFrame, line: u64) -> Vec<u64> fails { scene.Error } {
+    if f.seq.len() == 0 { fail .Syntax { line, message: "Expected an expression." } }
+    let s = seq_node(mut st, f.seq)?
+    let mut_alts = f.alts.clone()
+    mut_alts.push(s)
+    mut_alts
+}
+
+priv fn parse_u64_checked_for_repeat(text: str, line: u64) -> u64 fails { scene.Error } {
+    if text.is_empty() { return 0 }
+    std.num.parse_u64(text) catch { std.Malformed { .. } => fail .Syntax { line, message: "The repeat count is not a number." }, std.Overflow { .. } => fail .Syntax { line, message: "The repeat count is too large." } }
+}
+
+priv fn abnf_wrap_repeat(mut st: RState, child: u64, repeat: str, line: u64) -> u64 fails { scene.Error } {
+    let star = repeat.find("*") catch { NotFound => std.u64.MAX }
+    let min: u64 = 0
+    let max: u64 = 0
+    let has_max: bool = false
+    if star == std.u64.MAX {
+        let exact = parse_u64_checked_for_repeat(repeat, line)?
+        min = exact; max = exact; has_max = true
+    } else {
+        let left = repeat[0..star].clone()
+        let right = repeat[star + 1..repeat.len()].clone()
+        min = parse_u64_checked_for_repeat(left, line)?
+        if right.is_empty() { max = 0; has_max = false }
+        else { max = parse_u64_checked_for_repeat(right, line)?; has_max = true }
+    }
+    if min == 0 && has_max && max == 1 {
+        return opt_node(mut st, child)?
+    }
+    repeat_node(mut st, child, min, max, has_max)?
+}
+
+priv fn parse_abnf_alternation(mut st: RState, toks: Vec<RTok>, start: u64, fallback: u64) -> (u64, u64) fails { scene.Error } {
+    let i = start
+    let n = toks.len()
+    let frames: Vec<AFrame> = []
+    frames.push(AFrame { kind: 0, alts: [], seq: [], repeat: .None })
+    let has_in = false
+    let val = 0u64
+    while true {
+        if !has_in {
+            if i >= n { fail .Syntax { line: fallback, message: "Expected a string, a number, a name, or an opening bracket." } }
+            let t = toks[i]
+            let top = frames.len() - 1
+            if t.kind == .Repeat {
+                if frames[top].repeat is .Some(_) { fail .Syntax { line: t.line, message: "Expected a primary expression." } }
+                frames[top].repeat = .Some(t.text.clone())
+                i += 1
+                continue
+            }
+            if t.kind == .Str {
+                i += 1
+                val = leaf_node(mut st, .Terminal, unquote_abnf(t.text))?
+            } else if t.kind == .Percent {
+                i += 1
+                val = leaf_node(mut st, .Terminal, t.text)?
+            } else if t.kind == .Id {
+                i += 1
+                val = leaf_node(mut st, .NonTerminal, t.text)?
+            } else if t.kind == .LParen || t.kind == .LBracket {
+                let kind: u8 = if t.kind == .LParen { 1 } else { 2 }
+                i += 1
+                frames.push(AFrame { kind, alts: [], seq: [], repeat: .None })
+                continue
+            } else {
+                fail .Syntax { line: t.line, message: "Expected a string, a number, a name, or an opening bracket." }
+            }
+            has_in = true
+        }
+        let top = frames.len() - 1
+        if frames[top].repeat is .Some(rep) {
+            val = abnf_wrap_repeat(mut st, val, rep.clone(), if i < n { toks[i].line } else { fallback })?
+            frames[top].repeat = .None
+        }
+        frames[top].seq.push(val)
+        if i >= n { fail .Syntax { line: fallback, message: "Expected ;." } }
+        let t = toks[i]
+        if t.kind == .Slash {
+            i += 1
+            let mut_f = frames.pop() catch { NotFound => AFrame { kind: 0, alts: [], seq: [], repeat: .None } }
+            let mut_alts = abnf_finish_seq(mut st, mut_f, t.line)?
+            frames.push(AFrame { kind: mut_f.kind, alts: mut_alts, seq: [], repeat: .None })
+            has_in = false
+            continue
+        }
+        let top_kind = frames[top].kind
+        let closing = (top_kind == 1 && t.kind == .RParen) || (top_kind == 2 && t.kind == .RBracket)
+        if closing {
+            i += 1
+            let mut_f = frames.pop() catch { NotFound => AFrame { kind: 0, alts: [], seq: [], repeat: .None } }
+            let mut_alts = abnf_finish_seq(mut st, mut_f, t.line)?
+            let combined = choice_node(mut st, mut_alts)?
+            if top_kind == 1 { val = combined } else { val = opt_node(mut st, combined)? }
+            has_in = true
+            continue
+        }
+        if top_kind == 0 && t.kind == .Semi {
+            let mut_f = frames.pop() catch { NotFound => AFrame { kind: 0, alts: [], seq: [], repeat: .None } }
+            let mut_alts = abnf_finish_seq(mut st, mut_f, t.line)?
+            let result = choice_node(mut st, mut_alts)?
+            return (result, i)
+        }
+        // Adjacency starts another element.
+        if t.kind == .Str || t.kind == .Percent || t.kind == .Id || t.kind == .LParen || t.kind == .LBracket || t.kind == .Repeat {
+            has_in = false
+            continue
+        }
+        fail .Syntax { line: t.line, message: "Unexpected token in the grammar definition." }
+    }
+    (0, i)
+}
+
+priv fn parse_abnf_rules(mut st: RState, toks: Vec<RTok>, fallback: u64) -> Vec<Rule> fails { scene.Error } {
+    let out: Vec<Rule> = []
+    let k = 0u64
+    while k < toks.len() {
+        let t = toks[k]
+        if t.kind != .Id { fail .Syntax { line: t.line, message: "Expected a rule name." } }
+        let (_, p1) = expect_tok(toks, k + 1, .Eq, "=", t.line)?
+        let (root, p2) = parse_abnf_alternation(mut st, toks, p1, fallback)?
+        let (_, p3) = expect_tok(toks, p2, .Semi, ";", fallback)?
+        out.push(Rule { name: t.text.clone(), root })
+        if out.len() > st.max_rules { fail .Limit { what: "rules", max: st.max_rules } }
+        k = p3
+    }
+    out
+}
+
+// PEG -----------------------------------------------------------------------
+
+struct PFrame {
+    kind: u8, // 0 root, 1 ()
+    alts: Vec<u64>,
+    seq: Vec<u64>,
+    prefix: Option<str>,
+}
+
+priv fn peg_finish_seq(mut st: RState, f: PFrame, line: u64) -> Vec<u64> fails { scene.Error } {
+    if f.seq.len() == 0 { fail .Syntax { line, message: "Expected an expression." } }
+    let s = seq_node(mut st, f.seq)?
+    let mut_alts = f.alts.clone()
+    mut_alts.push(s)
+    mut_alts
+}
+
+priv fn peg_label(nodes: Vec<RNode>, idx: u64) -> str {
+    let node = nodes[idx]
+    match node.kind {
+        .Terminal => "\"${node.text}\"",
+        .NonTerminal => node.text.clone(),
+        .Special => node.text.clone(),
+        _ => "(...)",
+    }
+}
+
+priv fn parse_peg_definition(mut st: RState, toks: Vec<RTok>, start: u64, fallback: u64) -> (u64, u64) fails { scene.Error } {
+    let i = start
+    let n = toks.len()
+    let frames: Vec<PFrame> = []
+    frames.push(PFrame { kind: 0, alts: [], seq: [], prefix: .None })
+    let has_in = false
+    let val = 0u64
+    while true {
+        if !has_in {
+            if i >= n { fail .Syntax { line: fallback, message: "Expected a literal, a name, a dot, or an opening parenthesis." } }
+            let t = toks[i]
+            let top = frames.len() - 1
+            if t.kind == .And || t.kind == .Not {
+                if frames[top].prefix is .Some(_) { fail .Syntax { line: t.line, message: "Expected a primary expression." } }
+                frames[top].prefix = .Some(t.text.clone())
+                i += 1
+                continue
+            }
+            if t.kind == .Str {
+                i += 1
+                val = leaf_node(mut st, .Terminal, unquote_rail(t.text))?
+            } else if t.kind == .Id {
+                i += 1
+                val = leaf_node(mut st, .NonTerminal, t.text)?
+            } else if t.kind == .Dot {
+                i += 1
+                val = leaf_node(mut st, .Special, ".")?
+            } else if t.kind == .LParen {
+                i += 1
+                frames.push(PFrame { kind: 1, alts: [], seq: [], prefix: .None })
+                continue
+            } else {
+                fail .Syntax { line: t.line, message: "Expected a literal, a name, a dot, or an opening parenthesis." }
+            }
+            has_in = true
+        }
+        let top = frames.len() - 1
+        // Suffix operator applies to the primary, then the prefix predicate applies.
+        if i < n && (toks[i].kind == .Question || toks[i].kind == .Star || toks[i].kind == .Plus) {
+            let k = toks[i].kind
+            i += 1
+            if k == .Question { val = opt_node(mut st, val)? }
+            else if k == .Star { val = repeat_node(mut st, val, 0, 0, false)? }
+            else { val = repeat_node(mut st, val, 1, 0, false)? }
+        }
+        if frames[top].prefix is .Some(op) {
+            let txt = "${op}${peg_label(st.nodes, val)}"
+            val = leaf_node(mut st, .Special, txt)?
+            frames[top].prefix = .None
+        }
+        frames[top].seq.push(val)
+        if i >= n { fail .Syntax { line: fallback, message: "Expected ;." } }
+        let t = toks[i]
+        if t.kind == .Slash {
+            i += 1
+            let mut_f = frames.pop() catch { NotFound => PFrame { kind: 0, alts: [], seq: [], prefix: .None } }
+            let mut_alts = peg_finish_seq(mut st, mut_f, t.line)?
+            frames.push(PFrame { kind: mut_f.kind, alts: mut_alts, seq: [], prefix: .None })
+            has_in = false
+            continue
+        }
+        let top_kind = frames[top].kind
+        if top_kind == 1 && t.kind == .RParen {
+            i += 1
+            let mut_f = frames.pop() catch { NotFound => PFrame { kind: 0, alts: [], seq: [], prefix: .None } }
+            let mut_alts = peg_finish_seq(mut st, mut_f, t.line)?
+            val = choice_node(mut st, mut_alts)?
+            has_in = true
+            continue
+        }
+        if top_kind == 0 && t.kind == .Semi {
+            let mut_f = frames.pop() catch { NotFound => PFrame { kind: 0, alts: [], seq: [], prefix: .None } }
+            let mut_alts = peg_finish_seq(mut st, mut_f, t.line)?
+            let result = choice_node(mut st, mut_alts)?
+            return (result, i)
+        }
+        if t.kind == .And || t.kind == .Not || t.kind == .Str || t.kind == .Id || t.kind == .Dot || t.kind == .LParen {
+            has_in = false
+            continue
+        }
+        fail .Syntax { line: t.line, message: "Unexpected token in the grammar definition." }
+    }
+    (0, i)
+}
+
+priv fn parse_peg_rules(mut st: RState, toks: Vec<RTok>, fallback: u64) -> Vec<Rule> fails { scene.Error } {
+    let out: Vec<Rule> = []
+    let k = 0u64
+    while k < toks.len() {
+        let t = toks[k]
+        if t.kind != .Id { fail .Syntax { line: t.line, message: "Expected a rule name." } }
+        let (_, p1) = expect_tok(toks, k + 1, .Define, "<-", t.line)?
+        let (root, p2) = parse_peg_definition(mut st, toks, p1, fallback)?
+        let (_, p3) = expect_tok(toks, p2, .Semi, ";", fallback)?
+        out.push(Rule { name: t.text.clone(), root })
+        if out.len() > st.max_rules { fail .Limit { what: "rules", max: st.max_rules } }
+        k = p3
+    }
+    out
+}
+
+// Shared header and metadata ------------------------------------------------
+
+priv fn collapse_spaces(raw: str) -> str {
+    let out = ""
+    let space = false
+    let at: u64 = 0
+    let n = raw.len()
+    while at < n {
+        let d = std.text.decode_char(raw, at)
+        if d.len == 0 { break }
+        let c = d.c
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if space { at += d.len; continue }
+            space = true
+            if out.len() > 0 { std.text.push_scalar(mut out, 32) }
+        } else {
+            space = false
+            std.text.push_scalar(mut out, c)
+        }
+        at += d.len
+    }
+    out.trim().clone()
+}
+
+priv fn normalize_descr(raw: str) -> str {
+    let out = ""
+    for line in raw.split("\n") {
+        let clean = collapse_spaces(line.trim().clone())
+        if out.len() > 0 {
+            if clean.len() > 0 || !out.ends_with("\n") { out.push("\n") }
+        }
+        out.push(clean)
+    }
+    out
+}
+
+/// Removes a `%%` comment from a line, outside quotes.
+priv fn strip_comment(raw: str) -> str {
+    let n = raw.len()
+    let at: u64 = 0
+    while at < n {
+        let b = raw.byte(at)
+        if b == 34 || b == 39 {
+            let q = b
+            at += 1
+            while at < n && raw.byte(at) != q {
+                if raw.byte(at) == 92 && at + 1 < n { at += 2 } else { at += 1 }
+            }
+            if at < n { at += 1 }
+            continue
+        }
+        if b == 37 && at + 1 < n && raw.byte(at + 1) == 37 {
+            return raw[0..at].trim_end().clone()
+        }
+        at += 1
+    }
+    raw.clone()
+}
+
+priv fn meta_word(line: str, word: str) -> Option<str> {
+    if !line.starts_with(word) { return .None }
+    let len = word.len()
+    if len == line.len() { return .Some("") }
+    let b = line.byte(len)
+    if is_ws(b) { return .Some(line[len..line.len()].trim().clone()) }
+    if !is_id_byte(b) { return .Some(line[len..line.len()].trim().clone()) }
+    .None
+}
+
+priv fn notation_of(header: str) -> Option<str> {
+    if std.text.eq_ignore_ascii_case(header, "railroad-beta") { return .Some("railroad") }
+    if std.text.eq_ignore_ascii_case(header, "railroad-ebnf-beta") { return .Some("ebnf") }
+    if std.text.eq_ignore_ascii_case(header, "railroad-abnf-beta") { return .Some("abnf") }
+    if std.text.eq_ignore_ascii_case(header, "railroad-peg-beta") { return .Some("peg") }
+    .None
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let head = src.lines[0]
+    let notation = match notation_of(src.header) {
+        .Some(n) => n,
+        .None => fail .Syntax { line: head.at, message: "Expected a railroad grammar header." },
+    }
+    let rest_head = head.text[src.header.len()..head.text.len()].trim().clone()
+    if !rest_head.is_empty() { fail .Syntax { line: head.at, message: "Unexpected text after the railroad header." } }
+    let model = Model { notation: notation.clone(), title: src.title.clone() }
+    let i = 1u64
+    let mut_i = i
+    while mut_i < src.lines.len() {
+        let line = src.lines[mut_i]
+        let text = strip_comment(line.text)
+        if text.is_empty() { mut_i += 1; continue }
+        if meta_word(text, "title") is .Some(rest) {
+            let t = collapse_spaces(rest)
+            let t2 = if t.len() >= 2 && (t.byte(0) == 34 || t.byte(0) == 39) && t.byte(t.len() - 1) == t.byte(0) {
+                if notation == "abnf" { unquote_abnf(t) } else { unquote_rail(t) }
+            } else { t }
+            model.title = .Some(t2)
+            mut_i += 1
+            continue
+        }
+        if text.starts_with("accTitle") {
+            let rest = text[8..text.len()].trim_start().clone()
+            let colon = rest.find(":") catch { NotFound => std.u64.MAX }
+            if colon != std.u64.MAX {
+                model.acc_title = .Some(collapse_spaces(rest[colon + 1..rest.len()].trim().clone()))
+                mut_i += 1
+                continue
+            }
+        }
+        if text.starts_with("accDescr") {
+            let rest = text[8..text.len()].trim_start().clone()
+            if rest.starts_with(":") {
+                model.acc_descr = .Some(collapse_spaces(rest[1..rest.len()].trim().clone()))
+                mut_i += 1
+                continue
+            }
+            if rest.starts_with("{") {
+                let start_line = line.at
+                let body = rest[1..rest.len()].clone()
+                let close = body.find("}") catch { NotFound => std.u64.MAX }
+                if close != std.u64.MAX {
+                    model.acc_descr = .Some(normalize_descr(body[0..close].clone()))
+                    mut_i += 1
+                    continue
+                }
+                let parts: Vec<str> = []
+                if !body.trim().is_empty() { parts.push(body.clone()) }
+                let closed = false
+                mut_i += 1
+                while mut_i < src.lines.len() {
+                    let l = src.lines[mut_i]
+                    mut_i += 1
+                    let end = l.text.find("}") catch { NotFound => std.u64.MAX }
+                    if end != std.u64.MAX {
+                        let before = l.text[0..end].trim_end().clone()
+                        if !before.is_empty() || parts.is_empty() { parts.push(before) }
+                        closed = true
+                        break
+                    }
+                    parts.push(l.text.clone())
+                }
+                if !closed { fail .Syntax { line: start_line, message: "accDescr has no closing brace." } }
+                model.acc_descr = .Some(normalize_descr(std.text.join(parts, "\n")))
+                continue
+            }
+        }
+        break
+    }
+    // Everything from the first rule on is tokenized together, so rules can span lines.
+    let code = ""
+    let starts: Vec<u64> = []
+    let ats: Vec<u64> = []
+    let mut_j = mut_i
+    while mut_j < src.lines.len() {
+        let l = src.lines[mut_j]
+        starts.push(code.len())
+        ats.push(l.at)
+        code.push(l.text)
+        code.push("\n")
+        mut_j += 1
+    }
+    let fallback = if src.lines.len() > 0 { src.lines[src.lines.len() - 1].at } else { 1 }
+    let toks = tokenize(code, starts, ats, notation)?
+    let st = RState { nodes: [], max_nodes: options.max_nodes, max_rules: options.max_nodes }
+    if notation == "railroad" {
+        model.rules = parse_ir_rules(mut st, toks, fallback)?
+    } else if notation == "ebnf" {
+        model.rules = parse_ebnf_rules(mut st, toks, fallback)?
+    } else if notation == "abnf" {
+        model.rules = parse_abnf_rules(mut st, toks, fallback)?
+    } else {
+        model.rules = parse_peg_rules(mut st, toks, fallback)?
+    }
+    model.nodes = std.mem.take(mut st.nodes)
+    model
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+
+priv const LEAD: f64 = 12.0
+priv const HEAD_GAP: f64 = 6.0
+priv const RULE_GAP: f64 = 18.0
+priv const COUNT_SIZE: f64 = 12.0
+priv const ARROW: f64 = 7.0
+
+@derive(Copy)
+struct RMetrics {
+    size: f64,
+    padding: f64,
+    height: f64,
+    gap: f64,
+    sep: f64,
+    arc: f64,
+}
+
+@derive(Copy, Eq)
+enum BoxKind { Terminal, NonTerminal, Special, Sequence, Choice, Bypass, Loop, Folded }
+
+struct LBox {
+    kind: BoxKind,
+    width: f64,
+    up: f64,
+    down: f64,
+    kids: Vec<u64>,
+    text: str,
+    id: str,
+    reach: f64,
+}
+
+priv fn even(v: f64) -> f64 { std.f64.ceil(v / 2.0) * 2.0 }
+
+priv fn shown(text: str) -> str {
+    let s = scene.decode_entities(text)
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if d.len == 0 { break }
+        if d.c == 10 { out.push("\\n") }
+        else if d.c == 13 { out.push("\\r") }
+        else if d.c == 9 { out.push("\\t") }
+        else { std.text.push_scalar(mut out, d.c) }
+        at += d.len
+    }
+    out
+}
+
+priv fn all_spaces(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() { if text.byte(i) != 32 { return false } }
+    true
+}
+
+priv fn space_text(text: str) -> str {
+    let out = ""
+    for _ in 0..text.len() { out.push("␣") }
+    out
+}
+
+priv fn below(offset: f64, above: LBox, branch: LBox, met: RMetrics) -> f64 {
+    let a = offset + above.down + met.sep + branch.up
+    let b = 2.0 * met.arc
+    if a > b { a } else { b }
+}
+
+priv fn count_text(min_v: u64, max_v: u64, has_max: bool) -> str {
+    if !has_max && min_v <= 1 { return "" }
+    if has_max && min_v == max_v { return "${min_v}×" }
+    if !has_max { return "≥${min_v}×" }
+    if min_v == 0 { return "≤${max_v}×" }
+    "${min_v}–${max_v}×"
+}
+
+priv fn build_layout<M: scene.Measure>(model: Model, met: RMetrics, m: M, room: f64, tight: bool) -> (Vec<LBox>, Vec<u64>) {
+    let budgets: Vec<f64> = Vec.filled(model.nodes.len(), std.f64.INFINITY)
+    if tight {
+        let pending: Vec<(u64, f64)> = []
+        for rule in model.rules { pending.push((rule.root, room)) }
+        let pi = 0u64
+        while pi < pending.len() {
+            let (idx, w) = pending[pi]
+            pi += 1
+            if idx >= model.nodes.len() { continue }
+            budgets[idx] = w
+            let node = model.nodes[idx]
+            let around: f64 = match node.kind {
+                .Choice | .Optional => 4.0 * met.arc,
+                .Repetition => if node.min == 0 { 6.0 * met.arc } else { 2.0 * met.arc },
+                .Sequence => 6.0 * met.arc,
+                _ => 0.0,
+            }
+            let child_w = std.f64.max(40.0, w - around)
+            for kid in node.kids { pending.push((kid, child_w)) }
+        }
+    }
+    let layout: Vec<LBox> = []
+    let g2l: Vec<u64> = Vec.filled(model.nodes.len(), 0)
+    let half = met.height / 2.0
+    let f_term = scene.Font { size: met.size, mono: true }
+    let f_norm = scene.Font { size: met.size }
+    let f_spec = scene.Font { size: met.size, italic: true }
+    for idx in 0..model.nodes.len() {
+        let node = model.nodes[idx]
+        let room_i = budgets[idx]
+        let mapped: Vec<u64> = []
+        for kid in node.kids { mapped.push(g2l[kid]) }
+        if node.kind == .Terminal {
+            let display = shown(node.text)
+            let text = if all_spaces(display) { space_text(display) } else { display }
+            let w = met.height
+            let tw = even(m.width(text.clone(), f_term) + 2.0 * met.padding)
+            let width = if tw > w { tw } else { w }
+            let li = layout.len()
+            layout.push(LBox { kind: .Terminal, width, up: half, down: half, kids: [], text, id: "", reach: 0.0 })
+            g2l[idx] = li
+        } else if node.kind == .NonTerminal {
+            let text = shown(node.text)
+            let tw = even(m.width(text.clone(), f_norm) + 2.0 * met.padding)
+            let width = if tw > met.height { tw } else { met.height }
+            let li = layout.len()
+            layout.push(LBox { kind: .NonTerminal, width, up: half, down: half, kids: [], text, id: node.text.clone(), reach: 0.0 })
+            g2l[idx] = li
+        } else if node.kind == .Special {
+            let text = "? ${shown(node.text)} ?"
+            let tw = even(m.width(text.clone(), f_spec) + 2.0 * met.padding)
+            let width = if tw > met.height { tw } else { met.height }
+            let li = layout.len()
+            layout.push(LBox { kind: .Special, width, up: half, down: half, kids: [], text, id: "", reach: 0.0 })
+            g2l[idx] = li
+        } else if node.kind == .Sequence {
+            let n = mapped.len()
+            let mut_w = std.f64.max(0.0, n.to_f64() - 1.0) * met.gap
+            let mut_up = 0.0
+            let mut_down = 0.0
+            for k in mapped {
+                let kbw = layout[k].width
+                let kbup = layout[k].up
+                let kbdn = layout[k].down
+                mut_w += kbw
+                if kbup > mut_up { mut_up = kbup }
+                if kbdn > mut_down { mut_down = kbdn }
+            }
+            if mut_w <= room_i || n < 2 {
+                let li = layout.len()
+                layout.push(LBox { kind: .Sequence, width: mut_w, up: mut_up, down: mut_down, kids: mapped.clone(), text: "", id: "", reach: 0.0 })
+                g2l[idx] = li
+            } else {
+                let rows: Vec<u64> = []
+                let row_kids: Vec<u64> = []
+                let row_w = 0.0
+                let row_up = 0.0
+                let row_down = 0.0
+                let row_has = false
+                let limit = std.f64.max(40.0, room_i - 6.0 * met.arc)
+                for k in mapped {
+                    let kbw = layout[k].width
+                    let kbup = layout[k].up
+                    let kbdn = layout[k].down
+                    if row_has && row_w + met.gap + kbw > limit {
+                        let rli = layout.len()
+                        layout.push(LBox { kind: .Sequence, width: row_w, up: row_up, down: row_down, kids: row_kids.clone(), text: "", id: "", reach: 0.0 })
+                        rows.push(rli)
+                        row_kids.clear()
+                        row_w = 0.0; row_up = 0.0; row_down = 0.0; row_has = false
+                    }
+                    row_w += (if row_has { met.gap } else { 0.0 }) + kbw
+                    if kbup > row_up { row_up = kbup }
+                    if kbdn > row_down { row_down = kbdn }
+                    row_kids.push(k)
+                    row_has = true
+                }
+                if row_has {
+                    let rli = layout.len()
+                    layout.push(LBox { kind: .Sequence, width: row_w, up: row_up, down: row_down, kids: row_kids.clone(), text: "", id: "", reach: 0.0 })
+                    rows.push(rli)
+                }
+                if rows.len() < 2 {
+                    let li = layout.len()
+                    layout.push(LBox { kind: .Sequence, width: mut_w, up: mut_up, down: mut_down, kids: mapped.clone(), text: "", id: "", reach: 0.0 })
+                    g2l[idx] = li
+                } else {
+                    let mut_fw = 0.0
+                    let mut_offset = 0.0
+                    for i in 0..rows.len() {
+                        let rbw = layout[rows[i]].width
+                        let rbup = layout[rows[i]].up
+                        if rbw > mut_fw { mut_fw = rbw }
+                        if i > 0 {
+                            let prev_dn = layout[rows[i - 1]].down
+                            let reach_v = if met.sep > 2.0 * met.arc { met.sep } else { 2.0 * met.arc }
+                            mut_offset += prev_dn + reach_v + rbup
+                        }
+                    }
+                    let first_up = layout[rows[0]].up
+                    let last_dn = layout[rows[rows.len() - 1]].down
+                    let li = layout.len()
+                    layout.push(LBox { kind: .Folded, width: mut_fw + 6.0 * met.arc, up: first_up, down: mut_offset + last_dn, kids: rows.clone(), text: "", id: "", reach: 0.0 })
+                    g2l[idx] = li
+                }
+            }
+        } else if node.kind == .Choice {
+            let n = mapped.len()
+            let mut_inner = 0.0
+            let mut_offset = 0.0
+            for i in 0..n {
+                let kbw = layout[mapped[i]].width
+                if kbw > mut_inner { mut_inner = kbw }
+                if i > 0 {
+                    let prev = layout[mapped[i - 1]].clone()
+                    let kb = layout[mapped[i]].clone()
+                    mut_offset = below(mut_offset, prev, kb, met)
+                }
+            }
+            let up = if n > 0 { layout[mapped[0]].up } else { 0.0 }
+            let down = if n > 0 { mut_offset + layout[mapped[n - 1]].down } else { 0.0 }
+            let li = layout.len()
+            layout.push(LBox { kind: .Choice, width: mut_inner + 4.0 * met.arc, up, down, kids: mapped.clone(), text: "", id: "", reach: 0.0 })
+            g2l[idx] = li
+        } else if node.kind == .Optional {
+            let kid_w = layout[mapped[0]].width
+            let kid_up = layout[mapped[0]].up
+            let kid_dn = layout[mapped[0]].down
+            let r1 = kid_up + met.sep
+            let r2 = 2.0 * met.arc
+            let reach = if r1 > r2 { r1 } else { r2 }
+            let li = layout.len()
+            layout.push(LBox { kind: .Bypass, width: kid_w + 4.0 * met.arc, up: reach, down: kid_dn, kids: mapped.clone(), text: "", id: "", reach })
+            g2l[idx] = li
+        } else {
+            // Repetition
+            if node.min == 1 && node.has_max && node.max == 1 {
+                g2l[idx] = mapped[0]
+            } else {
+                let kid_w = layout[mapped[0]].width
+                let kid_up = layout[mapped[0]].up
+                let kid_dn = layout[mapped[0]].down
+                let text = count_text(node.min, node.max, node.has_max)
+                let r1 = kid_dn + met.sep
+                let r2 = 2.0 * met.arc
+                let reach = if r1 > r2 { r1 } else { r2 }
+                let label_w = if text.is_empty() { 0.0 } else { even(m.width(text.clone(), scene.Font { size: COUNT_SIZE })) }
+                let loop_w0 = if kid_w > label_w { kid_w } else { label_w }
+                let loop_w = loop_w0 + 2.0 * met.arc
+                let extra = if text.is_empty() { ARROW / 2.0 + 1.0 } else { COUNT_SIZE + 6.0 }
+                let loop_down = reach + extra
+                let loop_idx = layout.len()
+                layout.push(LBox { kind: .Loop, width: loop_w, up: kid_up, down: loop_down, kids: mapped.clone(), text: text.clone(), id: "", reach })
+                if node.min == 0 {
+                    let loop_up = layout[loop_idx].up
+                    let loop_dn = layout[loop_idx].down
+                    let b1 = loop_up + met.sep
+                    let b2 = 2.0 * met.arc
+                    let br = if b1 > b2 { b1 } else { b2 }
+                    let bi = layout.len()
+                    layout.push(LBox { kind: .Bypass, width: loop_w + 4.0 * met.arc, up: br, down: loop_dn, kids: [loop_idx], text: "", id: "", reach: br })
+                    g2l[idx] = bi
+                } else {
+                    g2l[idx] = loop_idx
+                }
+            }
+        }
+    }
+    (layout, g2l)
+}
+
+struct Track {
+    paths: Vec<Vec<scene.Seg>>,
+    cx: f64,
+    cy: f64,
+}
+
+priv fn t_move(mut t: Track, x: f64, y: f64) {
+    let path: Vec<scene.Seg> = []
+    path.push(.Move { x, y })
+    t.paths.push(path)
+    t.cx = x
+    t.cy = y
+}
+
+priv fn t_line(mut t: Track, x: f64, y: f64) {
+    if t.paths.len() == 0 { t_move(mut t, t.cx, t.cy) }
+    let idx = t.paths.len() - 1
+    t.paths[idx].push(.Line { x, y })
+    t.cx = x
+    t.cy = y
+}
+
+priv fn t_h(mut t: Track, x: f64) { t_line(mut t, x, t.cy) }
+priv fn t_v(mut t: Track, y: f64) { t_line(mut t, t.cx, y) }
+
+priv fn t_arc(mut t: Track, dx: f64, dy: f64, sweep: bool, rad: f64) {
+    if t.paths.len() == 0 { t_move(mut t, t.cx, t.cy) }
+    let nx = t.cx + dx
+    let ny = t.cy + dy
+    let idx = t.paths.len() - 1
+    t.paths[idx].push(.Arc { rx: rad, ry: rad, large: false, sweep, x: nx, y: ny })
+    t.cx = nx
+    t.cy = ny
+}
+
+priv fn t_sub_line(mut t: Track, x1: f64, y: f64, x2: f64) {
+    if x2 > x1 {
+        t_move(mut t, x1, y)
+        t_line(mut t, x2, y)
+    }
+}
+
+priv fn tri_segs(points: Vec<(f64, f64)>) -> Vec<scene.Seg> {
+    let segs: Vec<scene.Seg> = []
+    if points.len() == 0 { return segs }
+    segs.push(.Move { x: points[0].0, y: points[0].1 })
+    for i in 1..points.len() { segs.push(.Line { x: points[i].0, y: points[i].1 }) }
+    segs.push(.Close)
+    segs
+}
+
+priv fn append_items(mut dst: scene.Scene, src: scene.Scene) {
+    for item in src.items { dst.items.push(item.clone()) }
+}
+
+priv fn draw_impl<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M, tight: bool) -> scene.Scene {
+    let base = options.font_size
+    let cfg_font = match src.number("railroad.fontSize") { .Some(v) => if v >= 0.0 { std.f64.min(v, 200.0) } else { 0.0 }, .None => 0.0 }
+    let size = if cfg_font > 0.0 { cfg_font } else { std.f64.round(base * 0.875) }
+    let head_size = if cfg_font > 0.0 { cfg_font } else { base }
+    let padding_opt = match src.number("railroad.padding") { .Some(v) => if v >= 0.0 { std.f64.min(v, 200.0) } else { -1.0 }, .None => -1.0 }
+    let padding = if padding_opt < 0.0 { 12.0 } else { padding_opt }
+    let line_height = std.f64.round(size * 1.5)
+    let gap_opt = match src.number("railroad.horizontalSeparation") { .Some(v) => if v >= 0.0 { std.f64.min(v, 500.0) } else { 16.0 }, .None => 16.0 }
+    let gap = if tight { std.f64.min(gap_opt, 12.0) } else { gap_opt }
+    let sep = match src.number("railroad.verticalSeparation") { .Some(v) => if v >= 0.0 { std.f64.min(v, 500.0) } else { 10.0 }, .None => 10.0 }
+    let arc_opt = match src.number("railroad.arcRadius") { .Some(v) => if v >= 0.0 { std.f64.min(v, 200.0) } else { 10.0 }, .None => 10.0 }
+    let arc = if tight { std.f64.min(arc_opt, 6.0) } else { arc_opt }
+    let hide_markers = src.flag("railroad.showMarkers") == .Some(false)
+    let radius = if hide_markers { 0.0 } else {
+        match src.number("railroad.markerRadius") { .Some(v) => if v >= 0.0 { std.f64.min(v, 50.0) } else { 4.0 }, .None => 4.0 }
+    }
+    let stroke_width = match src.number("railroad.strokeWidth") { .Some(v) => if v >= 0.0 { std.f64.min(v, 20.0) } else { 0.0 }, .None => 0.0 }
+    let stroke_w = if stroke_width > 0.0 { stroke_width } else { 1.0 }
+    let height = even(line_height + (if padding_opt < 0.0 { 9.0 } else { 2.0 * padding }))
+    let met = RMetrics { size, padding, height, gap, sep, arc }
+    let box_top = height / 2.0
+    let text_shift = size * 0.35
+    let pad = options.padding
+
+    let title_max = if tight {
+        match options.max_width {
+            .Some(w) => if std.f64.is_finite(w) && w > 0.0 { std.f64.max(80.0, w - 2.0 * pad) } else { 4000.0 },
+            .None => 4000.0,
+        }
+    } else { 4000.0 }
+    let title_text = match model.title { .Some(t) => t.clone(), .None => "" }
+    let title = if title_text.is_empty() { scene.Label {} } else {
+        scene.layout(title_text, scene.Font { size: base, bold: true }, .Some(std.f64.max(1.0, title_max)), false, m)
+    }
+    let title_h = if title.height > 0.0 { title.height + 16.0 } else { 0.0 }
+    let head_height = std.f64.round(head_size * 1.5)
+
+    let room = if tight {
+        let mw = match options.max_width { .Some(w) => if w > 0.0 && std.f64.is_finite(w) { w } else { 320.0 }, .None => 320.0 }
+        std.f64.max(80.0, mw - 2.0 * pad - 4.0 * radius - 2.0 * LEAD - 1.0)
+    } else { std.f64.INFINITY }
+    let built = build_layout(model.clone(), met, m, room, tight)
+    let layout = built.0
+    let g2l = built.1
+
+    let name: Option<str> = if model.acc_title is .Some(t) { .Some(scene.decode_entities(t)) } else if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let s = scene.Scene { kind: "railroad", width: 1.0, height: 1.0, title: name, descr }
+    let mut_w = title.width
+    let mut_top = pad + title_h
+    let mut_bottom = pad + title.height
+    let f_term = scene.Font { size, mono: true }
+    let f_norm = scene.Font { size }
+    let f_spec = scene.Font { size, italic: true }
+
+    for rule in model.rules {
+        let root_idx = g2l[rule.root]
+        let root_l = layout[root_idx]
+        let name_txt = shown(rule.name)
+        let name_w = m.width(name_txt.clone(), scene.Font { size: head_size, bold: true })
+        let baseline = mut_top + head_height + HEAD_GAP + root_l.up
+        let start_x = pad + 2.0 * radius
+        let left = start_x + LEAD
+        let end_x = left + root_l.width + LEAD
+        let rule_top = mut_top
+        let rule_bottom = baseline + root_l.down
+
+        let tr = Track { paths: [], cx: 0.0, cy: 0.0 }
+        let arrows: Vec<scene.Seg> = []
+        let node_s = scene.Scene { kind: "railroad", width: 1.0, height: 1.0 }
+        t_sub_line(mut tr, start_x, baseline, left)
+        t_sub_line(mut tr, left + root_l.width, baseline, end_x)
+
+        let stack: Vec<(u64, f64, f64)> = []
+        stack.push((root_idx, left, baseline))
+        while stack.len() > 0 {
+            let item: (u64, f64, f64) = stack.pop() catch { NotFound => (0u64, 0.0, 0.0) }
+            let bi = item.0
+            let x = item.1
+            let y = item.2
+            let kind = layout[bi].kind
+            let bw = layout[bi].width
+            let right = x + bw
+            if kind == .Sequence || kind == .Choice || kind == .Bypass || kind == .Loop || kind == .Folded {
+                let kids = layout[bi].kids.clone()
+                if kind == .Sequence {
+                    let mut_kx = right
+                    let mut_i = kids.len()
+                    while mut_i > 0 {
+                        mut_i -= 1
+                        let kid = layout[kids[mut_i]]
+                        mut_kx -= kid.width
+                        stack.push((kids[mut_i], mut_kx, y))
+                        if mut_i > 0 {
+                            t_sub_line(mut tr, mut_kx - met.gap, y, mut_kx)
+                            mut_kx -= met.gap
+                        }
+                    }
+                } else if kind == .Folded {
+                    let start = x + 2.0 * met.arc
+                    t_sub_line(mut tr, x, y, start)
+                    let mut_offset = 0.0
+                    for i in 0..kids.len() {
+                        let kid = layout[kids[i]]
+                        let ky = y + mut_offset
+                        if i + 1 < kids.len() {
+                            let next = layout[kids[i + 1]]
+                            let reach_v = if met.sep > 2.0 * met.arc { met.sep } else { 2.0 * met.arc }
+                            let next_off = mut_offset + kid.down + reach_v + next.up
+                            let mid = y + mut_offset + kid.down + reach_v / 2.0
+                            t_move(mut tr, start + kid.width, ky)
+                            t_h(mut tr, x + bw - 2.0 * met.arc)
+                            t_v(mut tr, mid)
+                            t_h(mut tr, x + met.arc)
+                            t_v(mut tr, y + next_off)
+                            t_h(mut tr, start)
+                            let yn = y + next_off
+                            let pts: Vec<(f64, f64)> = []
+                            pts.push((start - ARROW, yn - ARROW / 2.0))
+                            pts.push((start, yn))
+                            pts.push((start - ARROW, yn + ARROW / 2.0))
+                            for seg in tri_segs(pts) { arrows.push(seg) }
+                            mut_offset = next_off
+                        } else {
+                            t_move(mut tr, start + kid.width, ky)
+                            t_h(mut tr, x + bw - met.arc)
+                            t_v(mut tr, y)
+                            t_h(mut tr, x + bw)
+                        }
+                        stack.push((kids[i], start, ky))
+                    }
+                } else if kind == .Choice {
+                    let inner = bw - 4.0 * met.arc
+                    let rail_in = x + met.arc
+                    let rail_out = right - met.arc
+                    let mut_offset = 0.0
+                    for i in 0..kids.len() {
+                        let kid = layout[kids[i]]
+                        if i > 0 {
+                            let prev = layout[kids[i - 1]]
+                            mut_offset = below(mut_offset, prev, kid, met)
+                        }
+                        let ky = y + mut_offset
+                        let kx = x + 2.0 * met.arc + (inner - kid.width) / 2.0
+                        let last = i + 1 == kids.len()
+                        if i == 0 {
+                            t_sub_line(mut tr, x, y, kx)
+                            t_sub_line(mut tr, kx + kid.width, y, right)
+                        } else {
+                            if last {
+                                t_move(mut tr, x, y)
+                                t_arc(mut tr, met.arc, met.arc, true, met.arc)
+                                t_v(mut tr, ky - met.arc)
+                            } else {
+                                t_move(mut tr, rail_in, ky - met.arc)
+                            }
+                            t_arc(mut tr, met.arc, met.arc, false, met.arc)
+                            if kx > rail_in + met.arc { t_h(mut tr, kx) }
+                            t_move(mut tr, kx + kid.width, ky)
+                            if kx > rail_in + met.arc { t_h(mut tr, rail_out - met.arc) }
+                            t_arc(mut tr, met.arc, -met.arc, false, met.arc)
+                            if last {
+                                t_v(mut tr, y + met.arc)
+                                t_arc(mut tr, met.arc, -met.arc, true, met.arc)
+                            }
+                        }
+                        stack.push((kids[i], kx, ky))
+                    }
+                } else if kind == .Bypass {
+                    let kid_idx = kids[0]
+                    let kid = layout[kid_idx]
+                    let kx = x + 2.0 * met.arc
+                    t_sub_line(mut tr, x, y, kx)
+                    t_sub_line(mut tr, kx + kid.width, y, right)
+                    let reach = layout[bi].reach
+                    t_move(mut tr, x, y)
+                    t_arc(mut tr, met.arc, -met.arc, false, met.arc)
+                    t_v(mut tr, y - reach + met.arc)
+                    t_arc(mut tr, met.arc, -met.arc, true, met.arc)
+                    t_h(mut tr, right - 2.0 * met.arc)
+                    t_arc(mut tr, met.arc, met.arc, true, met.arc)
+                    t_v(mut tr, y - met.arc)
+                    t_arc(mut tr, met.arc, met.arc, false, met.arc)
+                    stack.push((kid_idx, kx, y))
+                } else {
+                    // Loop
+                    let kid_idx = kids[0]
+                    let kid = layout[kid_idx]
+                    let kx = x + (bw - kid.width) / 2.0
+                    let reach = layout[bi].reach
+                    let loop_y = y + reach
+                    let middle = x + bw / 2.0
+                    t_sub_line(mut tr, x, y, kx)
+                    t_sub_line(mut tr, kx + kid.width, y, right)
+                    t_move(mut tr, x + met.arc, y)
+                    t_arc(mut tr, -met.arc, met.arc, false, met.arc)
+                    t_v(mut tr, loop_y - met.arc)
+                    t_arc(mut tr, met.arc, met.arc, false, met.arc)
+                    t_h(mut tr, right - met.arc)
+                    t_arc(mut tr, met.arc, -met.arc, false, met.arc)
+                    t_v(mut tr, y + met.arc)
+                    t_arc(mut tr, -met.arc, -met.arc, false, met.arc)
+                    let pts: Vec<(f64, f64)> = []
+                    pts.push((middle - ARROW / 2.0, loop_y))
+                    pts.push((middle + ARROW / 2.0, loop_y - ARROW / 2.0))
+                    pts.push((middle + ARROW / 2.0, loop_y + ARROW / 2.0))
+                    for seg in tri_segs(pts) { arrows.push(seg) }
+                    let count = layout[bi].text.clone()
+                    if !count.is_empty() {
+                        let cf = scene.Font { size: COUNT_SIZE }
+                        node_s.text(scene.Text {
+                            text: count.clone(), x: middle, y: loop_y + COUNT_SIZE + 3.0,
+                            width: m.width(count.clone(), cf), font: cf, anchor: .Middle, paint: .Muted,
+                        })
+                    }
+                    stack.push((kid_idx, kx, y))
+                }
+            } else {
+                // Leaf box.
+                let text = layout[bi].text.clone()
+                let raw_id = layout[bi].id.clone()
+                let id = if raw_id.is_empty() { "leaf-${bi}" } else { raw_id }
+                let rect = scene.Rect { x, y: y - box_top, w: bw, h: height }
+                let mut_class = if kind == .Terminal { "node terminal" }
+                    else if kind == .NonTerminal { "node nonterminal" }
+                    else { "node special" }
+                node_s.open(scene.Group { role: .Node, class: mut_class.clone(), id: id.clone(), bounds: .Some(rect) })
+                if kind == .Terminal {
+                    node_s.shape(scene.Shape { geom: .Box { rect, radius: box_top }, fill: .Surface, stroke: .Border, width: stroke_w })
+                } else if kind == .NonTerminal {
+                    node_s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill: .Background, stroke: .Border, width: stroke_w })
+                } else {
+                    node_s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill: .Background, stroke: .Border, width: stroke_w, dash: .Dashed })
+                }
+                let font = if kind == .Terminal { f_term } else if kind == .NonTerminal { f_norm } else { f_spec }
+                node_s.text(scene.Text {
+                    text: text.clone(), x: x + bw / 2.0, y: y + text_shift,
+                    width: m.width(text.clone(), font), font, anchor: .Middle, paint: .Ink,
+                })
+                node_s.close()
+            }
+        }
+
+        // Compose the rule group.
+        let rightmost = std.f64.max(end_x + 2.0 * radius, pad + name_w)
+        let rule_w = rightmost - pad
+        let rule_h = rule_bottom - rule_top
+        s.open(scene.Group { role: .Cluster, class: "rule", id: rule.name.clone(), bounds: .Some(scene.Rect { x: pad, y: rule_top, w: rule_w, h: rule_h }) })
+        let nf = scene.Font { size: head_size, bold: true }
+        s.text(scene.Text {
+            text: name_txt.clone(), x: pad, y: rule_top + head_height / 2.0 + head_size * 0.35,
+            width: name_w, font: nf, anchor: .Start, paint: .Ink,
+        })
+        s.open(scene.Group { role: .Edge, class: "edge track", id: rule.name.clone() })
+        for path in tr.paths {
+            if path.len() >= 2 {
+                s.shape(scene.Shape { geom: .Path { segs: path.clone() }, stroke: .Line, width: stroke_w })
+            }
+        }
+        if !arrows.is_empty() {
+            s.shape(scene.Shape { geom: .Path { segs: arrows.clone() }, fill: .Line })
+        }
+        s.close()
+        if radius > 0.0 {
+            node_s.shape(scene.Shape { geom: .Ellipse { cx: pad + radius, cy: baseline, rx: radius, ry: radius }, fill: .Line })
+            node_s.shape(scene.Shape { geom: .Ellipse { cx: end_x + radius, cy: baseline, rx: radius, ry: radius }, fill: .Line })
+        }
+        for item in node_s.items { s.items.push(item.clone()) }
+        s.close()
+
+        mut_w = std.f64.max(mut_w, std.f64.max(end_x + 2.0 * radius - pad, name_w))
+        mut_bottom = rule_bottom
+        mut_top = mut_bottom + met.sep + RULE_GAP
+    }
+
+    let total_w = std.f64.ceil(mut_w + 2.0 * pad)
+    let total_h = std.f64.ceil(mut_bottom + pad)
+    s.width = total_w
+    s.height = total_h
+    if title.height > 0.0 {
+        s.open(scene.Group { class: "title" })
+        scene.put(mut s, title, total_w / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+        s.close()
+    }
+    s
+}
+
+pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let loose = draw_impl(model.clone(), src.clone(), options, m, false)
+    let .Some(avail) = options.max_width else { return loose }
+    if !(avail > 0.0) || !std.f64.is_finite(avail) || loose.width <= avail { return loose }
+    let tight = draw_impl(model, src, options, m, true)
+    if tight.width < loose.width { tight } else { loose }
+}

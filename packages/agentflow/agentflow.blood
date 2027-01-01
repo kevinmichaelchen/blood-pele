@@ -1,0 +1,1325 @@
+/// Agentflow diagrams: model and parser.
+namespace agentflow
+
+@derive(Copy, Eq, Show)
+pub enum AShape { Rounded, Subproc, LeanR, Diamond, LinDoc, Hexagon }
+
+pub struct ANode {
+    pub id: str,
+    pub label: str,
+    pub markdown: bool = false,
+    pub shape: AShape = .Rounded,
+    pub kind: u32 = 1,
+    pub classes: Vec<str> = [],
+    pub styles: Vec<str> = [],
+    pub is_connector: bool = false,
+    pub link: Option<str> = .None,
+    pub tooltip: Option<str> = .None,
+}
+
+pub struct AFlow {
+    pub id: str,
+    pub title: str = "",
+    pub markdown: bool = false,
+    pub dir: Option<str> = .None,
+    pub classes: Vec<str> = [],
+    pub styles: Vec<str> = [],
+    pub collapsed: bool = false,
+    pub nodes: Vec<str> = [],
+}
+
+pub struct AEdge {
+    pub id: str,
+    pub explicit_id: bool = false,
+    pub from_id: str,
+    pub to_id: str,
+    pub label: str = "",
+    pub markdown: bool = false,
+    pub arrow: u32 = 1, // 0 none, 1 point, 2 cross
+    pub dotted: bool = false,
+    pub minlen: u32 = 1,
+    pub classes: Vec<str> = [],
+    pub styles: Vec<str> = [],
+    pub curve: Option<str> = .None,
+}
+
+pub struct Model {
+    pub title: Option<str> = .None,
+    pub acc_title: Option<str> = .None,
+    pub acc_descr: Option<str> = .None,
+    pub direction: str = "TB",
+    pub nodes: Vec<ANode> = [],
+    pub flows: Vec<AFlow> = [],
+    pub edges: Vec<AEdge> = [],
+    pub class_defs: Map<str, Vec<str>>,
+    pub links: Map<str, str>,
+}
+
+struct Frame {
+    is_global: bool,
+    id: str,
+    title: str,
+    markdown: bool,
+    dir: Option<str>,
+    classes: Vec<str>,
+    styles: Vec<str>,
+    collapsed: bool,
+    nodes: Vec<str>,
+    line: u64,
+}
+
+struct DraftClass { ids: Vec<str>, cls: str }
+
+struct LinkStyleDraft {
+    positions: Vec<str>,
+    interpolate: Option<str>,
+    styles: Vec<str>,
+    line: u64,
+}
+
+struct Builder {
+    model: Model,
+    node_at: Map<str, u64>,
+    flow_at: Map<str, u64>,
+    edge_at: Map<str, u64>,
+    frames: Vec<Frame>,
+    global_ids: Map<str, bool>,
+    class_assigns: Vec<DraftClass>,
+    link_styles: Vec<LinkStyleDraft>,
+    click_links: Map<str, str>,
+    click_tooltips: Map<str, str>,
+    pending_edges: Vec<u64>,
+    pair_count: Map<str, u64>,
+}
+
+priv fn fail_at(line: u64, msg: str) -> scene.Error {
+    .Syntax { line, message: msg.clone() }
+}
+
+priv fn is_ws(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+priv fn is_id_byte(b: u8) -> bool {
+    is_word_byte(b) || b == 45 || b == 46
+}
+
+priv fn starts_word_at(text: str, at: u64, word: str) -> bool {
+    if !scene.matches_at(text, at, word) { return false }
+    let after = at + word.len()
+    if after >= text.len() { return true }
+    !is_id_byte(text.byte(after))
+}
+
+priv fn kw(text: str, word: str) -> Option<str> {
+    if !starts_word_at(text, 0, word) { return .None }
+    .Some(text[word.len()..text.len()].trim().clone())
+}
+
+struct Cur { text: str, at: u64, line: u64 }
+
+priv fn skip(mut p: Cur) {
+    while p.at < p.text.len() && is_ws(p.text.byte(p.at)) { p.at += 1 }
+}
+
+priv fn at_end(p: Cur) -> bool { p.at >= p.text.len() }
+
+priv fn peek(p: Cur) -> u8 {
+    if p.at < p.text.len() { p.text.byte(p.at) } else { 0 }
+}
+
+priv fn starts(p: Cur, lit: str) -> bool {
+    scene.matches_at(p.text, p.at, lit)
+}
+
+priv fn read_id(mut p: Cur) -> str {
+    let start = p.at
+    while p.at < p.text.len() {
+        let b = p.text.byte(p.at)
+        if !is_id_byte(b) { break }
+        if b == 45 && p.at + 1 < p.text.len() {
+            let n = p.text.byte(p.at + 1)
+            if n == 45 || n == 46 || n == 62 { break }
+        }
+        p.at += 1
+    }
+    p.text[start..p.at].clone()
+}
+
+priv fn read_word(mut p: Cur) -> str {
+    let start = p.at
+    while p.at < p.text.len() && is_word_byte(p.text.byte(p.at)) { p.at += 1 }
+    p.text[start..p.at].clone()
+}
+
+priv fn read_quoted(mut p: Cur) -> (str, bool) fails { scene.Error } {
+    let q = p.text.byte(p.at)
+    p.at += 1
+    let out = ""
+    let n = p.text.len()
+    while p.at < n {
+        let b = p.text.byte(p.at)
+        if b == 92 && p.at + 1 < n {
+            let e = p.text.byte(p.at + 1)
+            if e == 110 { out.push("\n"); p.at += 2; continue }
+            if e == 116 { out.push("\t"); p.at += 2; continue }
+            if e == 34 { out.push("\""); p.at += 2; continue }
+            if e == 39 { out.push("'"); p.at += 2; continue }
+            if e == 92 { out.push("\\"); p.at += 2; continue }
+            out.push("\\")
+            p.at += 1
+            continue
+        }
+        if b == q { p.at += 1; return (out, false) }
+        let start = p.at
+        p.at += 1
+        while p.at < n && p.text.byte(p.at) != q && p.text.byte(p.at) != 92 { p.at += 1 }
+        out.push(p.text[start..p.at].clone())
+    }
+    fail fail_at(p.line, "A quoted string has no closing quote.")
+}
+
+/// Reads a balanced `{...}` starting at `from`, returning its inside and the byte after `}`.
+priv fn read_braces(text: str, from: u64, line: u64) -> (str, u64) fails { scene.Error } {
+    let n = text.len()
+    let mut_at = from
+    let mut_depth: u64 = 0
+    let mut_quote: u8 = 0
+    while mut_at < n {
+        let b = text.byte(mut_at)
+        if mut_quote != 0 {
+            if b == 92 && mut_at + 1 < n { mut_at += 2; continue }
+            if b == mut_quote { mut_quote = 0 }
+            mut_at += 1
+            continue
+        }
+        if b == 34 || b == 39 { mut_quote = b; mut_at += 1; continue }
+        if b == 123 { mut_depth += 1 }
+        else if b == 125 {
+            if mut_depth == 0 { fail fail_at(line, "Metadata has no opening brace.") }
+            mut_depth -= 1
+            if mut_depth == 0 { return (text[from + 1..mut_at].clone(), mut_at + 1) }
+        }
+        mut_at += 1
+    }
+    fail fail_at(line, "Metadata has no closing brace.")
+}
+
+/// Reads a quoted or plain value up to one of the stop bytes.
+priv fn read_meta_value(mut p: Cur) -> str fails { scene.Error } {
+    skip(mut p)
+    if at_end(p) { return "" }
+    let b = peek(p)
+    if b == 34 || b == 39 {
+        let pair = read_quoted(mut p)?
+        return pair.0
+    }
+    if b == 91 || b == 123 {
+        // Keep a flow collection as its source text; the agentflow renderer does not need its parts.
+        let opener = b
+        let closer: u8 = if b == 91 { 93 } else { 125 }
+        let start = p.at
+        let mut_depth: u64 = 0
+        let mut_quote: u8 = 0
+        while p.at < p.text.len() {
+            let x = p.text.byte(p.at)
+            if mut_quote != 0 {
+                if x == 92 && p.at + 1 < p.text.len() { p.at += 2; continue }
+                if x == mut_quote { mut_quote = 0 }
+                p.at += 1; continue
+            }
+            if x == 34 || x == 39 { mut_quote = x; p.at += 1; continue }
+            if x == opener { mut_depth += 1 }
+            else if x == closer {
+                if mut_depth == 0 { break }
+                mut_depth -= 1
+                if mut_depth == 0 { p.at += 1; break }
+            }
+            p.at += 1
+        }
+        return p.text[start..p.at].trim().clone()
+    }
+    let start = p.at
+    while p.at < p.text.len() {
+        let x = p.text.byte(p.at)
+        if x == 44 || x == 10 || x == 13 || x == 125 { break }
+        p.at += 1
+    }
+    p.text[start..p.at].trim().clone()
+}
+
+priv fn read_meta(mut p: Cur) -> Vec<(str, str)> fails { scene.Error } {
+    // p.at points at `@`.
+    if !starts(p, "@{") { fail fail_at(p.line, "Expected metadata.") }
+    let (inner, after) = read_braces(p.text, p.at + 1, p.line)?
+    p.at = after
+    let out: Vec<(str, str)> = []
+    let mp = Cur { text: inner, at: 0, line: p.line }
+    while true {
+        skip(mut mp)
+        if at_end(mp) { break }
+        if peek(mp) == 44 { mp.at += 1; continue }
+        let key_start = mp.at
+        while mp.at < mp.text.len() {
+            let x = mp.text.byte(mp.at)
+            if is_ws(x) || x == 58 || x == 44 || x == 125 { break }
+            mp.at += 1
+        }
+        let key = mp.text[key_start..mp.at].trim().clone()
+        skip(mut mp)
+        if peek(mp) != 58 {
+            // Skip a malformed piece up to the next separator, on a character boundary.
+            while mp.at < mp.text.len() {
+                let x = mp.text.byte(mp.at)
+                if is_ws(x) || x == 44 || x == 58 || x == 125 { break }
+                mp.at += 1
+            }
+            if at_end(mp) { break }
+            if peek(mp) != 58 { mp.at += 1 }
+            continue
+        }
+        mp.at += 1
+        let value = read_meta_value(mut mp)?
+        if !key.is_empty() { out.push((key, value)) }
+        skip(mut mp)
+        if peek(mp) == 44 { mp.at += 1 }
+    }
+    out
+}
+
+priv fn meta_get(props: Vec<(str, str)>, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    for pr in props {
+        if pr.0 == key { out = .Some(pr.1.clone()) }
+    }
+    out
+}
+
+// ---- shapes and node metadata ----
+
+priv fn map_shape_name(raw: str, line: u64) -> AShape fails { scene.Error } {
+    let t = raw.trim().clone()
+    if t.is_empty() { return .Rounded }
+    let low = std.text.ascii_lower_str(t)
+    // Shape names in metadata must be lowercase and have no underscore.
+    if t != low || t.contains("_") {
+        fail fail_at(line, "No such shape: ${t}. Shape names should be lowercase and have no underscore.")
+    }
+    if low == "task" || low == "round" || low == "rect" || low == "squarerect" || low == "roundedrect" || low == "rounded" || low == "rectangle" || low == "square" {
+        return .Rounded
+    }
+    if low == "tool" || low == "subroutine" || low == "subprocess" || low == "subproc" || low == "framed-rectangle" || low == "subproc" {
+        return .Subproc
+    }
+    if low == "input" || low == "lean-right" || low == "lean_right" || low == "in-out" {
+        return .LeanR
+    }
+    if low == "decision" || low == "diamond" || low == "diam" || low == "rhombus" || low == "question" {
+        return .Diamond
+    }
+    if low == "refdoc" || low == "lin-doc" || low == "lined-document" {
+        return .LinDoc
+    }
+    if low == "action" || low == "hexagon" || low == "hex" || low == "prepare" {
+        return .Hexagon
+    }
+    // Shapes removed from agentflow fall back to the default rounded box.
+    .Rounded
+}
+
+priv fn kind_slot(shape: AShape, is_connector: bool) -> u32 {
+    if is_connector { return 5 }
+    match shape {
+        .Subproc => 0, // tool
+        .Diamond => 2, // decision
+        .LeanR => 3,   // input
+        .LinDoc => 4,  // refdoc
+        .Hexagon => 6, // action
+        .Rounded => 1, // task
+    }
+}
+
+// ---- endpoint parsing ----
+
+struct Endpoint {
+    id: str,
+    has_label: bool,
+    label: str,
+    markdown: bool,
+    has_shape: bool,
+    shape: AShape,
+    metadata: Vec<(str, str)>,
+    classes: Vec<str>,
+}
+
+priv fn scan_delimited(text: str, start: u64, opener: str, closer: str, line: u64) -> (str, u64) fails { scene.Error } {
+    // start points at the opener.
+    let n = text.len()
+    let mut_at = start + opener.len()
+    let mut_quote: u8 = 0
+    let mut_depth: i64 = 0
+    while mut_at < n {
+        let b = text.byte(mut_at)
+        let _ = opener
+        if mut_quote != 0 {
+            if b == 92 && mut_at + 1 < n { mut_at += 2; continue }
+            if b == mut_quote { mut_quote = 0 }
+            mut_at += 1
+            continue
+        }
+        if b == 34 || b == 39 { mut_quote = b; mut_at += 1; continue }
+        if scene.matches_at(text, mut_at, closer) {
+            if mut_depth == 0 {
+                return (text[start + opener.len()..mut_at].clone(), mut_at + closer.len())
+            }
+            mut_depth -= 1
+            mut_at += closer.len()
+            continue
+        }
+        if scene.matches_at(text, mut_at, opener) {
+            mut_depth += 1
+            mut_at += opener.len()
+            continue
+        }
+        mut_at += 1
+    }
+    fail fail_at(line, "A shape label is not closed.")
+}
+
+priv fn clean_label(raw: str) -> (str, bool) {
+    let t = raw.trim().clone()
+    let md = false
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        let inner = t[1..t.len() - 1].clone()
+        if inner.len() >= 2 && inner.starts_with("`") && inner.ends_with("`") {
+            return (inner[1..inner.len() - 1].clone(), true)
+        }
+        return (inner, md)
+    }
+    if t.len() >= 2 && t.starts_with("'") && t.ends_with("'") {
+        return (t[1..t.len() - 1].clone(), md)
+    }
+    if t.len() >= 2 && t.starts_with("`") && t.ends_with("`") {
+        return (t[1..t.len() - 1].clone(), true)
+    }
+    (t, md)
+}
+
+priv fn parse_endpoint(mut p: Cur) -> Endpoint fails { scene.Error } {
+    skip(mut p)
+    let id = read_id(mut p)
+    if id.is_empty() { fail fail_at(p.line, "Expected a node id.") }
+    let ep = Endpoint {
+        id, has_label: false, label: "", markdown: false, has_shape: false,
+        shape: AShape.Rounded, metadata: [], classes: [],
+    }
+    // Shape bracket immediately after the id.
+    skip(mut p)
+    if p.at < p.text.len() {
+        let b = p.text.byte(p.at)
+        if b == 91 || b == 40 || b == 123 || b == 62 {
+            let ep2 = parse_shape_suffix(mut p, move ep)?
+            skip(mut p)
+            // Metadata and classes follow.
+            return parse_endpoint_suffix(mut p, move ep2)?
+        }
+        if starts(p, "@{") || starts(p, ":::") {
+            return parse_endpoint_suffix(mut p, move ep)?
+        }
+    }
+    parse_endpoint_suffix(mut p, move ep)?
+}
+
+priv fn parse_shape_suffix(mut p: Cur, move ep: Endpoint) -> Endpoint fails { scene.Error } {
+    let mut_out = ep
+    let b = peek(p)
+    if starts(p, "(((") {
+        let (_, after) = scan_delimited(p.text, p.at, "(((", ")))", p.line)?
+        p.at = after
+        mut_out.has_shape = true
+        mut_out.shape = .Rounded
+        mut_out.has_label = true
+        mut_out.label = ""
+    } else if starts(p, "((") {
+        let (raw, after) = scan_delimited(p.text, p.at, "((", "))", p.line)?
+        p.at = after
+        let lab = clean_label(raw)
+        mut_out.has_shape = true; mut_out.shape = .Rounded; mut_out.has_label = true
+        mut_out.label = lab.0; mut_out.markdown = lab.1
+    } else if starts(p, "([") {
+        let (raw, after) = scan_delimited(p.text, p.at, "([", "])", p.line)?
+        p.at = after
+        let lab = clean_label(raw)
+        mut_out.has_shape = true; mut_out.shape = .Rounded; mut_out.has_label = true
+        mut_out.label = lab.0; mut_out.markdown = lab.1
+    } else if starts(p, "[[") {
+        let (raw, after) = scan_delimited(p.text, p.at, "[[", "]]", p.line)?
+        p.at = after
+        let lab = clean_label(raw)
+        mut_out.has_shape = true; mut_out.shape = .Subproc; mut_out.has_label = true
+        mut_out.label = lab.0; mut_out.markdown = lab.1
+    } else if starts(p, "{{") {
+        let (raw, after) = scan_delimited(p.text, p.at, "{{", "}}", p.line)?
+        p.at = after
+        let lab = clean_label(raw)
+        mut_out.has_shape = true; mut_out.shape = .Hexagon; mut_out.has_label = true
+        mut_out.label = lab.0; mut_out.markdown = lab.1
+    } else if starts(p, "[/") || starts(p, "[\\") {
+        let forward = starts(p, "[/")
+        p.at += 2
+        let start = p.at
+        let n = p.text.len()
+        let mut_at = start
+        let mut_close = 0u8
+        while mut_at < n {
+            let x = p.text.byte(mut_at)
+            if x == 92 && mut_at + 1 < n && p.text.byte(mut_at + 1) == 93 { mut_close = 92; break }
+            if x == 47 && mut_at + 1 < n && p.text.byte(mut_at + 1) == 93 { mut_close = 47; break }
+            mut_at += 1
+        }
+        if mut_close == 0 { fail fail_at(p.line, "A shape label is not closed.") }
+        let raw = p.text[start..mut_at].clone()
+        p.at = mut_at + 2
+        let lab = clean_label(raw)
+        mut_out.has_shape = true; mut_out.has_label = true
+        mut_out.label = lab.0; mut_out.markdown = lab.1
+        if forward && mut_close == 47 { mut_out.shape = .LeanR } else { mut_out.shape = .Rounded }
+    } else if b == 91 {
+        let (raw, after) = scan_delimited(p.text, p.at, "[", "]", p.line)?
+        p.at = after
+        let lab = clean_label(raw)
+        mut_out.has_shape = true; mut_out.shape = .Rounded; mut_out.has_label = true
+        mut_out.label = lab.0; mut_out.markdown = lab.1
+    } else if b == 40 {
+        let (raw, after) = scan_delimited(p.text, p.at, "(", ")", p.line)?
+        p.at = after
+        let lab = clean_label(raw)
+        mut_out.has_shape = true; mut_out.shape = .Rounded; mut_out.has_label = true
+        mut_out.label = lab.0; mut_out.markdown = lab.1
+    } else if b == 123 {
+        let (raw, after) = scan_delimited(p.text, p.at, "{", "}", p.line)?
+        p.at = after
+        let lab = clean_label(raw)
+        mut_out.has_shape = true; mut_out.shape = .Diamond; mut_out.has_label = true
+        mut_out.label = lab.0; mut_out.markdown = lab.1
+    } else if b == 62 {
+        let (raw, after) = scan_delimited(p.text, p.at, ">", "]", p.line)?
+        p.at = after
+        let lab = clean_label(raw)
+        mut_out.has_shape = true; mut_out.shape = .Rounded; mut_out.has_label = true
+        mut_out.label = lab.0; mut_out.markdown = lab.1
+    }
+    mut_out
+}
+
+priv fn parse_endpoint_suffix(mut p: Cur, move ep: Endpoint) -> Endpoint fails { scene.Error } {
+    let mut_out = ep
+    while true {
+        let saved = p.at
+        skip(mut p)
+        if starts(p, "@{") {
+            let props = read_meta(mut p)?
+            for pr in props { mut_out.metadata.push((pr.0.clone(), pr.1.clone())) }
+            continue
+        }
+        if starts(p, ":::") {
+            p.at += 3
+            skip(mut p)
+            let cls = read_id(mut p)
+            if !cls.is_empty() { mut_out.classes.push(cls) }
+            continue
+        }
+        p.at = saved
+        break
+    }
+    mut_out
+}
+
+// ---- builder helpers ----
+
+priv fn new_builder(title: Option<str>) -> Builder {
+    Builder {
+        model: Model { title: title.clone(), class_defs: Map.new(), links: Map.new() },
+        node_at: Map.new(), flow_at: Map.new(), edge_at: Map.new(),
+        frames: [], global_ids: Map.new(), class_assigns: [],
+        link_styles: [], click_links: Map.new(), click_tooltips: Map.new(),
+        pending_edges: [], pair_count: Map.new(),
+    }
+}
+
+priv fn current_frame(b: Builder) -> Option<u64> {
+    if b.frames.is_empty() { return .None }
+    .Some(b.frames.len() - 1)
+}
+
+priv fn add_frame_item(mut b: Builder, id: str) {
+    if b.frames.is_empty() { return }
+    let fi = b.frames.len() - 1
+    b.frames[fi].nodes.push(id.clone())
+}
+
+priv fn apply_meta_to_node(mut b: Builder, idx: u64, props: Vec<(str, str)>, line: u64) fails { scene.Error } {
+    let nidx = idx
+    for pr in props {
+        if pr.0 == "shape" {
+            let sh = map_shape_name(pr.1, line)?
+            b.model.nodes[nidx].shape = sh
+        } else if pr.0 == "label" {
+            b.model.nodes[nidx].label = pr.1.clone()
+        } else if pr.0 == "labelType" {
+            if pr.1 == "markdown" { b.model.nodes[nidx].markdown = true }
+            else { b.model.nodes[nidx].markdown = false }
+        }
+    }
+    let is_conn = b.model.nodes[nidx].is_connector
+    let shape_now = b.model.nodes[nidx].shape
+    let slot = kind_slot(shape_now, is_conn)
+    b.model.nodes[nidx].kind = slot
+}
+
+priv fn apply_vertex(mut b: Builder, ep: Endpoint, line: u64) fails { scene.Error } {
+    // Flow metadata and class updates take precedence.
+    if b.flow_at.lookup(ep.id) is .Some(fi) {
+        for pr in ep.metadata {
+            if pr.0 == "view" && pr.1 == "collapsed" { b.model.flows[fi].collapsed = true }
+            if pr.0 == "label" { b.model.flows[fi].title = pr.1.clone() }
+            if pr.0 == "labelType" && pr.1 == "markdown" { b.model.flows[fi].markdown = true }
+        }
+        for c in ep.classes { b.model.flows[fi].classes.push(c.clone()) }
+        return
+    }
+    // Connector metadata also maps to its vertex.
+    let idx = if b.node_at.lookup(ep.id) is .Some(i) {
+        i
+    } else {
+        if b.model.nodes.len() >= 4000 { fail .Limit { what: "nodes", max: 4000 } }
+        let ni = b.model.nodes.len()
+        let label = if ep.has_label { ep.label.clone() } else { ep.id.clone() }
+        b.model.nodes.push(ANode {
+            id: ep.id.clone(), label, markdown: ep.markdown, shape: ep.shape,
+            kind: kind_slot(ep.shape, false),
+        })
+        b.node_at.insert(ep.id.clone(), ni)
+        ni
+    }
+    if ep.has_label {
+        b.model.nodes[idx].label = ep.label.clone()
+        b.model.nodes[idx].markdown = ep.markdown
+    }
+    if ep.has_shape {
+        b.model.nodes[idx].shape = ep.shape
+    }
+    for c in ep.classes { b.model.nodes[idx].classes.push(c.clone()) }
+    apply_meta_to_node(mut b, idx, ep.metadata, line)?
+}
+
+priv fn styles_from(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let at: u64 = 0
+    let start: u64 = 0
+    let depth: i64 = 0
+    while at <= n {
+        let b: u8 = if at < n { raw.byte(at) } else { 44 }
+        if b == 40 || b == 91 || b == 123 { depth += 1 }
+        else if b == 41 || b == 93 || b == 125 { if depth > 0 { depth -= 1 } }
+        else if b == 44 && depth == 0 {
+            let piece = raw[start..at].trim().clone()
+            if !piece.is_empty() { out.push(piece) }
+            start = at + 1
+        }
+        at += 1
+    }
+    out
+}
+
+priv fn add_node_class(mut b: Builder, id: str, cls: str) {
+    if b.flow_at.lookup(id) is .Some(fi) {
+        b.model.flows[fi].classes.push(cls.clone())
+        return
+    }
+    if b.node_at.lookup(id) is .Some(i) {
+        b.model.nodes[i].classes.push(cls.clone())
+        return
+    }
+    if b.edge_at.lookup(id) is .Some(ei) {
+        b.model.edges[ei].classes.push(cls.clone())
+        return
+    }
+}
+
+priv fn add_node_style(mut b: Builder, id: str, raw: str) {
+    if b.flow_at.lookup(id) is .Some(fi) {
+        b.model.flows[fi].styles.push(raw.clone())
+        return
+    }
+    if b.edge_at.lookup(id) is .Some(ei) {
+        b.model.edges[ei].styles.push(raw.clone())
+        return
+    }
+    if b.node_at.lookup(id) is .Some(i) {
+        b.model.nodes[i].styles.push(raw.clone())
+        return
+    }
+    // A style on an unknown id creates the vertex, as in Mermaid.
+    if b.model.nodes.len() >= 4000 { return }
+    let ni = b.model.nodes.len()
+    b.model.nodes.push(ANode { id: id.clone(), label: id.clone(), styles: [raw.clone()] })
+    b.node_at.insert(id.clone(), ni)
+}
+
+priv fn add_class_def(mut b: Builder, id: str, raws: Vec<str>) {
+    let base = b.model.class_defs.lookup(id) ?? Vec.new<str>()
+    let mut_base = base
+    for r in raws { mut_base.push(r.clone()) }
+    b.model.class_defs.insert(id.clone(), mut_base)
+}
+
+priv fn parse_style_list(raw: str) -> Vec<str> {
+    styles_from(raw)
+}
+
+// ---- edges ----
+
+struct OpResult {
+    arrow: u32,
+    dotted: bool,
+    minlen: u32,
+    label: str,
+    markdown: bool,
+}
+
+priv fn read_edge_label_until(mut p: Cur) -> OpResult fails { scene.Error } {
+    // We are just after the dashes of a `-- label -->` opener. Find the closing link.
+    skip(mut p)
+    let start = p.at
+    let n = p.text.len()
+    let mut_at = p.at
+    let mut_quote: u8 = 0
+    let mut_depth: i64 = 0
+    let found_at: u64 = std.u64.MAX
+    let found_end: u64 = std.u64.MAX
+    let mut_arrow: u32 = 0
+    let _ = start
+    while mut_at < n {
+        let b = p.text.byte(mut_at)
+        if mut_quote != 0 {
+            if b == 92 && mut_at + 1 < n { mut_at += 2; continue }
+            if b == mut_quote { mut_quote = 0 }
+            mut_at += 1; continue
+        }
+        if b == 34 || b == 39 { mut_quote = b; mut_at += 1; continue }
+        if b == 91 || b == 40 || b == 123 { mut_depth += 1; mut_at += 1; continue }
+        if b == 93 || b == 41 || b == 125 { if mut_depth > 0 { mut_depth -= 1 }; mut_at += 1; continue }
+        if mut_depth == 0 && b == 45 {
+            if scene.matches_at(p.text, mut_at, "-->") {
+                found_at = mut_at; found_end = mut_at + 3; mut_arrow = 1; break
+            }
+            if scene.matches_at(p.text, mut_at, "--x") {
+                found_at = mut_at; found_end = mut_at + 3; mut_arrow = 2; break
+            }
+            if scene.matches_at(p.text, mut_at, "---") {
+                found_at = mut_at; found_end = mut_at + 3; mut_arrow = 0; break
+            }
+            if scene.matches_at(p.text, mut_at, "--") {
+                let after = mut_at + 2
+                if after >= n || p.text.byte(after) != 62 {
+                    // A single markerless closing shift.
+                    found_at = mut_at; found_end = after; mut_arrow = 0; break
+                }
+            }
+        }
+        mut_at += 1
+    }
+    if found_at == std.u64.MAX {
+        fail fail_at(p.line, "Expected an arrow to close the edge label.")
+    }
+    let raw = p.text[p.at..found_at].trim().clone()
+    let (lab, md) = if raw.len() >= 2 && (raw.starts_with("\"") || raw.starts_with("'")) {
+        parse_quoted_label_str(raw, p.line)?
+    } else { (raw, false) }
+    p.at = found_end
+    OpResult { arrow: mut_arrow, dotted: false, minlen: 1, label: lab, markdown: md }
+}
+
+priv fn parse_quoted_label_str(raw: str, line: u64) -> (str, bool) fails { scene.Error } {
+    let t = raw.trim().clone()
+    if t.len() < 2 { return (t, false) }
+    let q = t.byte(0)
+    let close = t.find_from(if q == 34 { "\"" } else { "'" }, 1) catch {
+        NotFound => fail fail_at(line, "A quoted string has no closing quote.")
+    }
+    let body = t[1..close].clone()
+    if body.len() >= 2 && body.starts_with("`") && body.ends_with("`") {
+        return (body[1..body.len() - 1].clone(), true)
+    }
+    (body, false)
+}
+
+priv fn parse_edge_op(mut p: Cur) -> (OpResult, Option<str>) fails { scene.Error } {
+    skip(mut p)
+    // Optional edge id: word@ immediately before the link.
+    let edge_id: Option<str> = .None
+    let save = p.at
+    let run_start = p.at
+    while p.at < p.text.len() {
+        let b = p.text.byte(p.at)
+        if is_ws(b) || b == 34 { break }
+        p.at += 1
+    }
+    let run = p.text[run_start..p.at].clone()
+    let at_pos = run.rfind("@") ?? std.u64.MAX
+    if at_pos != std.u64.MAX && at_pos > 0 && at_pos + 1 == run.len() {
+        let before = run[0..at_pos].clone()
+        if !before.is_empty() && is_id_byte(before.byte(0)) {
+            edge_id = .Some(before)
+            p.at = save
+            p.at += at_pos + 1
+        } else { p.at = save }
+    } else { p.at = save }
+    let _ = run_start
+    skip(mut p)
+    if at_end(p) { fail fail_at(p.line, "Expected an edge arrow.") }
+    let b = peek(p)
+    if b == 45 {
+        // Dotted edge: -.- or -..-
+        if p.at + 1 < p.text.len() && p.text.byte(p.at + 1) == 46 {
+            let start = p.at
+            p.at += 2
+            while p.at < p.text.len() && p.text.byte(p.at) == 46 { p.at += 1 }
+            if p.at < p.text.len() && p.text.byte(p.at) == 45 {
+                p.at += 1
+                // Optional trailing > for dotted arrows (Mermaid form).
+                let arrow: u32 = if p.at < p.text.len() && p.text.byte(p.at) == 62 { p.at += 1; 1 } else { 0 }
+                let dots = p.at - start
+                let _ = dots
+                let res = OpResult { arrow, dotted: true, minlen: 1, label: "", markdown: false }
+                let res2 = read_pipe_label(mut p, move res)?
+                return (res2, edge_id)
+            }
+            p.at = start
+        }
+        // Dashes run.
+        let dash_start = p.at
+        while p.at < p.text.len() && p.text.byte(p.at) == 45 { p.at += 1 }
+        let dash_count = p.at - dash_start
+        let next = peek(p)
+        if next == 62 {
+            p.at += 1
+            let res = OpResult { arrow: 1, dotted: false, minlen: 1, label: "", markdown: false }
+            let res2 = read_pipe_label(mut p, move res)?
+            return (res2, edge_id)
+        }
+        if next == 120 {
+            p.at += 1
+            let res = OpResult { arrow: 2, dotted: false, minlen: 1, label: "", markdown: false }
+            let res2 = read_pipe_label(mut p, move res)?
+            return (res2, edge_id)
+        }
+        if dash_count >= 3 {
+            // Bare markerless arrow.
+            let res = OpResult { arrow: 0, dotted: false, minlen: 1, label: "", markdown: false }
+            let res2 = read_pipe_label(mut p, move res)?
+            return (res2, edge_id)
+        }
+        // `-- label -->`: find the closing link.
+        if p.at >= p.text.len() || is_ws(p.text.byte(p.at)) {
+            let res = read_edge_label_until(mut p)?
+            return (res, edge_id)
+        }
+        // Not a valid operator after all.
+        p.at = dash_start
+        fail fail_at(p.line, "Expected an edge arrow.")
+    }
+    fail fail_at(p.line, "Expected an edge arrow.")
+}
+
+priv fn read_pipe_label(mut p: Cur, move res: OpResult) -> OpResult fails { scene.Error } {
+    let save = p.at
+    skip(mut p)
+    if p.at < p.text.len() && p.text.byte(p.at) == 124 {
+        p.at += 1
+        let start = p.at
+        let close = p.text.find_from("|", start) catch {
+            NotFound => fail fail_at(p.line, "The edge label has no closing |.")
+        }
+        let raw = p.text[start..close].trim().clone()
+        let (lab, md) = if raw.len() >= 2 && (raw.starts_with("\"") || raw.starts_with("'")) {
+            parse_quoted_label_str(raw, p.line)?
+        } else { (raw, false) }
+        p.at = close + 1
+        return OpResult { arrow: res.arrow, dotted: res.dotted, minlen: res.minlen, label: lab, markdown: md }
+    }
+    p.at = save
+    res
+}
+
+priv fn add_edge(mut b: Builder, from_id: str, to_id: str, op: OpResult, edge_id: Option<str>, line: u64) fails { scene.Error } {
+    let id = if edge_id is .Some(eid) && b.edge_at.lookup(eid) is .None {
+        eid.clone()
+    } else {
+        let pair = "${from_id}\u{0}${to_id}"
+        let existing = b.pair_count.lookup(pair) ?? 0
+        b.pair_count.insert(pair, existing + 1)
+        let suffix = if existing == 0 { 0 } else { existing + 1 }
+        "L_${from_id}_${to_id}_${suffix}"
+    }
+    if b.model.edges.len() >= 8000 { fail .Limit { what: "edges", max: 8000 } }
+    let ei = b.model.edges.len()
+    let explicit = edge_id is .Some(_moment) && b.edge_at.lookup(id.clone()) is .None
+    let _ = explicit
+    b.model.edges.push(AEdge {
+        id: id.clone(), explicit_id: edge_id is .Some(_),
+        from_id: from_id.clone(), to_id: to_id.clone(), label: op.label.clone(), markdown: op.markdown,
+        arrow: op.arrow, dotted: op.dotted, minlen: op.minlen,
+    })
+    if b.edge_at.lookup(id.clone()) is .None { b.edge_at.insert(id, ei) }
+}
+
+// ---- statements ----
+
+priv fn parse_flow_header(mut p: Cur) -> (str, str, bool, Vec<(str, str)>, Vec<str>, Vec<str>, Option<str>) fails { scene.Error } {
+    // p.at points right after the `flow` keyword.
+    skip(mut p)
+    let id = if at_end(p) || peek(p) == 91 || peek(p) == 125 || peek(p) == 59 {
+        ""
+    } else {
+        read_id(mut p)
+    }
+    skip(mut p)
+    let title = ""
+    let markdown = false
+    let mut_title = title
+    let mut_markdown = markdown
+    if p.at < p.text.len() && p.text.byte(p.at) == 91 {
+        let (raw, after) = scan_delimited(p.text, p.at, "[", "]", p.line)?
+        p.at = after
+        let lab = clean_label(raw)
+        mut_title = lab.0
+        mut_markdown = lab.1
+    }
+    let meta: Vec<(str, str)> = []
+    let classes: Vec<str> = []
+    let styles: Vec<str> = []
+    let dir: Option<str> = .None
+    skip(mut p)
+    if starts(p, "@{") {
+        let props = read_meta(mut p)?
+        for pr in props { meta.push((pr.0.clone(), pr.1.clone())) }
+    }
+    skip(mut p)
+    if starts(p, ":::") {
+        p.at += 3
+        skip(mut p)
+        let cls = read_id(mut p)
+        if !cls.is_empty() { classes.push(cls) }
+    }
+    skip(mut p)
+    if !at_end(p) && peek(p) != 59 { fail fail_at(p.line, "Unexpected text after the flow header.") }
+    (id, mut_title, mut_markdown, meta, classes, styles, dir)
+}
+
+priv fn parse_click(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let p = Cur { text: rest.clone(), at: 0, line }
+    skip(mut p)
+    let id = read_id(mut p)
+    if id.is_empty() { fail fail_at(line, "click needs an id.") }
+    skip(mut p)
+    let is_href = starts_word_at(p.text, p.at, "href")
+    if is_href {
+        p.at += 4
+        skip(mut p)
+    }
+    if at_end(p) { fail fail_at(line, "click needs a URL or callback.") }
+    let c = peek(p)
+    if c == 34 || c == 39 {
+        let pair = read_quoted(mut p)?
+        let url = pair.0.trim().clone()
+        skip(mut p)
+        if p.at < p.text.len() && (p.text.byte(p.at) == 34 || p.text.byte(p.at) == 39) {
+            let tip = read_quoted(mut p)?
+            b.click_tooltips.insert(id.clone(), tip.0.trim().clone())
+            skip(mut p)
+        }
+        skip(mut p)
+        if starts_word_at(p.text, p.at, "_blank") || starts_word_at(p.text, p.at, "_self") || starts_word_at(p.text, p.at, "_parent") || starts_word_at(p.text, p.at, "_top") {
+            // Link target is not needed in a static drawing.
+        }
+        if !url.is_empty() && scene.safe_link(url) {
+            b.click_links.insert(id.clone(), url)
+        }
+        return
+    }
+    // Callback form: ignored, but the node becomes clickable.
+    b.click_tooltips.insert(id.clone(), "");
+}
+
+priv fn parse_statement(mut b: Builder, text: str, line: u64) fails { scene.Error } {
+    let s = text.trim().clone()
+    if s.is_empty() { return }
+    if kw(s, "end") is .Some(rest) {
+        if !rest.is_empty() { fail fail_at(line, "Unexpected text after end.") }
+        if b.frames.is_empty() { fail fail_at(line, "end has no flow to close.") }
+        let fr = b.frames.pop() ?? Frame { is_global: false, id: "", title: "", markdown: false, dir: .None, classes: [], styles: [], collapsed: false, nodes: [], line }
+        if fr.is_global {
+            for id in fr.nodes { b.global_ids.insert(id.clone(), true) }
+            return
+        }
+        let id = if fr.id.is_empty() { "subGraph${b.model.flows.len()}" } else { fr.id.clone() }
+        // Add to parent flow membership (a nested flow is one item of its parent).
+        if !b.frames.is_empty() {
+            let pi = b.frames.len() - 1
+            if !b.frames[pi].is_global { b.frames[pi].nodes.push(id.clone()) }
+        }
+        let flow = AFlow {
+            id: id.clone(), title: fr.title, markdown: fr.markdown, dir: fr.dir,
+            classes: fr.classes, styles: fr.styles, collapsed: fr.collapsed, nodes: fr.nodes,
+        }
+        if b.flow_at.lookup(id.clone()) is .None {
+            b.flow_at.insert(id.clone(), b.model.flows.len())
+            b.model.flows.push(flow)
+        }
+        return
+    }
+    if kw(s, "global") is .Some(rest) {
+        if !rest.is_empty() { fail fail_at(line, "Unexpected text after global.") }
+        b.frames.push(Frame {
+            is_global: true, id: "", title: "", markdown: false, dir: .None,
+            classes: [], styles: [], collapsed: false, nodes: [], line,
+        })
+        return
+    }
+    if kw(s, "flow") is .Some(rest) {
+        let p = Cur { text: rest.clone(), at: 0, line }
+        let hd = parse_flow_header(mut p)?
+        let mut_collapsed = false
+        if meta_get(hd.3, "view") is .Some(v) { if v == "collapsed" { mut_collapsed = true } }
+        b.frames.push(Frame {
+            is_global: false, id: hd.0, title: hd.1, markdown: hd.2, dir: hd.6,
+            classes: hd.4, styles: hd.5, collapsed: mut_collapsed, nodes: [], line,
+        })
+        return
+    }
+    if kw(s, "connector") is .Some(rest) {
+        let p = Cur { text: rest.clone(), at: 0, line }
+        let hd = parse_flow_header(mut p)?
+        if hd.0.is_empty() { fail fail_at(line, "A connector needs an id.") }
+        let id = hd.0.clone()
+        let title = if hd.1.is_empty() { id.clone() } else { hd.1.clone() }
+        let idx = if b.node_at.lookup(id.clone()) is .Some(i) { i } else {
+            if b.model.nodes.len() >= 4000 { fail .Limit { what: "nodes", max: 4000 } }
+            let ni = b.model.nodes.len()
+            b.model.nodes.push(ANode {
+                id: id.clone(), label: title.clone(), markdown: hd.2,
+                shape: .Rounded, kind: 5, is_connector: true,
+            })
+            b.node_at.insert(id.clone(), ni)
+            ni
+        }
+        b.model.nodes[idx].label = title
+        b.model.nodes[idx].markdown = hd.2
+        b.model.nodes[idx].is_connector = true
+        b.model.nodes[idx].kind = 5
+        for c in hd.4 { b.model.nodes[idx].classes.push(c.clone()) }
+        for st in hd.5 { b.model.nodes[idx].styles.push(st.clone()) }
+        let mut_props: Vec<(str, str)> = []
+        for pr in hd.3 { mut_props.push((pr.0.clone(), pr.1.clone())) }
+        apply_meta_to_node(mut b, idx, mut_props, line)?
+        add_frame_item(mut b, id)
+        return
+    }
+    if kw(s, "direction") is .Some(rest) {
+        let tok = flowchart.first_token(rest)
+        let up = std.text.ascii_lower_str(tok)
+        if up == "td" || up == "tb" || up == "bt" || up == "lr" || up == "rl" {
+            if b.frames.is_empty() { b.model.direction = match up { "td" | "tb" => "TB", "bt" => "BT", "lr" => "LR", _ => "RL" }.clone() }
+            else {
+                let fi = b.frames.len() - 1
+                b.frames[fi].dir = .Some(match up { "td" | "tb" => "TB", "bt" => "BT", "lr" => "LR", _ => "RL" }.clone())
+            }
+        } else { fail fail_at(line, "\"${tok}\" is not a direction.") }
+        return
+    }
+    if kw(s, "accTitle") is .Some(rest) {
+        let r = rest.trim().clone()
+        if r.starts_with(":") { b.model.acc_title = .Some(r[1..r.len()].trim().clone()) }
+        else { b.model.acc_title = .Some(r) }
+        return
+    }
+    if kw(s, "accDescr") is .Some(rest) {
+        let r = rest.trim().clone()
+        if r.starts_with(":") { b.model.acc_descr = .Some(r[1..r.len()].trim().clone()); return }
+        if r.starts_with("{") {
+            let close = r.rfind("}") ?? std.u64.MAX
+            if close == std.u64.MAX { fail fail_at(line, "accDescr has no closing brace.") }
+            let body = r[1..close].trim().clone()
+            let norm = ""
+            let first = true
+            for part in body.split("\n") {
+                if !first { norm.push("\n") }
+                norm.push(part.trim().clone())
+                first = false
+            }
+            b.model.acc_descr = .Some(norm)
+            return
+        }
+        if !r.is_empty() { b.model.acc_descr = .Some(r); return }
+        fail fail_at(line, "accDescr needs text.")
+    }
+    if kw(s, "style") is .Some(rest) {
+        let p = Cur { text: rest.clone(), at: 0, line }
+        skip(mut p)
+        let id = read_id(mut p)
+        if id.is_empty() { fail fail_at(line, "style needs an id.") }
+        skip(mut p)
+        let raw = p.text[p.at..p.text.len()].trim().clone()
+        if raw.is_empty() { fail fail_at(line, "style needs styles.") }
+        for st in parse_style_list(raw) { add_node_style(mut b, id, st) }
+        return
+    }
+    if kw(s, "classDef") is .Some(rest) {
+        let p = Cur { text: rest.clone(), at: 0, line }
+        skip(mut p)
+        let id = read_id(mut p)
+        if id.is_empty() { fail fail_at(line, "classDef needs a name.") }
+        skip(mut p)
+        let raw = p.text[p.at..p.text.len()].trim().clone()
+        if raw.is_empty() { fail fail_at(line, "classDef needs styles.") }
+        add_class_def(mut b, id, parse_style_list(raw))
+        return
+    }
+    if kw(s, "class") is .Some(rest) {
+        let p = Cur { text: rest.clone(), at: 0, line }
+        skip(mut p)
+        let start = p.at
+        while p.at < p.text.len() && !is_ws(p.text.byte(p.at)) { p.at += 1 }
+        let ids_raw = p.text[start..p.at].trim().clone()
+        skip(mut p)
+        let cls = read_id(mut p)
+        if ids_raw.is_empty() || cls.is_empty() { fail fail_at(line, "class needs ids and a class name.") }
+        let ids: Vec<str> = []
+        for part in ids_raw.split(",") {
+            let t = part.trim().clone()
+            if !t.is_empty() { ids.push(t) }
+        }
+        b.class_assigns.push(DraftClass { ids, cls })
+        return
+    }
+    if kw(s, "linkStyle") is .Some(rest) {
+        let p = Cur { text: rest.clone(), at: 0, line }
+        skip(mut p)
+        let positions: Vec<str> = []
+        let first_start = p.at
+        while p.at < p.text.len() && !is_ws(p.text.byte(p.at)) { p.at += 1 }
+        let first = p.text[first_start..p.at].trim().clone()
+        if first.is_empty() { fail fail_at(line, "linkStyle needs an edge index or default.") }
+        for part in first.split(",") { positions.push(part.trim().clone()) }
+        skip(mut p)
+        let mut_interp: Option<str> = .None
+        if p.at < p.text.len() && starts_word_at(p.text, p.at, "interpolate") {
+            p.at += 11
+            skip(mut p)
+            let s0 = p.at
+            while p.at < p.text.len() && !is_ws(p.text.byte(p.at)) { p.at += 1 }
+            let val = p.text[s0..p.at].trim().clone()
+            if !val.is_empty() { mut_interp = .Some(val) }
+            skip(mut p)
+        }
+        let raw = p.text[p.at..p.text.len()].trim().clone()
+        let sts = if raw.is_empty() { [] } else { parse_style_list(raw) }
+        b.link_styles.push(LinkStyleDraft { positions, interpolate: mut_interp, styles: sts, line })
+        return
+    }
+    if kw(s, "click") is .Some(rest) {
+        parse_click(mut b, rest, line)?
+        return
+    }
+
+    // A node or a chain of edges.
+    let p = Cur { text: s.clone(), at: 0, line }
+    skip(mut p)
+    let first = parse_endpoint(mut p)?
+    let prev_id = first.id.clone()
+    apply_vertex(mut b, first, line)?
+    add_frame_item(mut b, prev_id)
+    let mut_current = prev_id
+    skip(mut p)
+    while !at_end(p) && peek(p) != 59 {
+        // The next thing must be an edge.
+        let op = parse_edge_op(mut p)?
+        let next = parse_endpoint(mut p)?
+        apply_vertex(mut b, next, line)?
+        let next_id = next.id.clone()
+        add_frame_item(mut b, next_id)
+        add_edge(mut b, mut_current, next_id, op.0, op.1, line)?
+        mut_current = next_id
+        skip(mut p)
+    }
+}
+
+// ---- balanced statement reader ----
+
+priv fn balanced(text: str) -> bool {
+    let n = text.len()
+    let at: u64 = 0
+    let mut_quote: u8 = 0
+    let mut_depth: i64 = 0
+    while at < n {
+        let b = text.byte(at)
+        if mut_quote != 0 {
+            if b == 92 && at + 1 < n { at += 2; continue }
+            if b == mut_quote { mut_quote = 0 }
+            at += 1; continue
+        }
+        if b == 34 || b == 39 { mut_quote = b; at += 1; continue }
+        if b == 40 || b == 91 || b == 123 { mut_depth += 1 }
+        else if b == 41 || b == 93 || b == 125 { if mut_depth > 0 { mut_depth -= 1 } }
+        at += 1
+    }
+    mut_quote == 0 && mut_depth == 0
+}
+
+priv fn split_semicolons(text: str, line: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let n = text.len()
+    let at: u64 = 0
+    let start: u64 = 0
+    let mut_quote: u8 = 0
+    let mut_depth: i64 = 0
+    while at < n {
+        let b = text.byte(at)
+        if mut_quote != 0 {
+            if b == 92 && at + 1 < n { at += 2; continue }
+            if b == mut_quote { mut_quote = 0 }
+            at += 1; continue
+        }
+        if b == 34 || b == 39 { mut_quote = b; at += 1; continue }
+        if b == 40 || b == 91 || b == 123 { mut_depth += 1 }
+        else if b == 41 || b == 93 || b == 125 { if mut_depth > 0 { mut_depth -= 1 } }
+        else if b == 59 && mut_depth == 0 {
+            let piece = text[start..at].trim().clone()
+            if !piece.is_empty() { out.push((line, piece)) }
+            start = at + 1
+        }
+        at += 1
+    }
+    let last = text[start..n].trim().clone()
+    if !last.is_empty() { out.push((line, last)) }
+    out
+}
+
+priv fn copy_node(n: ANode) -> ANode {
+    ANode {
+        id: n.id.clone(), label: n.label.clone(), markdown: n.markdown, shape: n.shape,
+        kind: n.kind, classes: n.classes.clone(), styles: n.styles.clone(),
+        is_connector: n.is_connector, link: n.link.clone(), tooltip: n.tooltip.clone(),
+    }
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let low = std.text.ascii_lower_str(src.header)
+    if low != "agentflow-beta" { fail .Unsupported { header: src.header.clone() } }
+    let head = src.lines[0].text.clone()
+    let after = if head.len() > src.header.len() { head[src.header.len()..head.len()].trim().clone() } else { "" }
+    let b = new_builder(src.title)
+    if !after.is_empty() {
+        let tok = flowchart.first_token(after)
+        let up = std.text.ascii_lower_str(tok)
+        if up == "tb" || up == "td" || up == "bt" || up == "lr" || up == "rl" {
+            b.model.direction = match up { "td" | "tb" => "TB", "bt" => "BT", "lr" => "LR", _ => "RL" }.clone()
+        } else {
+            fail fail_at(src.lines[0].at, "\"${tok}\" is not a direction.")
+        }
+    }
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let start_line = src.lines[i].at
+        let parts: Vec<str> = []
+        parts.push(src.lines[i].text.clone())
+        i += 1
+        while !balanced(std.text.join(parts, "\n")) && i < src.lines.len() {
+            parts.push(src.lines[i].text.clone())
+            i += 1
+        }
+        let joined = std.text.join(parts, "\n")
+        if !balanced(joined) { fail fail_at(start_line, "A quote or bracket is not closed.") }
+        let pieces = split_semicolons(joined, start_line)
+        for pc in pieces { parse_statement(mut b, pc.1, pc.0)? }
+    }
+    if !b.frames.is_empty() {
+        let fi = b.frames.len() - 1
+        fail fail_at(b.frames[fi].line, "This flow has no end.")
+    }
+
+    // Remove nodes that are really flows, merging their classes and styles into the flow.
+    let kept: Vec<ANode> = []
+    let old_nodes = std.mem.take(mut b.model.nodes)
+    for oi in 0..old_nodes.len() {
+        let n = old_nodes[oi]
+        if b.flow_at.lookup(n.id.clone()) is .Some(fi) {
+            for c in n.classes { b.model.flows[fi].classes.push(c.clone()) }
+            for st in n.styles { b.model.flows[fi].styles.push(st.clone()) }
+            continue
+        }
+        kept.push(copy_node(n))
+    }
+    b.model.nodes = kept
+    // Rebuild node_at for the kept nodes.
+    b.node_at = Map.new()
+    for i in 0..b.model.nodes.len() { b.node_at.insert(b.model.nodes[i].id.clone(), i) }
+
+    // Global nodes do not belong to any flow.
+    let globals = std.mem.take(mut b.global_ids)
+    for fi in 0..b.model.flows.len() {
+        let filtered: Vec<str> = []
+        for id in std.mem.take(mut b.model.flows[fi].nodes) {
+            if globals.lookup(id.clone()) is .Some(_) { continue }
+            if id == b.model.flows[fi].id { continue }
+            filtered.push(id.clone())
+        }
+        b.model.flows[fi].nodes = filtered
+    }
+
+    // Apply class assignments.
+    let class_assigns = std.mem.take(mut b.class_assigns)
+    for ca in class_assigns {
+        for id in ca.ids { add_node_class(mut b, id, ca.cls) }
+    }
+
+    // Apply click links and tooltips.
+    let c_links = std.mem.take(mut b.click_links)
+    let c_tips = std.mem.take(mut b.click_tooltips)
+    for (id, url) in c_links.entries() {
+        if b.node_at.lookup(id.clone()) is .Some(i) { b.model.nodes[i].link = .Some(url.clone()) }
+    }
+    for (id, tip) in c_tips.entries() {
+        if b.node_at.lookup(id.clone()) is .Some(i) && !tip.is_empty() { b.model.nodes[i].tooltip = .Some(tip.clone()) }
+    }
+
+    // Apply linkStyle statements.
+    let link_styles = std.mem.take(mut b.link_styles)
+    for ls in link_styles {
+        for pos in ls.positions {
+            if pos == "default" {
+                for i in 0..b.model.edges.len() {
+                    for st in ls.styles { b.model.edges[i].styles.push(st.clone()) }
+                    if ls.interpolate is .Some(c) { b.model.edges[i].curve = .Some(c.clone()) }
+                }
+            } else {
+                let num = std.num.parse_u64(pos) catch { std.Malformed { .. } | std.Overflow => std.u64.MAX }
+                if num == std.u64.MAX || num >= b.model.edges.len() {
+                    fail fail_at(ls.line, "The linkStyle index ${pos} is out of range.")
+                }
+                let ei = num
+                for st in ls.styles { b.model.edges[ei].styles.push(st.clone()) }
+                if ls.interpolate is .Some(c) { b.model.edges[ei].curve = .Some(c.clone()) }
+            }
+        }
+    }
+    // Basic limit check.
+    if b.model.nodes.len() > options.max_nodes { fail .Limit { what: "nodes", max: options.max_nodes } }
+    if b.model.edges.len() > options.max_edges { fail .Limit { what: "edges", max: options.max_edges } }
+    b.model
+}

@@ -1,0 +1,235 @@
+/// Swimlane diagrams: flowchart syntax with top-level subgraphs drawn as lanes.
+namespace swimlane
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> flowchart.Flowchart fails { scene.Error } {
+    let low = std.text.ascii_lower_str(src.header)
+    if low != "swimlane-beta" { fail .Unsupported { header: src.header.clone() } }
+    // Hand the flowchart parser the same text under its own header word.
+    let lines: Vec<scene.Line> = []
+    for i in 0..src.lines.len() {
+        let l = src.lines[i]
+        let text = if i == 0 {
+            let cut = src.header.len()
+            if l.text.len() >= cut { "flowchart${l.text[cut..l.text.len()]}" } else { "flowchart" }
+        } else { l.text.clone() }
+        lines.push(scene.Line { at: l.at, text, indent: l.indent })
+    }
+    let as_flow = scene.Source { header: "flowchart", title: src.title.clone(), config: src.config.clone(), lines }
+    let model = flowchart.parse(as_flow, options)?
+    // Top-level subgraphs are lanes. Nodes outside every lane join one unnamed lane.
+    let loose = false
+    for n in model.nodes { if n.parent is .None { loose = true } }
+    if loose {
+        let idx = model.clusters.len()
+        model.clusters.push(flowchart.Cluster { id: "__swimlane_default__", title: "", parent: .None })
+        for i in 0..model.nodes.len() {
+            if model.nodes[i].parent is .None { model.nodes[i].parent = .Some(idx) }
+        }
+    }
+    model
+}
+
+priv fn shift_rect(r: graph.Rect, ox: f64, oy: f64) -> scene.Rect {
+    scene.Rect { x: r.x + ox, y: r.y + oy, w: r.w, h: r.h }
+}
+
+priv fn flow_axis(d: flowchart.Dir) -> bool { d == .Lr || d == .Rl }
+
+priv fn build<M: scene.Measure>(model: flowchart.Flowchart, conf: flowchart.Conf, dir: flowchart.Dir, wrap: f64, spacing: f64, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let views = flowchart.measure_nodes(model, conf, wrap, m)
+    let cviews = flowchart.measure_clusters(model, conf, wrap, m)
+    let (node_at, cluster_at) = flowchart.build_id_maps(model)
+    let eviews = flowchart.measure_edges(model, conf, wrap, m, node_at, cluster_at)
+    let sideways = flow_axis(dir)
+
+    let gn: Vec<graph.Node> = []
+    for i in 0..views.len() {
+        let parent: Option<u32> = if model.nodes[i].parent is .Some(p) { .Some(p.to_u32()) } else { .None }
+        gn.push(graph.Node { width: std.f64.max(views[i].w, 1.0), height: std.f64.max(views[i].h, 1.0), parent })
+    }
+    let lanes: Vec<u64> = []
+    for i in 0..model.clusters.len() { if model.clusters[i].parent is .None { lanes.push(i) } }
+    // The default unnamed lane, when present, comes before the written lanes.
+    if lanes.len() > 1 {
+        let last = lanes[lanes.len() - 1]
+        if model.clusters[last].id == "__swimlane_default__" {
+            let li_prev: u64 = lanes.len() - 1
+            while li_prev > 0 {
+                lanes[li_prev] = lanes[li_prev - 1]
+                li_prev -= 1
+            }
+            lanes[0] = last
+        }
+    }
+    // Lane labels and the title band thickness.
+    let lane_views: Vec<scene.Label> = []
+    let head: f64 = 34.0
+    for li in 0..lanes.len() {
+        let ci = lanes[li]
+        let c = model.clusters[ci]
+        let st = flowchart.cluster_style(model, c.id, c.classes)
+        let font = flowchart.style_font(scene.Font { size: conf.base }, st)
+        let label = if c.title.is_empty() { scene.Label {} } else {
+            scene.layout(c.title.clone(), font, .Some(wrap), c.markdown, m)
+        }
+        if label.height + 16.0 > head { head = label.height + 16.0 }
+        lane_views.push(label)
+    }
+
+    let lane_room: Vec<f64> = Vec.filled(model.clusters.len(), 0.0)
+    for li in 0..lanes.len() { lane_room[lanes[li]] = lane_views[li].width + 16.0 }
+    let gc: Vec<graph.Cluster> = []
+    for i in 0..model.clusters.len() {
+        let c = model.clusters[i]
+        if c.parent is .None {
+            gc.push(graph.Cluster {
+                title_width: lane_room[i], title_height: 0.0, padding: if spacing < 1.0 { 6.0 } else { 12.0 }, parent: .None,
+            })
+        } else {
+            let parent: Option<u32> = if c.parent is .Some(p) { .Some(p.to_u32()) } else { .None }
+            gc.push(graph.Cluster {
+                title_width: cviews[i].label.width, title_height: cviews[i].title_h, padding: 12.0, parent,
+            })
+        }
+    }
+    let ge: Vec<graph.Edge> = []
+    for i in 0..model.edges.len() {
+        let e = model.edges[i]
+        let lw = if eviews[i].label.width > 0.0 || eviews[i].label.height > 0.0 { eviews[i].label.width + 12.0 } else { 0.0 }
+        let lh = if lw > 0.0 { eviews[i].label.height + 4.0 } else { 0.0 }
+        ge.push(graph.Edge {
+            from: eviews[i].from_ep, to: eviews[i].to_ep,
+            min_rank_span: e.min_span, label_width: lw, label_height: lh,
+        })
+    }
+    let opt = graph.Options {
+        direction: flowchart.graph_dir(dir),
+        rank_gap: conf.rank_gap * if spacing < 1.0 { 0.75 } else { 1.0 },
+        neighbor_gap: conf.node_gap * if spacing < 1.0 { 0.5 } else { 1.0 },
+        max_nodes: options.max_nodes,
+        max_clusters: options.max_nodes,
+        max_cluster_depth: 101,
+        max_edges: options.max_edges,
+    }
+    let order: Vec<u32> = []
+    for c in lanes { order.push(c.to_u32()) }
+    let lay = flowchart.try_lanes(gn, gc, ge, order, opt)?
+
+    let flow_len = if sideways { lay.width } else { lay.height }
+    let title_font = scene.Font { size: options.font_size, bold: true }
+    let title_wrap = if options.max_width is .Some(w) { std.f64.max(40.0, w - 2.0 * conf.pad) } else { 4000.0 }
+    let title_label = if model.title is .Some(t) && !t.is_empty() {
+        scene.layout(t.clone(), title_font, .Some(title_wrap), false, m)
+    } else { scene.Label {} }
+    let title_h = if title_label.height > 0.0 { title_label.height + 12.0 } else { 0.0 }
+    let extent_along = flow_len + head
+    let inner_w = if sideways { std.f64.max(extent_along, title_label.width) } else { std.f64.max(lay.width, title_label.width) }
+    let inner_h = if sideways { lay.height } else { extent_along }
+    let width = std.f64.ceil(std.f64.max(inner_w + 2.0 * conf.pad, 2.0 * conf.pad + 1.0))
+    let height = std.f64.ceil(std.f64.max(inner_h + title_h + 2.0 * conf.pad, 2.0 * conf.pad + 1.0))
+    let cross_w = if sideways { extent_along } else { lay.width }
+    let ox_base = conf.pad + (inner_w - cross_w) / 2.0
+    let oy_base = conf.pad + title_h
+    let ox = ox_base + if sideways { head } else { 0.0 }
+    let oy = oy_base + if !sideways { head } else { 0.0 }
+
+    let name: Option<str> = if model.acc_title is .Some(t) { .Some(scene.decode_entities(t)) }
+        else if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let sc = scene.Scene { kind: "swimlane", width, height, title: name, descr }
+    if title_label.height > 0.0 {
+        scene.put(mut sc, scene.copy_label(title_label), width / 2.0, conf.pad + title_label.height / 2.0, .Middle, .Ink)
+    }
+
+    // Lanes: full-length outline with a title band at the top or left, where it is read first.
+    for li in 0..lanes.len() {
+        let ci = lanes[li]
+        let c = model.clusters[ci]
+        let st = flowchart.cluster_style(model, c.id, c.classes)
+        let lr = lay.clusters[ci]
+        let layout_rect = if sideways { graph.Rect { x: lr.x - head, y: lr.y, w: lr.w + head, h: lr.h } }
+            else { graph.Rect { x: lr.x, y: lr.y - head, w: lr.w, h: lr.h + head } }
+        let frame = scene.Rect {
+            x: layout_rect.x + ox, y: layout_rect.y + oy,
+            w: layout_rect.w, h: layout_rect.h,
+        }
+        let href: Option<str> = if model.links.lookup(c.id) is .Some(u) { .Some(u.clone()) } else { .None }
+        sc.open(scene.Group { role: .Cluster, class: "cluster lane", id: c.id.clone(), bounds: .Some(frame), href })
+        let outline_fill: scene.Paint = if st.fill is .Some(col) { flowchart.style_paint_color(col) } else { .None }
+        let stroke: scene.Paint = if st.stroke is .Some(col) { flowchart.style_paint_color(col) } else { .Border }
+        let sw = st.stroke_width ?? 1.0
+        let dash: scene.Dash = st.dash ?? .Solid
+        sc.shape(scene.Shape { geom: .Box { rect: frame, radius: 0.0 }, fill: outline_fill, stroke, width: sw, dash })
+        let band = if sideways {
+            scene.Rect { x: frame.x, y: frame.y, w: head, h: frame.h }
+        } else { scene.Rect { x: frame.x, y: frame.y, w: frame.w, h: head } }
+        let band_fill: scene.Paint = if st.fill is .Some(col) { flowchart.style_paint_color(col) } else { .SurfaceAlt }
+        sc.shape(scene.Shape { geom: .Box { rect: band, radius: 0.0 }, fill: band_fill, stroke, width: sw, dash })
+        let label = lane_views[li]
+        if label.lines.len() > 0 {
+            let ink: scene.Paint = if st.color is .Some(col) { flowchart.style_paint_color(col) } else { .Muted }
+            let lbl = scene.copy_label(label)
+            if sideways {
+                scene.put_turned(mut sc, lbl, band.x + band.w / 2.0, band.y + band.h / 2.0, ink)
+            } else {
+                scene.put(mut sc, lbl, band.x + band.w / 2.0, band.y + band.h / 2.0, .Middle, ink)
+            }
+        }
+        sc.close()
+    }
+    // Nested groups inside lanes.
+    let points: u64 = {
+        let p: u64 = 0
+        for e in lay.edges { p += e.points.len() }
+        p
+    }
+    let quick = model.clusters.len() * points <= flowchart.TITLE_WORK
+    let hidden: Vec<bool> = []
+    for e in model.edges { hidden.push(e.stroke == .Invisible) }
+    for i in 0..model.clusters.len() {
+        let c = model.clusters[i]
+        if c.parent is .None { continue }
+        let sr = lay.clusters[i]
+        let rect = shift_rect(sr, ox, oy)
+        if rect.w <= 0.0 || rect.h <= 0.0 { continue }
+        let st = cviews[i].style
+        let fill: scene.Paint = if st.fill is .Some(col) { flowchart.style_paint_color(col) } else { .Surface }
+        let stroke: scene.Paint = if st.stroke is .Some(col) { flowchart.style_paint_color(col) } else { .Border }
+        let sw = st.stroke_width ?? 1.0
+        let dash: scene.Dash = st.dash ?? .Solid
+        let href: Option<str> = if model.links.lookup(c.id) is .Some(u) { .Some(u.clone()) } else { .None }
+        sc.open(scene.Group { role: .Cluster, class: "cluster", id: c.id.clone(), bounds: .Some(rect), href })
+        sc.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill, stroke, width: sw, dash })
+        if cviews[i].label.lines.len() > 0 {
+            let ink: scene.Paint = if st.color is .Some(col) { flowchart.style_paint_color(col) } else { .Muted }
+            let title = scene.copy_label(cviews[i].label)
+            let strip = scene.Rect { x: rect.x + 12.0, y: rect.y + 6.0, w: rect.w - 24.0, h: title.height }
+            let at = if quick { flowchart.title_place(strip, title.width, hidden, lay, ox, oy) } else { strip.x }
+            scene.put(mut sc, title, at, strip.y + strip.h / 2.0, .Start, ink)
+        }
+        sc.close()
+    }
+
+    let (nrects, npolys) = flowchart.node_outlines(model, views, lay, ox, oy)
+    flowchart.draw_edges(mut sc, model, eviews, lay, ox, oy, nrects, npolys)
+    flowchart.draw_edge_labels(mut sc, eviews, lay, ox, oy)
+    flowchart.draw_nodes(mut sc, model, views, lay, ox, oy)
+    sc
+}
+
+pub fn draw<M: scene.Measure>(model: flowchart.Flowchart, src: scene.Source, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let conf = flowchart.make_conf(src, options)
+    let natural = build(model, conf, model.direction, conf.wrap, 1.0, options, m)?
+    let avail = options.max_width ?? return natural
+    if !std.f64.is_finite(avail) || avail <= 0.0 || natural.width <= avail { return natural }
+    let tight_wrap = std.f64.max(40.0, std.f64.min(conf.wrap, std.f64.min(avail * 0.3, conf.wrap * 0.5)))
+    let tight = build(model, conf, model.direction, tight_wrap, 0.5, options, m)?
+    if tight.width <= avail { return tight }
+    let best = if tight.width < natural.width { tight } else { natural }
+    let turned_dir: flowchart.Dir = match model.direction { .Lr | .Rl => .Tb, .Tb | .Bt => .Lr }
+    let turned = build(model, conf, turned_dir, conf.wrap, 1.0, options, m)?
+    if turned.width <= avail { return turned }
+    let turned_tight = build(model, conf, turned_dir, tight_wrap, 0.5, options, m)?
+    let chosen = if turned.width < best.width { turned } else { best }
+    if turned_tight.width < chosen.width { turned_tight } else { chosen }
+}

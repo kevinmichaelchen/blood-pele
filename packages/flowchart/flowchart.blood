@@ -1,0 +1,621 @@
+/// Flowcharts: model and parser entry.
+namespace flowchart
+
+@derive(Copy, Eq, Show)
+pub enum Dir { Tb, Bt, Lr, Rl }
+
+@derive(Copy, Eq, Show)
+pub enum Stroke { Normal, Thick, Dotted, Invisible }
+
+@derive(Copy, Eq, Show)
+pub enum Marker { None, Arrow, Circle, Cross }
+
+@derive(Copy, Eq, Show)
+pub enum Curve { Smooth, Linear, StepBefore, StepAfter, Step, StepMiddle }
+
+@derive(Copy, Eq, Show)
+pub struct DirChoice { pub set: bool = false, pub dir: Dir = .Tb }
+
+pub struct Node {
+    pub id: str,
+    pub label: str,
+    pub markdown: bool = false,
+    pub shape: Shape = .Rect,
+    pub parent: Option<u64> = .None,
+    pub classes: Vec<str> = [],
+    pub asset: bool = false,
+    pub asset_h: Option<f64> = .None,
+    pub explicit_label: bool = false,
+}
+
+pub struct Cluster {
+    pub id: str,
+    pub title: str = "",
+    pub markdown: bool = false,
+    pub parent: Option<u64> = .None,
+    pub direction: Option<Dir> = .None,
+    pub classes: Vec<str> = [],
+}
+
+pub struct Edge {
+    pub id: str = "",
+    pub from_id: str,
+    pub to_id: str,
+    pub label: str = "",
+    pub markdown: bool = false,
+    pub stroke: Stroke = .Normal,
+    pub start_marker: Marker = .None,
+    pub end_marker: Marker = .None,
+    pub min_span: u32 = 1,
+    pub curve: Option<Curve> = .None,
+    pub classes: Vec<str> = [],
+}
+
+pub struct Flowchart {
+    pub title: Option<str> = .None
+    pub acc_title: Option<str> = .None
+    pub acc_descr: Option<str> = .None
+    pub direction: Dir = .Tb
+    pub nodes: Vec<Node> = []
+    pub clusters: Vec<Cluster> = []
+    pub edges: Vec<Edge> = []
+    pub class_defs: Map<str, Style>
+    pub styles: Map<str, Style>
+    pub links: Map<str, str>
+    pub link_styles: Map<u64, Style>
+    pub edge_default: Style = Style {}
+}
+
+@derive(Copy, Eq)
+pub struct Scan { pub quote: bool = false, pub backtick: bool = false, pub depth: i64 = 0 }
+
+pub fn clone_node(n: Node) -> Node {
+    let classes: Vec<str> = []
+    for c in n.classes { classes.push(c.clone()) }
+    Node {
+        id: n.id.clone(),
+        label: n.label.clone(),
+        markdown: n.markdown,
+        shape: n.shape,
+        parent: n.parent,
+        classes,
+        asset: n.asset,
+        asset_h: n.asset_h,
+        explicit_label: n.explicit_label,
+    }
+}
+
+pub fn after_keyword(text: str, word: str) -> Option<str> {
+    if !text.starts_with(word) { return .None }
+    if text.len() == word.len() { return .Some("") }
+    let b = text.byte(word.len())
+    if b != 32 && b != 9 && b != 58 { return .None }
+    .Some(text[word.len()..text.len()].trim().clone())
+}
+
+pub fn parse_dir_token(raw: str) -> Option<Dir> {
+    let t = raw.trim().clone()
+    if t.is_empty() { return .None }
+    let first = t.byte(0)
+    if first == 60 { return .Some(.Rl) }
+    if first == 62 { return .Some(.Lr) }
+    if first == 94 { return .Some(.Bt) }
+    if first == 118 || first == 86 { return .Some(.Tb) }
+    let word = first_token(t)
+    match std.text.ascii_lower_str(word) {
+        "tb" | "td" => .Some(.Tb),
+        "bt" => .Some(.Bt),
+        "lr" => .Some(.Lr),
+        "rl" => .Some(.Rl),
+        _ => .None,
+    }
+}
+
+pub fn first_token(text: str) -> str {
+    let s = text.trim()
+    let at = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == 32 || b == 9 || b == 10 { break }
+        at += 1
+    }
+    s[0..at].clone()
+}
+
+pub fn rest_after_token(text: str) -> str {
+    let s = text.trim()
+    let at = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == 32 || b == 9 || b == 10 { break }
+        at += 1
+    }
+    s[at..s.len()].trim().clone()
+}
+
+pub fn scan_update(st: Scan, text: str) -> Scan {
+    let out = st
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let b = text.byte(at)
+        if out.quote {
+            if b == 34 { out.quote = false }
+            at += 1
+            continue
+        }
+        if out.backtick {
+            if b == 96 { out.backtick = false }
+            at += 1
+            continue
+        }
+        if b == 34 { out.quote = true }
+        else if b == 96 { out.backtick = true }
+        else if b == 91 || b == 40 || b == 123 { out.depth += 1 }
+        else if b == 93 || b == 41 || b == 125 { if out.depth > 0 { out.depth -= 1 } }
+        at += 1
+    }
+    out
+}
+
+priv fn scan_balanced(st: Scan) -> bool {
+    !st.quote && !st.backtick && st.depth == 0
+}
+
+/// Splits one balanced chunk at top-level semicolons.
+priv fn split_semis(text: str, at: u64, mut out: Vec<(u64, str)>) {
+    let n = text.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    let quote = false
+    let backtick = false
+    let depth: i64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let top = !quote && !backtick && depth == 0
+        if b == 59 && top {
+            let part = text[start..i].trim().clone()
+            if !part.is_empty() { out.push((at, move part)) }
+            start = i + 1
+        } else if quote {
+            if b == 34 { quote = false }
+        } else if backtick {
+            if b == 96 { backtick = false }
+        } else if b == 34 {
+            quote = true
+        } else if b == 96 {
+            backtick = true
+        } else if b == 91 || b == 40 || b == 123 {
+            depth += 1
+        } else if b == 93 || b == 41 || b == 125 {
+            if depth > 0 { depth -= 1 }
+        }
+        i += 1
+    }
+    let last = text[start..n].trim().clone()
+    if !last.is_empty() { out.push((at, move last)) }
+}
+
+/// Reads logical statements: joins lines while a quote or bracket is open, then splits at
+/// top-level semicolons. Every statement remembers its first source line.
+pub fn read_statements(lines: [scene.Line], start: u64) -> Vec<(u64, str)> fails { scene.Error } {
+    let out: Vec<(u64, str)> = []
+    let i = start
+    while i < lines.len() {
+        let at_line = lines[i].at
+        let parts: Vec<str> = []
+        let st = Scan {}
+        let mut_idx = i
+        while mut_idx < lines.len() {
+            parts.push(lines[mut_idx].text.clone())
+            st = scan_update(st, lines[mut_idx].text)
+            mut_idx += 1
+            if scan_balanced(st) { break }
+        }
+        if !scan_balanced(st) {
+            let what = if st.quote || st.backtick { "A quote is not closed." } else { "A bracket is not closed." }
+            fail .Syntax { line: at_line, message: what }
+        }
+        let joined = std.text.join(parts, "\n")
+        split_semis(joined, at_line, mut out)
+        i = mut_idx
+    }
+    out
+}
+
+pub struct Builder {
+    pub model: Flowchart,
+    pub node_at: Map<str, u64>,
+    pub cluster_at: Map<str, u64>,
+    pub edge_at: Map<str, u64>,
+    pub stack: Vec<u64>,
+    pub open_line: Vec<u64>,
+    pub pending_class: Vec<(str, str)>,
+}
+
+pub fn new_builder(title: Option<str>) -> Builder {
+    let m = Flowchart {
+        title: title.clone(),
+        class_defs: Map.new(),
+        styles: Map.new(),
+        links: Map.new(),
+        link_styles: Map.new(),
+    }
+    Builder {
+        model: m,
+        node_at: Map.new(),
+        cluster_at: Map.new(),
+        edge_at: Map.new(),
+        stack: [],
+        open_line: [],
+        pending_class: [],
+    }
+}
+
+pub fn fail_at(line: u64, msg: str) -> scene.Error {
+    .Syntax { line, message: msg.clone() }
+}
+
+pub fn current_parent(b: Builder) -> Option<u64> {
+    if b.stack.is_empty() { return .None }
+    .Some(b.stack[b.stack.len() - 1])
+}
+
+pub fn touch_node(mut b: Builder, id: str, line: u64) -> u64 {
+    if b.node_at.lookup(id) is .Some(i) {
+        if b.model.nodes[i].parent is .None {
+            if current_parent(b) is .Some(p) { b.model.nodes[i].parent = .Some(p) }
+        }
+        return i
+    }
+    let idx = b.model.nodes.len()
+    b.model.nodes.push(Node { id: id.clone(), label: id.clone(), parent: current_parent(b) })
+    b.node_at.insert(id.clone(), idx)
+    let _ = line
+    idx
+}
+
+pub fn apply_classes_to(mut b: Builder, id: str, classes: Vec<str>) {
+    if b.node_at.lookup(id) is .Some(i) {
+        for c in classes { b.model.nodes[i].classes.push(c.clone()) }
+        return
+    }
+    if b.edge_at.lookup(id) is .Some(i) {
+        for c in classes { b.model.edges[i].classes.push(c.clone()) }
+        return
+    }
+    if b.cluster_at.lookup(id) is .Some(i) {
+        for c in classes { b.model.clusters[i].classes.push(c.clone()) }
+        return
+    }
+    for c in classes { b.pending_class.push((id.clone(), c.clone())) }
+}
+
+pub fn merge_style_at(mut map: Map<str, Style>, id: str, st: Style) {
+    let base = map.lookup(id) ?? Style {}
+    map.insert(id.clone(), merge_style(base, st))
+}
+
+priv fn split_commas(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in raw.split(",") {
+        let t = p.trim().clone()
+        if !t.is_empty() { out.push(move t) }
+    }
+    out
+}
+
+pub fn parse_style_line(mut b: Builder, rest: str) {
+    let target = first_token(rest)
+    let decls = rest_after_token(rest)
+    if target.is_empty() || decls.is_empty() { return }
+    let st = parse_decls(decls)
+    for id in split_commas(target) {
+        merge_style_at(mut b.model.styles, id, st)
+    }
+}
+
+pub fn parse_classdef_line(mut b: Builder, rest: str) {
+    let names = first_token(rest)
+    let decls = rest_after_token(rest)
+    if names.is_empty() || decls.is_empty() { return }
+    for name in split_commas(names) {
+        let base = b.model.class_defs.lookup(name) ?? Style {}
+        b.model.class_defs.insert(name.clone(), merge_style(base, parse_decls(decls)))
+    }
+}
+
+pub fn parse_class_line(mut b: Builder, rest: str) {
+    let ids = split_commas(first_token(rest))
+    let names = rest_after_token(rest)
+    if names.is_empty() { return }
+    let classes: Vec<str> = []
+    for part in names.replace(",", " ").split(" ") {
+        let t = part.trim().clone()
+        if !t.is_empty() { classes.push(move t) }
+    }
+    for id in ids {
+        apply_classes_to(mut b, id, classes)
+    }
+}
+
+pub fn parse_linkstyle_line(mut b: Builder, rest: str) {
+    let selector = first_token(rest)
+    let decls = rest_after_token(rest)
+    if selector.is_empty() || decls.is_empty() { return }
+    let st = parse_decls(decls)
+    if std.text.ascii_lower_str(selector) == "default" {
+        b.model.edge_default = merge_style(b.model.edge_default, st)
+        return
+    }
+    for part in selector.replace(" ", ",").split(",") {
+        let t = part.trim().clone()
+        if t.is_empty() { continue }
+        let idx = std.num.parse_u64(t) ?? std.u64.MAX
+        if idx == std.u64.MAX { continue }
+        let base = b.model.link_styles.lookup(idx) ?? Style {}
+        b.model.link_styles.insert(idx, merge_style(base, st))
+    }
+}
+
+priv fn read_quoted(rest: str, at: u64) -> (str, u64) {
+    // `at` points at the opening quote.
+    let n = rest.len()
+    let out = ""
+    let start = at + 1
+    let i = at + 1
+    while i < n {
+        let b = rest.byte(i)
+        if b == 92 && i + 1 < n && rest.byte(i + 1) == 34 {
+            out.push(rest[start..i].clone())
+            out.push("\"")
+            i += 2
+            start = i
+            continue
+        }
+        if b == 34 {
+            out.push(rest[start..i].clone())
+            return (out, i + 1)
+        }
+        i += 1
+    }
+    out.push(rest[start..n].clone())
+    (out, n)
+}
+
+pub fn parse_click_line(mut b: Builder, rest: str) {
+    let ids_raw = first_token(rest)
+    if ids_raw.is_empty() { return }
+    let ids = split_commas(ids_raw)
+    let after = rest_after_token(rest)
+    let n = after.len()
+    let at = 0
+    while at < n {
+        let b0 = after.byte(at)
+        if b0 != 32 && b0 != 9 { break }
+        at += 1
+    }
+    if at >= n { return }
+    let url = ""
+    let first = after.byte(at)
+    if first == 34 {
+        let (q, _) = read_quoted(after, at)
+        url = q.trim().clone()
+    } else {
+        let word = first_token(after[at..n].clone())
+        let low = std.text.ascii_lower_str(word)
+        let after_word = rest_after_token(after[at..n].clone())
+        if low == "href" {
+            let rest2 = after_word
+            let p = 0
+            while p < rest2.len() && (rest2.byte(p) == 32 || rest2.byte(p) == 9) { p += 1 }
+            if p < rest2.len() {
+                if rest2.byte(p) == 34 {
+                    let (q, _) = read_quoted(rest2, p)
+                    url = q.trim().clone()
+                } else {
+                    url = first_token(rest2[p..rest2.len()].clone())
+                }
+            }
+        } else if low == "call" || low == "callback" {
+            return
+        } else if low.starts_with("http://") || low.starts_with("https://") || word.starts_with("/") || word.starts_with("./") || word.starts_with("#") {
+            url = word
+        } else {
+            return
+        }
+    }
+    if url.is_empty() { return }
+    let clean = scene.decode_entities(url)
+    for id in ids {
+        b.model.links.insert(id.clone(), clean.clone())
+    }
+}
+
+pub fn parse_acc_line(mut b: Builder, rest: str) {
+    let t = rest.trim().clone()
+    let body = if t.starts_with(":") { t[1..t.len()].trim().clone() } else { t }
+    if body.starts_with("{") {
+        let inner = body[1..body.len()].clone()
+        let close = inner.find("}") ?? std.u64.MAX
+        let piece = if close == std.u64.MAX { inner.trim().clone() } else { inner[0..close].trim().clone() }
+        let parts: Vec<str> = []
+        for line in piece.split("\n") {
+            let l = line.trim().clone()
+            if !l.is_empty() { parts.push(move l) }
+        }
+        b.model.acc_descr = .Some(std.text.join(parts, "\n"))
+    } else {
+        b.model.acc_descr = .Some(body)
+    }
+}
+
+pub fn parse_title_line(mut b: Builder, rest: str) {
+    let t = rest.trim().clone()
+    let body = if t.starts_with(":") { t[1..t.len()].trim().clone() } else { t }
+    if !body.is_empty() { b.model.title = .Some(body) }
+}
+
+pub fn parse_subgraph(mut b: Builder, rest: str, line: u64) fails { scene.Error } {
+    let t = rest.trim().clone()
+    if t.is_empty() { fail fail_at(line, "Expected a subgraph name.") }
+    let id = ""
+    let title = ""
+    let markdown = false
+    let bracket = t.find("[") ?? std.u64.MAX
+    if bracket != std.u64.MAX && t.ends_with("]") {
+        let id_raw = t[0..bracket].trim().clone()
+        let title_raw = t[bracket + 1..t.len() - 1].trim().clone()
+        id = strip_quotes(id_raw).0
+        let cleaned = clean_label(title_raw)
+        title = cleaned.0
+        markdown = cleaned.1
+    } else if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2 {
+        let cleaned = clean_label(t)
+        title = cleaned.0
+        markdown = cleaned.1
+        id = title.clone()
+    } else {
+        let cleaned = clean_label(t)
+        title = cleaned.0
+        markdown = cleaned.1
+        id = title.clone()
+    }
+    if id.is_empty() { id = "subGraph${b.model.clusters.len()}" }
+    if id.contains(" ") { id = "subGraph${b.model.clusters.len()}" }
+    if b.cluster_at.lookup(id) is .Some(existing) {
+        // Reopening a subgraph adds to it; nesting it inside itself is a cycle.
+        for s in b.stack { if s == existing { fail fail_at(line, "Subgraph ${id} is inside itself.") } }
+        b.stack.push(existing)
+        b.open_line.push(line)
+        return
+    }
+    let idx = b.model.clusters.len()
+    b.model.clusters.push(Cluster { id: id.clone(), title, markdown, parent: current_parent(b) })
+    b.cluster_at.insert(id.clone(), idx)
+    b.stack.push(idx)
+    b.open_line.push(line)
+}
+
+pub fn parse_end(mut b: Builder, line: u64) fails { scene.Error } {
+    if b.stack.is_empty() { fail fail_at(line, "end has no subgraph to close.") }
+    let _ = b.stack.pop() ?? 0
+    let _ = b.open_line.pop() ?? 0
+}
+
+pub fn parse_statement(mut b: Builder, text: str, line: u64, options: scene.Options) fails { scene.Error } {
+    let s = text.trim().clone()
+    if s.is_empty() { return }
+    if s == "end" { parse_end(mut b, line)?; return }
+    if after_keyword(s, "subgraph") is .Some(rest) { parse_subgraph(mut b, rest, line)?; return }
+    if after_keyword(s, "direction") is .Some(rest) {
+        let dir = parse_dir_token(rest) ?? fail fail_at(line, "\"${rest.trim()}\" is not a direction.")
+        if b.stack.is_empty() { b.model.direction = dir } else {
+            let idx = b.stack[b.stack.len() - 1]
+            b.model.clusters[idx].direction = .Some(dir)
+        }
+        return
+    }
+    if after_keyword(s, "style") is .Some(rest) { parse_style_line(mut b, rest); return }
+    if after_keyword(s, "classDef") is .Some(rest) { parse_classdef_line(mut b, rest); return }
+    if after_keyword(s, "class") is .Some(rest) { parse_class_line(mut b, rest); return }
+    if after_keyword(s, "linkStyle") is .Some(rest) { parse_linkstyle_line(mut b, rest); return }
+    if after_keyword(s, "click") is .Some(rest) { parse_click_line(mut b, rest); return }
+    if after_keyword(s, "accTitle") is .Some(rest) {
+        let t = rest.trim().clone()
+        let body = if t.starts_with(":") { t[1..t.len()].trim().clone() } else { t }
+        b.model.acc_title = .Some(body)
+        return
+    }
+    if after_keyword(s, "accDescr") is .Some(rest) { parse_acc_line(mut b, rest); return }
+    if after_keyword(s, "title") is .Some(rest) { parse_title_line(mut b, rest); return }
+    if try_edge_meta(mut b, s, line)? { return }
+    parse_flow_statement(mut b, s, line, options)?
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Flowchart fails { scene.Error } {
+    let low = std.text.ascii_lower_str(src.header)
+    if low != "graph" && low != "flowchart" && low != "flowchart-elk" {
+        fail .Unsupported { header: src.header.clone() }
+    }
+    let head = src.lines[0].text.clone()
+    let after_head = head[low.len()..head.len()].trim().clone()
+    let b = new_builder(src.title)
+    let tail = ""
+    if !after_head.is_empty() && !after_head.starts_with(";") {
+        let end = 0
+        while end < after_head.len() {
+            let ch = after_head.byte(end)
+            if ch == 32 || ch == 9 || ch == 59 { break }
+            end += 1
+        }
+        let tok = after_head[0..end].clone()
+        if parse_dir_token(tok) is .Some(d) {
+            b.model.direction = d
+        } else if !tok.is_empty() {
+            fail fail_at(src.lines[0].at, "\"${tok}\" is not a direction.")
+        }
+        let rest = after_head[end..after_head.len()].trim().clone()
+        if rest.starts_with(";") { tail = rest[1..rest.len()].trim().clone() }
+        else if !rest.is_empty() { fail fail_at(src.lines[0].at, "Unexpected text after the direction: ${rest}") }
+    } else if after_head.starts_with(";") {
+        tail = after_head[1..after_head.len()].trim().clone()
+    }
+    if !tail.is_empty() {
+        let syn: Vec<(u64, str)> = []
+        split_semis(tail, src.lines[0].at, mut syn)
+        for st in syn { parse_statement(mut b, st.1, st.0, options)? }
+    }
+    let statements = read_statements(src.lines, 1)?
+    for st in statements { parse_statement(mut b, st.1, st.0, options)? }
+    if !b.stack.is_empty() {
+        let idx = b.stack.len() - 1
+        fail fail_at(b.open_line[idx], "This subgraph has no end.")
+    }
+    // Classes written before their target still apply.
+    let pending = std.mem.take(mut b.pending_class)
+    for pair in pending {
+        let pid = pair.0.clone()
+        let pcls = pair.1.clone()
+        apply_classes_to(mut b, pid, [pcls])
+    }
+    // A subgraph id shadows a plain node of the same name created by an earlier reference.
+    let old_nodes = std.mem.take(mut b.model.nodes)
+    let kept: Vec<Node> = []
+    for i in 0..old_nodes.len() {
+        let n = old_nodes[i]
+        if b.cluster_at.lookup(n.id) is .Some(_) && !n.explicit_label && !n.asset && n.classes.is_empty() {
+            continue
+        }
+        kept.push(clone_node(n))
+    }
+    b.model.nodes = kept
+    // The layered layout and its routing search stay under a few seconds up to this size.
+    let node_limit = std.f64.min(options.max_nodes.to_f64(), 4000.0).to_u64()
+    let edge_limit = std.f64.min(options.max_edges.to_f64(), 8000.0).to_u64()
+    if b.model.nodes.len() > node_limit {
+        fail .Limit { what: "nodes", max: node_limit }
+    }
+    if b.model.edges.len() > edge_limit {
+        fail .Limit { what: "edges", max: edge_limit }
+    }
+    b.model
+}
+
+/// Reads a label body: strips outer quotes and markdown backticks, reporting markdown mode.
+pub fn clean_label(raw: str) -> (str, bool) {
+    let t = raw.trim().clone()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        t = t[1..t.len() - 1].clone()
+    }
+    let markdown = false
+    if t.len() >= 2 && t.starts_with("`") && t.ends_with("`") {
+        t = t[1..t.len() - 1].clone()
+        markdown = true
+    }
+    (t, markdown)
+}
+
+pub fn strip_quotes(raw: str) -> (str, bool) {
+    clean_label(raw)
+}

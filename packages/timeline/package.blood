@@ -1,0 +1,8 @@
+/// Mermaid timeline diagrams.
+Package {
+    name: "timeline"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scene" }]
+}

@@ -1,0 +1,8 @@
+/// Mermaid Gantt diagrams.
+Package {
+    name: "gantt"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scene" }]
+}

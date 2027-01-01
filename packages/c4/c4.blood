@@ -1,0 +1,736 @@
+/// C4 diagrams: model and parser.
+namespace c4
+
+pub struct Arg {
+    pub text: str,
+    pub quoted: bool,
+    pub key: str,
+}
+
+pub struct Shape {
+    pub alias: str,
+    pub label: str = "",
+    pub descr: str = "",
+    pub techn: str = "",
+    pub sprite: str = "",
+    pub tags: str = "",
+    pub kind: str = "system",
+    pub link: Option<str> = .None,
+    pub parent: Option<u64> = .None,
+    pub extras: Vec<(str, str)> = [],
+    pub line: u64 = 1,
+    pub has_label: bool = false,
+}
+
+pub struct Boundary {
+    pub alias: str,
+    pub label: str = "",
+    pub type_label: str = "system",
+    pub techn: str = "",
+    pub descr: str = "",
+    pub parent: Option<u64> = .None,
+    pub is_node: bool = false,
+    pub link: Option<str> = .None,
+    pub hidden: bool = false,
+    pub line: u64 = 1,
+}
+
+pub struct Rel {
+    pub from: str,
+    pub to: str,
+    pub label: str = "",
+    pub techn: str = "",
+    pub descr: str = "",
+    pub link: Option<str> = .None,
+    pub start_arrow: bool = false,
+    pub end_arrow: bool = true,
+    pub kind: str = "rel",
+    pub line: u64 = 1,
+}
+
+pub struct Model {
+    pub c4_type: str = "C4Context",
+    pub title: Option<str> = .None,
+    pub acc_title: Option<str> = .None,
+    pub acc_descr: Option<str> = .None,
+    pub shapes: Vec<Shape> = [],
+    pub boundaries: Vec<Boundary> = [],
+    pub rels: Vec<Rel> = [],
+    pub elem_bg: Map<str, u32>,
+    pub elem_font: Map<str, u32>,
+    pub elem_border: Map<str, u32>,
+    pub elem_shape: Map<str, str>,
+    pub rel_text: Map<str, u32>,
+    pub rel_line: Map<str, u32>,
+    pub rel_ox: Map<str, f64>,
+    pub rel_oy: Map<str, f64>,
+    pub shape_in_row: u64 = 4,
+    pub boundary_in_row: u64 = 2,
+    pub direction: str = "",
+}
+
+pub struct Builder {
+    pub model: Model,
+    pub shape_at: Map<str, u64>,
+    pub rel_at: Map<str, u64>,
+    pub stack: Vec<u64>,
+    pub pending_boundary: Option<u64>,
+}
+
+priv fn make_builder(c4type: str, title: Option<str>) -> Builder {
+    Builder {
+        model: Model {
+            c4_type: c4type.clone(),
+            title: title.clone(),
+            elem_bg: Map.new(), elem_font: Map.new(), elem_border: Map.new(), elem_shape: Map.new(),
+            rel_text: Map.new(), rel_line: Map.new(), rel_ox: Map.new(), rel_oy: Map.new(),
+        },
+        shape_at: Map.new(),
+        rel_at: Map.new(),
+        stack: [],
+        pending_boundary: .None,
+    }
+}
+
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s.trim()) }
+
+priv fn is_ws(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+priv fn skip_ws(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && is_ws(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn strip_comment(raw: str) -> str {
+    let n = raw.len()
+    let i: u64 = 0
+    let q: u8 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if q != 0 {
+            if b == 92 && i + 1 < n { i += 2; continue }
+            if b == q { q = 0 }
+            i += 1
+            continue
+        }
+        if b == 34 || b == 39 { q = b; i += 1; continue }
+        if b == 37 && i + 1 < n && raw.byte(i + 1) == 37 { return raw[0..i].trim().clone() }
+        i += 1
+    }
+    raw.trim().clone()
+}
+
+priv fn unescape(raw: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 92 && i + 1 < raw.len() {
+            let d = raw.byte(i + 1)
+            if d == 34 || d == 39 || d == 92 { out.push(raw[i + 1..i + 2].clone()); i += 2; continue }
+            if d == 110 { out.push("\n"); i += 2; continue }
+        }
+        let cluster = std.text.cluster_at(raw, i)
+        let end = std.num.max(cluster.end, i + 1)
+        out.push(raw[i..end].clone())
+        i = end
+    }
+    out
+}
+
+priv fn read_quoted(s: str, at: u64, line: u64) -> (str, u64) fails { scene.Error } {
+    if at >= s.len() { fail .Syntax { line, message: "Expected a quoted string." } }
+    let q = s.byte(at)
+    if q != 34 && q != 39 { fail .Syntax { line, message: "Expected a quoted string." } }
+    let n = s.len()
+    let i = at + 1
+    let start = i
+    while i < n {
+        let b = s.byte(i)
+        if b == 92 && i + 1 < n { i += 2; continue }
+        if b == q { return (unescape(s[start..i].clone()), i + 1) }
+        let cluster = std.text.cluster_at(s, i)
+        i = std.num.max(cluster.end, i + 1)
+    }
+    fail .Syntax { line, message: "A string is missing its closing quote." }
+}
+
+priv fn unquote_arg(raw: str, line: u64) -> Arg fails { scene.Error } {
+    let t = raw.trim().clone()
+    if t.len() >= 2 && (t.byte(0) == 34 || t.byte(0) == 39) {
+        let q = read_quoted(t, 0, line)?
+        if q.1 < t.len() && !t[q.1..t.len()].trim().is_empty() {
+            fail .Syntax { line, message: "Unexpected text after a quoted argument." }
+        }
+        return Arg { text: q.0, quoted: true, key: "" }
+    }
+    Arg { text: t, quoted: false, key: "" }
+}
+
+priv fn split_args(inner: str, line: u64) -> Vec<str> fails { scene.Error } {
+    let out: Vec<str> = []
+    let n = inner.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    let q: u8 = 0
+    let depth: u64 = 0
+    if n == 0 { return out }
+    while i <= n {
+        if i < n {
+            let b = inner.byte(i)
+            if q != 0 {
+                if b == 92 && i + 1 < n { i += 2; continue }
+                if b == q { q = 0 }
+                i += 1
+                continue
+            }
+            if b == 34 || b == 39 { q = b; i += 1; continue }
+            if b == 40 { depth += 1 }
+            else if b == 41 { if depth > 0 { depth -= 1 } }
+        }
+        let at_end = i == n
+        if at_end || (depth == 0 && inner.byte(i) == 44) {
+            out.push(inner[start..i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if q != 0 { fail .Syntax { line, message: "A string in the arguments is never closed." } }
+    out
+}
+
+priv fn parse_args(inner: str, line: u64) -> Vec<Arg> fails { scene.Error } {
+    let out: Vec<Arg> = []
+    let segs = split_args(inner, line)?
+    if segs.len() == 1 && segs[0].is_empty() { return out }
+    for seg in segs {
+        let t = seg.trim().clone()
+        if t.is_empty() {
+            out.push(Arg { text: "", quoted: false, key: "" })
+            continue
+        }
+        if t.byte(0) == 36 {
+            let eq = t.find("=") catch { NotFound => fail .Syntax { line, message: "A named argument needs an equals sign." } }
+            let key = t[1..eq].trim().clone()
+            if key.is_empty() { fail .Syntax { line, message: "A named argument needs a name." } }
+            let val_raw = t[eq + 1..t.len()].trim().clone()
+            if val_raw.is_empty() { fail .Syntax { line, message: "A named argument needs a value." } }
+            let val = unquote_arg(val_raw, line)?
+            if val.text.is_empty() { fail .Syntax { line, message: "A named argument needs a value." } }
+            out.push(Arg { text: val.text, quoted: val.quoted, key })
+            continue
+        }
+        out.push(unquote_arg(t, line)?)
+    }
+    out
+}
+
+priv fn pos_args(args: [Arg]) -> Vec<Arg> {
+    let out: Vec<Arg> = []
+    for a in args {
+        if a.key.is_empty() {
+            out.push(Arg { text: a.text.clone(), quoted: a.quoted, key: "" })
+        }
+    }
+    out
+}
+
+priv fn named_value(args: [Arg], name: str) -> Option<str> {
+    for a in args {
+        if !a.key.is_empty() && a.key == name { return .Some(a.text.clone()) }
+    }
+    .None
+}
+
+priv fn key_for(a: str, b: str) -> str { "${a}\u{1}${b}" }
+
+priv fn color_of(raw: str) -> Option<u32> { flowchart.parse_color(raw) }
+
+priv fn shape_kind(word: str) -> str {
+    // systemdb_ext -> system_db_ext, etc.
+    let ext = word.ends_with("_ext")
+    let mut_b = if ext { word[0..word.len() - 4].clone() } else { word.clone() }
+    let out = ""
+    if mut_b == "person" { out = "person" }
+    else if mut_b == "system" { out = "system" }
+    else if mut_b == "systemdb" { out = "system_db" }
+    else if mut_b == "systemqueue" { out = "system_queue" }
+    else if mut_b == "container" { out = "container" }
+    else if mut_b == "containerdb" { out = "container_db" }
+    else if mut_b == "containerqueue" { out = "container_queue" }
+    else if mut_b == "component" { out = "component" }
+    else if mut_b == "componentdb" { out = "component_db" }
+    else if mut_b == "componentqueue" { out = "component_queue" }
+    else { out = mut_b }
+    if ext { "${out}_ext" } else { out.clone() }
+}
+
+priv fn is_container_like(kind: str) -> bool {
+    let k = if kind.ends_with("_ext") { kind[0..kind.len() - 4].clone() } else { kind.clone() }
+    k == "container" || k == "container_db" || k == "container_queue"
+        || k == "component" || k == "component_db" || k == "component_queue"
+}
+
+priv fn current_parent(b: Builder) -> Option<u64> {
+    if b.stack.is_empty() { return .None }
+    .Some(b.stack[b.stack.len() - 1])
+}
+
+priv fn add_shape(mut b: Builder, word: str, args: Vec<Arg>, line: u64, max_nodes: u64) -> u64 fails { scene.Error } {
+    let pa = pos_args(args.clone())
+    let alias = ""
+    let mut_off: u64 = 0
+    if pa.len() >= 1 && !pa[0].quoted {
+        alias = pa[0].text.clone()
+        mut_off = 1
+    }
+    let has_label = pa.len() > mut_off
+    let label = if has_label { pa[mut_off].text.clone() } else { "" }
+    let mut_techn = ""
+    let mut_descr = ""
+    let mut_sprite = ""
+    let mut_tags = ""
+    let kind = shape_kind(word)
+    if is_container_like(kind) {
+        if pa.len() > mut_off + 1 { mut_techn = pa[mut_off + 1].text.clone() }
+        if pa.len() > mut_off + 2 { mut_descr = pa[mut_off + 2].text.clone() }
+        if pa.len() > mut_off + 3 { mut_sprite = pa[mut_off + 3].text.clone() }
+        if pa.len() > mut_off + 4 { mut_tags = pa[mut_off + 4].text.clone() }
+    } else {
+        if pa.len() > mut_off + 1 { mut_descr = pa[mut_off + 1].text.clone() }
+        if pa.len() > mut_off + 2 { mut_sprite = pa[mut_off + 2].text.clone() }
+        if pa.len() > mut_off + 3 { mut_tags = pa[mut_off + 3].text.clone() }
+    }
+    if named_value(args, "descr") is .Some(v) { mut_descr = v }
+    if named_value(args, "techn") is .Some(v) { mut_techn = v }
+    if named_value(args, "sprite") is .Some(v) { mut_sprite = v }
+    if named_value(args, "tags") is .Some(v) { mut_tags = v }
+    let link_named = named_value(args, "link")
+    let extras: Vec<(str, str)> = []
+    for a in args {
+        if !a.key.is_empty() && a.key != "descr" && a.key != "techn" && a.key != "sprite"
+            && a.key != "tags" && a.key != "link" {
+            extras.push((a.key.clone(), a.text.clone()))
+        }
+    }
+    let parent = current_parent(b)
+    if !alias.is_empty() {
+        if b.shape_at.lookup(alias.clone()) is .Some(i) {
+            b.model.shapes[i].kind = kind
+            if has_label { b.model.shapes[i].label = label }
+            if !mut_descr.is_empty() { b.model.shapes[i].descr = mut_descr }
+            if !mut_techn.is_empty() { b.model.shapes[i].techn = mut_techn }
+            if !mut_sprite.is_empty() { b.model.shapes[i].sprite = mut_sprite }
+            if !mut_tags.is_empty() { b.model.shapes[i].tags = mut_tags }
+            if link_named is .Some(_) { b.model.shapes[i].link = link_named.clone() }
+            b.model.shapes[i].parent = parent
+            for e in extras { b.model.shapes[i].extras.push((e.0.clone(), e.1.clone())) }
+            return i
+        }
+    }
+    if b.model.shapes.len() >= max_nodes { fail .Limit { what: "shapes", max: max_nodes } }
+    let idx = b.model.shapes.len()
+    b.model.shapes.push(Shape {
+        alias: alias.clone(), label, descr: mut_descr, techn: mut_techn,
+        sprite: mut_sprite, tags: mut_tags, kind, link: link_named,
+        parent, extras, line, has_label,
+    })
+    if !alias.is_empty() { b.shape_at.insert(alias, idx) }
+    idx
+}
+
+priv fn add_boundary(mut b: Builder, word: str, args: Vec<Arg>, line: u64, max_nodes: u64) -> u64 fails { scene.Error } {
+    let pa = pos_args(args.clone())
+    let alias = ""
+    let mut_off: u64 = 0
+    if pa.len() >= 1 && !pa[0].quoted {
+        alias = pa[0].text.clone()
+        mut_off = 1
+    }
+    let label = if pa.len() > mut_off { pa[mut_off].text.clone() } else { "" }
+    let is_node = word == "node" || word == "node_l" || word == "node_r" || word == "deployment_node"
+        || word == "deployment_node_l" || word == "deployment_node_r"
+    let mut_type = "system"
+    if word == "enterprise_boundary" { mut_type = "ENTERPRISE" }
+    else if word == "system_boundary" { mut_type = "SYSTEM" }
+    else if word == "container_boundary" { mut_type = "CONTAINER" }
+    else if is_node { mut_type = "node" }
+    let mut_techn = ""
+    let mut_descr = ""
+    if is_node {
+        if pa.len() > mut_off + 1 { mut_techn = pa[mut_off + 1].text.clone() }
+        if pa.len() > mut_off + 2 { mut_descr = pa[mut_off + 2].text.clone() }
+    } else {
+        if pa.len() > mut_off + 1 && !pa[mut_off + 1].text.is_empty() { mut_type = pa[mut_off + 1].text.clone() }
+        if pa.len() > mut_off + 2 { mut_descr = pa[mut_off + 2].text.clone() }
+    }
+    if named_value(args, "type") is .Some(v) { if !v.is_empty() { mut_type = v } }
+    if named_value(args, "techn") is .Some(v) { mut_techn = v }
+    if named_value(args, "descr") is .Some(v) { mut_descr = v }
+    let link_named = named_value(args, "link")
+    if b.model.boundaries.len() >= max_nodes { fail .Limit { what: "boundaries", max: max_nodes } }
+    if b.stack.len() >= 128 { fail .Limit { what: "nested boundaries", max: 128 } }
+    let idx = b.model.boundaries.len()
+    let parent = current_parent(b)
+    // Detect the cycle and hide the open chain from the duplicate down.
+    let mut_found: Option<u64> = .None
+    if !alias.is_empty() {
+        for si in 0..b.stack.len() {
+            let bi = b.stack[si]
+            if b.model.boundaries[bi].alias == alias { mut_found = .Some(si) }
+        }
+    }
+    let mut_hidden = false
+    if mut_found is .Some(fi) {
+        mut_hidden = true
+        let mut_j = fi + 1
+        while mut_j < b.stack.len() {
+            let bi = b.stack[mut_j]
+            b.model.boundaries[bi].hidden = true
+            mut_j += 1
+        }
+    }
+    b.model.boundaries.push(Boundary {
+        alias: alias.clone(), label, type_label: mut_type, techn: mut_techn, descr: mut_descr,
+        parent, is_node, link: link_named, hidden: mut_hidden, line,
+    })
+    idx
+}
+
+priv fn add_rel(mut b: Builder, word: str, args: Vec<Arg>, line: u64, max_edges: u64) fails { scene.Error } {
+    if args.len() > 0 && !args[0].key.is_empty() {
+        fail .Syntax { line, message: "Rel needs its from and to arguments before named arguments." }
+    }
+    let mut_pa = pos_args(args.clone())
+    let pa: Vec<Arg> = []
+    if word == "relindex" {
+        if mut_pa.len() > 0 {
+            for k in 1..mut_pa.len() { pa.push(Arg { text: mut_pa[k].text.clone(), quoted: mut_pa[k].quoted, key: "" }) }
+        }
+    } else {
+        for k in 0..mut_pa.len() { pa.push(Arg { text: mut_pa[k].text.clone(), quoted: mut_pa[k].quoted, key: "" }) }
+    }
+    if pa.len() < 2 { return }
+    let has_named = named_value(args, "label") is .Some(_) || named_value(args, "techn") is .Some(_)
+        || named_value(args, "descr") is .Some(_) || named_value(args, "link") is .Some(_)
+    if pa.len() < 3 && !has_named { return }
+    let from = pa[0].text.clone()
+    let to = pa[1].text.clone()
+    let mut_label = if pa.len() >= 3 { pa[2].text.clone() } else { "" }
+    let mut_techn = if pa.len() >= 4 { pa[3].text.clone() } else { "" }
+    let mut_descr = if pa.len() >= 5 { pa[4].text.clone() } else { "" }
+    if named_value(args, "label") is .Some(v) { mut_label = v }
+    if named_value(args, "techn") is .Some(v) { mut_techn = v }
+    if named_value(args, "descr") is .Some(v) { mut_descr = v }
+    let link_named = named_value(args, "link")
+    let mut_start = false
+    let mut_end = true
+    if word == "birel" { mut_start = true; mut_end = true }
+    else if word == "rel_back" { mut_start = true; mut_end = false }
+    let key = key_for(from, to)
+    if b.rel_at.lookup(key.clone()) is .Some(i) {
+        if !mut_label.is_empty() { b.model.rels[i].label = mut_label }
+        if !mut_techn.is_empty() { b.model.rels[i].techn = mut_techn }
+        if !mut_descr.is_empty() { b.model.rels[i].descr = mut_descr }
+        if link_named is .Some(_) { b.model.rels[i].link = link_named.clone() }
+        b.model.rels[i].start_arrow = mut_start
+        b.model.rels[i].end_arrow = mut_end
+        b.model.rels[i].kind = word.clone()
+        return
+    }
+    if b.model.rels.len() >= max_edges { fail .Limit { what: "relations", max: max_edges } }
+    let idx = b.model.rels.len()
+    b.model.rels.push(Rel {
+        from, to, label: mut_label, techn: mut_techn, descr: mut_descr, link: link_named,
+        start_arrow: mut_start, end_arrow: mut_end, kind: word.clone(), line: line,
+    })
+    b.rel_at.insert(key, idx)
+}
+
+priv fn update_element_style(mut b: Builder, args: Vec<Arg>, line: u64) {
+    let pa = pos_args(args.clone())
+    if pa.len() == 0 { return }
+    let alias = pa[0].text.clone()
+    if alias.is_empty() { return }
+    let mut_bg: Option<u32> = .None
+    let mut_font: Option<u32> = .None
+    let mut_border: Option<u32> = .None
+    if pa.len() >= 2 { mut_bg = color_of(pa[1].text.clone()) }
+    if pa.len() >= 3 { mut_font = color_of(pa[2].text.clone()) }
+    if pa.len() >= 4 { mut_border = color_of(pa[3].text.clone()) }
+    if named_value(args, "bgColor") is .Some(v) { mut_bg = color_of(v) }
+    if named_value(args, "fontColor") is .Some(v) { mut_font = color_of(v) }
+    if named_value(args, "borderColor") is .Some(v) { mut_border = color_of(v) }
+    if mut_bg is .Some(c) { b.model.elem_bg.insert(alias.clone(), c) }
+    if mut_font is .Some(c) { b.model.elem_font.insert(alias.clone(), c) }
+    if mut_border is .Some(c) { b.model.elem_border.insert(alias.clone(), c) }
+    if named_value(args, "shape") is .Some(v) { b.model.elem_shape.insert(alias, v) }
+    let _ = line
+}
+
+priv fn parse_off(raw: str) -> Option<f64> {
+    let v = std.num.parse_f64(raw.trim().clone()) catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn update_rel_style(mut b: Builder, args: Vec<Arg>, line: u64) {
+    let pa = pos_args(args.clone())
+    if pa.len() < 2 { return }
+    let key = key_for(pa[0].text.clone(), pa[1].text.clone())
+    let mut_tc: Option<u32> = .None
+    let mut_lc: Option<u32> = .None
+    let mut_ox: Option<f64> = .None
+    let mut_oy: Option<f64> = .None
+    if pa.len() >= 3 { mut_tc = color_of(pa[2].text.clone()) }
+    if pa.len() >= 4 { mut_lc = color_of(pa[3].text.clone()) }
+    if pa.len() >= 5 { mut_ox = parse_off(pa[4].text.clone()) }
+    if pa.len() >= 6 { mut_oy = parse_off(pa[5].text.clone()) }
+    if named_value(args, "textColor") is .Some(v) { mut_tc = color_of(v) }
+    if named_value(args, "lineColor") is .Some(v) { mut_lc = color_of(v) }
+    if named_value(args, "offsetX") is .Some(v) { mut_ox = parse_off(v) }
+    if named_value(args, "offsetY") is .Some(v) { mut_oy = parse_off(v) }
+    if mut_tc is .Some(c) { b.model.rel_text.insert(key.clone(), c) }
+    if mut_lc is .Some(c) { b.model.rel_line.insert(key.clone(), c) }
+    if mut_ox is .Some(v) { b.model.rel_ox.insert(key.clone(), std.f64.clamp(v, -1000.0, 1000.0)) }
+    if mut_oy is .Some(v) { b.model.rel_oy.insert(key.clone(), std.f64.clamp(v, -1000.0, 1000.0)) }
+    let _ = line
+}
+
+priv fn update_layout_config(mut b: Builder, args: Vec<Arg>) {
+    let mut_slot: u64 = 0
+    for a in args {
+        if mut_slot == 0 {
+            let v = std.num.parse_i64(a.text.trim().clone()) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            if v >= 1 && v <= 1000 { b.model.shape_in_row = v.to_u64() }
+        } else if mut_slot == 1 {
+            let v = std.num.parse_i64(a.text.trim().clone()) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            if v >= 1 && v <= 1000 { b.model.boundary_in_row = v.to_u64() }
+        }
+        mut_slot += 1
+    }
+}
+
+priv fn parse_call(line: str, at: u64, line_no: u64) -> (str, u64) fails { scene.Error } {
+    if at >= line.len() || line.byte(at) != 40 { fail .Syntax { line: line_no, message: "Expected ( after a statement name." } }
+    let n = line.len()
+    let i = at + 1
+    let start = i
+    let q: u8 = 0
+    let depth: u64 = 1
+    while i < n {
+        let b = line.byte(i)
+        if q != 0 {
+            if b == 92 && i + 1 < n { i += 2; continue }
+            if b == q { q = 0 }
+            i += 1
+            continue
+        }
+        if b == 34 || b == 39 { q = b; i += 1; continue }
+        if b == 40 { depth += 1; i += 1; continue }
+        if b == 41 {
+            depth -= 1
+            if depth == 0 { return (line[start..i].clone(), i + 1) }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    fail .Syntax { line: line_no, message: "This argument list is never closed." }
+}
+
+priv fn read_word(line: str, at: u64) -> (str, u64) {
+    let i = at
+    while i < line.len() {
+        let b = line.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+        if !ok { break }
+        i += 1
+    }
+    (line[at..i].clone(), i)
+}
+
+priv fn word_rest(line: str, word: str) -> Option<str> {
+    if line.len() < word.len() { return .None }
+    if !line.is_char_boundary(word.len()) { return .None }
+    if !scene.matches_at_any_case(line, 0, word) { return .None }
+    if line.len() == word.len() { return .Some("") }
+    let b = line.byte(word.len())
+    if is_ws(b) || b == 58 { return .Some(line[word.len()..line.len()].trim().clone()) }
+    .None
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let c4type = src.lines[0].text.clone()[0..src.header.len()].clone()
+    let low = lower(src.header)
+    if low != "c4context" && low != "c4container" && low != "c4component" && low != "c4dynamic" && low != "c4deployment" {
+        fail .Unsupported { header: src.header.clone() }
+    }
+    let b = make_builder(c4type, src.title)
+    let max_nodes = std.num.min(options.max_nodes, 5000)
+    let max_edges = std.num.min(options.max_edges, 10000)
+    let mut_li: u64 = 0
+    while mut_li < src.lines.len() {
+        let ln = src.lines[mut_li]
+        mut_li += 1
+        let mut_text = strip_comment(ln.text)
+        if mut_li == 1 {
+            // Header line; anything after the header is parsed as content.
+            if mut_text.len() > src.header.len() {
+                mut_text = mut_text[src.header.len()..mut_text.len()].trim().clone()
+            } else {
+                continue
+            }
+            if mut_text.is_empty() { continue }
+        }
+        if mut_text.is_empty() { continue }
+        let mut_i: u64 = 0
+        if b.pending_boundary is .Some(pi) {
+            mut_i = skip_ws(mut_text, 0)
+            if mut_i >= mut_text.len() || mut_text.byte(mut_i) != 123 {
+                fail .Syntax { line: ln.at, message: "Expected { after the boundary." }
+            }
+            b.stack.push(pi)
+            b.pending_boundary = .None
+            mut_i += 1
+        }
+        let n = mut_text.len()
+        while mut_i < n {
+            mut_i = skip_ws(mut_text, mut_i)
+            while mut_i < n && mut_text.byte(mut_i) == 59 { mut_i += 1; mut_i = skip_ws(mut_text, mut_i) }
+            if mut_i >= n { break }
+            if mut_text.byte(mut_i) == 125 {
+                if b.stack.is_empty() { fail .Syntax { line: ln.at, message: "This } has no boundary to close." } }
+                let _ = b.stack.pop() ?? 0
+                mut_i += 1
+                continue
+            }
+            // Keywords that take a rest-of-line argument.
+            let rest_title = word_rest(mut_text[mut_i..n].clone(), "title")
+            if rest_title is .Some(rest) {
+                if !rest.is_empty() { b.model.title = .Some(rest) }
+                mut_i = n
+                break
+            }
+            let rest_act = word_rest(mut_text[mut_i..n].clone(), "acctitle")
+            if rest_act is .Some(rest) {
+                let v = if rest.starts_with(":") { rest[1..rest.len()].trim().clone() } else { rest }
+                if !v.is_empty() { b.model.acc_title = .Some(v) }
+                mut_i = n
+                break
+            }
+            let rest_direction = word_rest(mut_text[mut_i..n].clone(), "direction")
+            if rest_direction is .Some(rest) {
+                let d = rest.trim().clone()
+                if !d.is_empty() { b.model.direction = lower(d) }
+                mut_i = n
+                break
+            }
+            let rest_desc = word_rest(mut_text[mut_i..n].clone(), "accdescr")
+            if rest_desc is .Some(rest) {
+                let mut_body = rest.trim().clone()
+                if mut_body.starts_with(":") { mut_body = mut_body[1..mut_body.len()].trim().clone() }
+                if mut_body.starts_with("{") {
+                    let inline = mut_body[1..mut_body.len()].trim().clone()
+                    let parts: Vec<str> = []
+                    if inline.ends_with("}") {
+                        let inner = inline[0..inline.len() - 1].trim().clone()
+                        if !inner.is_empty() { parts.push(inner) }
+                    } else {
+                        if !inline.is_empty() { parts.push(inline) }
+                        let closed = false
+                        while mut_li < src.lines.len() {
+                            let l = src.lines[mut_li]
+                            mut_li += 1
+                            let t = strip_comment(l.text)
+                            if t == "}" || t.ends_with("}") {
+                                if t != "}" {
+                                    let piece = t[0..t.len() - 1].trim().clone()
+                                    if !piece.is_empty() { parts.push(piece) }
+                                }
+                                closed = true
+                                break
+                            }
+                            if !t.is_empty() { parts.push(t) }
+                        }
+                        if !closed { fail .Syntax { line: ln.at, message: "accDescr has no closing brace." } }
+                    }
+                    b.model.acc_descr = .Some(std.text.join(parts, "\n"))
+                } else if !mut_body.is_empty() {
+                    b.model.acc_descr = .Some(mut_body)
+                }
+                mut_i = n
+                break
+            }
+            let rest_desc2 = word_rest(mut_text[mut_i..n].clone(), "accdescription")
+            if rest_desc2 is .Some(rest) {
+                let mut_body = rest.trim().clone()
+                if mut_body.starts_with(":") { mut_body = mut_body[1..mut_body.len()].trim().clone() }
+                if !mut_body.is_empty() { b.model.acc_descr = .Some(mut_body) }
+                mut_i = n
+                break
+            }
+            if mut_text.byte(mut_i) == 123 {
+                fail .Syntax { line: ln.at, message: "A { appears without a boundary statement." }
+            }
+            let wp = read_word(mut_text, mut_i)
+            let word = wp.0
+            if word.is_empty() { fail .Syntax { line: ln.at, message: "Unexpected character." } }
+            let wlow = lower(word)
+            if wp.1 >= n || mut_text.byte(wp.1) != 40 {
+                fail .Syntax { line: ln.at, message: "Expected ( after $word." }
+            }
+            let call = parse_call(mut_text, wp.1, ln.at)?
+            let args = parse_args(call.0, ln.at)?
+            mut_i = skip_ws(mut_text, call.1)
+            let has_brace = mut_i < n && mut_text.byte(mut_i) == 123
+            if has_brace { mut_i += 1 }
+            // Dispatch.
+            if wlow == "person" || wlow == "person_ext" || wlow == "system" || wlow == "system_ext"
+                || wlow == "systemdb" || wlow == "systemdb_ext" || wlow == "systemqueue" || wlow == "systemqueue_ext"
+                || wlow == "container" || wlow == "container_ext" || wlow == "containerdb" || wlow == "containerdb_ext"
+                || wlow == "containerqueue" || wlow == "containerqueue_ext"
+                || wlow == "component" || wlow == "component_ext" || wlow == "componentdb" || wlow == "componentdb_ext"
+                || wlow == "componentqueue" || wlow == "componentqueue_ext" {
+                let _ = add_shape(mut b, wlow, args, ln.at, max_nodes)?
+                if has_brace { fail .Syntax { line: ln.at, message: "A shape cannot open a block." } }
+            } else if wlow == "enterprise_boundary" || wlow == "system_boundary" || wlow == "container_boundary"
+                || wlow == "boundary" || wlow == "deployment_node" || wlow == "node" || wlow == "node_l" || wlow == "node_r"
+                || wlow == "deployment_node_l" || wlow == "deployment_node_r" {
+                let bi = add_boundary(mut b, wlow, args, ln.at, max_nodes)?
+                if has_brace {
+                    b.stack.push(bi)
+                } else {
+                    if mut_i < n { fail .Syntax { line: ln.at, message: "Expected { after the boundary." } }
+                    b.pending_boundary = .Some(bi)
+                }
+            } else if wlow == "rel" || wlow == "rel_up" || wlow == "rel_u" || wlow == "rel_down" || wlow == "rel_d"
+                || wlow == "rel_left" || wlow == "rel_l" || wlow == "rel_right" || wlow == "rel_r"
+                || wlow == "rel_back" || wlow == "birel" || wlow == "relindex" {
+                add_rel(mut b, wlow, args, ln.at, max_edges)?
+                if has_brace { fail .Syntax { line: ln.at, message: "A relation cannot open a block." } }
+            } else if wlow == "updateelementstyle" {
+                update_element_style(mut b, args, ln.at)
+                if has_brace { fail .Syntax { line: ln.at, message: "UpdateElementStyle cannot open a block." } }
+            } else if wlow == "updaterelstyle" {
+                update_rel_style(mut b, args, ln.at)
+                if has_brace { fail .Syntax { line: ln.at, message: "UpdateRelStyle cannot open a block." } }
+            } else if wlow == "updatelayoutconfig" {
+                update_layout_config(mut b, args)
+                if has_brace { fail .Syntax { line: ln.at, message: "UpdateLayoutConfig cannot open a block." } }
+            } else {
+                fail .Syntax { line: ln.at, message: "Unknown C4 statement: $word" }
+            }
+        }
+    }
+    if b.pending_boundary is .Some(_) {
+        fail .Syntax { line: src.lines[src.lines.len() - 1].at, message: "Expected { after the boundary." }
+    }
+    if !b.stack.is_empty() {
+        fail .Syntax { line: src.lines[src.lines.len() - 1].at, message: "A boundary is missing its closing }." }
+    }
+    if b.model.shapes.len() == 0 && b.model.boundaries.len() == 0 && b.model.rels.len() == 0 {
+        fail .Syntax { line: src.lines[src.lines.len() - 1].at, message: "The diagram has no elements." }
+    }
+    b.model
+}

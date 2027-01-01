@@ -1,0 +1,7 @@
+Package {
+    name: "c4"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scene" }, Dep { name: "flowchart" }, Dep { name: "graph" }]
+}

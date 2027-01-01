@@ -1,0 +1,447 @@
+/// Mindmap layout and drawing.
+namespace mindmap
+
+priv const GAP_X: f64 = 36.0
+priv const GAP_Y: f64 = 8.0
+priv const GROUP_GAP: f64 = 18.0
+priv const BRANCH_GAP_X: f64 = 52.0
+priv const BRANCH_GAP_Y: f64 = 28.0
+priv const TEXT_PAD: f64 = 6.0
+priv const PILL_PAD: f64 = 12.0
+priv const INDENT: f64 = 28.0
+priv const STEM: f64 = 12.0
+priv const BEND: f64 = 8.0
+priv const ROW_GAP: f64 = 10.0
+priv const PAD_X: f64 = 18.0
+priv const PAD_Y: f64 = 12.0
+
+@derive(Copy)
+struct StackInfo {
+    middle: f64,
+    stacked: f64,
+}
+
+priv fn stack_range(
+    nodes: Vec<Node>, children: Vec<u64>, from: u64, to: u64, gap: f64,
+    extent: Vec<f64>, own: Vec<f64>, anchors: Vec<f64>, mut rel: Vec<f64>,
+) -> StackInfo {
+    let y = 0.0
+    let last = 0.0
+    for k in from..to {
+        let c = children[k]
+        rel[c] = y
+        let grouped = nodes[c].children.len() > 0 || (k + 1 < to && nodes[children[k + 1]].children.len() > 0)
+        last = if grouped { std.f64.max(gap, GROUP_GAP) } else { gap }
+        y = y + extent[c] + last
+    }
+    let stacked = y - last
+    let a = children[from]
+    let b = children[to - 1]
+    let middle = (rel[a] + own[a] + anchors[a] + rel[b] + own[b] + anchors[b]) / 2.0
+    StackInfo { middle, stacked }
+}
+
+priv fn hex_digit(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return b.to_i64() - 48 }
+    if b >= 97 && b <= 102 { return b.to_i64() - 87 }
+    if b >= 65 && b <= 70 { return b.to_i64() - 55 }
+    -1
+}
+
+priv fn parse_color(raw: str) -> Option<u32> {
+    let s = raw.trim().clone()
+    if !s.starts_with("#") { return .None }
+    let n = s.len()
+    if n == 4 {
+        let r = hex_digit(s.byte(1)); let g = hex_digit(s.byte(2)); let b = hex_digit(s.byte(3))
+        if r < 0 || g < 0 || b < 0 { return .None }
+        return .Some(((r * 17).to_u32() << 24) | ((g * 17).to_u32() << 16) | ((b * 17).to_u32() << 8) | 0xff)
+    }
+    if n == 7 || n == 9 {
+        let r0 = hex_digit(s.byte(1)); let r1 = hex_digit(s.byte(2))
+        let g0 = hex_digit(s.byte(3)); let g1 = hex_digit(s.byte(4))
+        let b0 = hex_digit(s.byte(5)); let b1 = hex_digit(s.byte(6))
+        if r0 < 0 || r1 < 0 || g0 < 0 || g1 < 0 || b0 < 0 || b1 < 0 { return .None }
+        let rv = (r0 * 16 + r1).to_u32(); let gv = (g0 * 16 + g1).to_u32(); let bv = (b0 * 16 + b1).to_u32()
+        let av: u32 = if n == 9 {
+            let a0 = hex_digit(s.byte(7)); let a1 = hex_digit(s.byte(8))
+            if a0 < 0 || a1 < 0 { return .None }
+            (a0 * 16 + a1).to_u32()
+        } else { 0xff }
+        return .Some((rv << 24) | (gv << 16) | (bv << 8) | av)
+    }
+    .None
+}
+
+priv fn palette_of(src: scene.Source, idx: u32) -> Option<u32> {
+    let key = "themeVariables.cScale${idx % 8 + 1}"
+    if src.text(key) is .Some(v) { return parse_color(v) }
+    .None
+}
+
+priv fn series_paint(src: scene.Source, idx: u32) -> scene.Paint {
+    if palette_of(src, idx) is .Some(rgba) { return .Fixed(rgba) }
+    .Series(idx % 8)
+}
+
+priv fn tint_paint(src: scene.Source, idx: u32) -> scene.Paint {
+    if palette_of(src, idx) is .Some(rgba) { return .Fixed((rgba & 0xffffff00) | 0x38) }
+    .Tint(idx % 8)
+}
+
+priv fn shape_inset(shape: u32, w: f64, h: f64, side: u32) -> f64 {
+    let _ = w
+    let _ = h
+    if shape == 5 { return 3.0 }
+    if shape == 4 { return if side % 2 == 1 { 2.0 } else { 1.0 } }
+    0.0
+}
+
+priv fn title_room(options: scene.Options) -> f64 {
+    if options.max_width is .Some(w) && std.f64.is_finite(w) && w > 0.0 {
+        std.f64.max(80.0, w - 2.0 * options.padding)
+    } else { 4000.0 }
+}
+
+priv fn shape_class(shape: u32, has_kids: bool) -> str {
+    if shape == 0 {
+        if has_kids { return "branch" }
+        return "text"
+    }
+    if shape == 1 { return "rounded" }
+    if shape == 2 { return "rect" }
+    if shape == 3 { return "circle" }
+    if shape == 4 { return "cloud" }
+    if shape == 5 { return "bang" }
+    if shape == 7 { return "stadium" }
+    "hex"
+}
+
+priv fn draw_shape(mut s: scene.Scene, shape: u32, cx: f64, cy: f64, w: f64, h: f64, fill: scene.Paint, stroke: scene.Paint) {
+    let rect = scene.Rect { x: cx - w / 2.0, y: cy - h / 2.0, w, h }
+    if shape == 1 {
+        s.shape(scene.Shape { geom: .Box { rect, radius: std.f64.min(12.0, h / 2.0) }, fill, stroke })
+    } else if shape == 2 {
+        s.shape(scene.Shape { geom: .Box { rect, radius: 0.0 }, fill, stroke })
+    } else if shape == 3 {
+        s.shape(scene.Shape { geom: .Ellipse { cx, cy, rx: w / 2.0, ry: h / 2.0 }, fill, stroke })
+    } else if shape == 4 {
+        let x = w / 2.0
+        let y = h / 2.0
+        let r = y * 0.55
+        let segs: Vec<scene.Seg> = [
+            .Move { x: cx - x + r, y: cy + y },
+            .Arc { rx: r, ry: r, large: false, sweep: true, x: cx - x + r * 0.6, y: cy - y * 0.1 },
+            .Arc { rx: x * 0.42, ry: y * 0.7, large: false, sweep: true, x: cx - x * 0.1, y: cy - y * 0.72 },
+            .Arc { rx: x * 0.4, ry: y * 0.62, large: false, sweep: true, x: cx + x * 0.62, y: cy - y * 0.42 },
+            .Arc { rx: r * 1.05, ry: r * 1.05, large: false, sweep: true, x: cx + x - r, y: cy + y },
+            .Close,
+        ]
+        s.shape(scene.Shape { geom: .Path { segs }, fill, stroke })
+    } else if shape == 5 {
+        let spikes: u64 = 14
+        let segs: Vec<scene.Seg> = []
+        for j in 0..spikes * 2 {
+            let angle = std.f64.PI * j.to_f64() / spikes.to_f64() - std.f64.PI / 2.0
+            let k = if j % 2 == 0 { 1.0 } else { 0.82 }
+            let (sn, cs) = std.f64.sin_cos(angle)
+            let px = cx + cs * (w / 2.0) * k
+            let py = cy + sn * (h / 2.0) * k
+            if j == 0 { segs.push(.Move { x: px, y: py }) } else { segs.push(.Line { x: px, y: py }) }
+        }
+        segs.push(.Close)
+        s.shape(scene.Shape { geom: .Path { segs }, fill, stroke })
+    } else if shape == 6 {
+        let m = h / 4.0
+        let pts: [(f64, f64); 6] = [
+            (-w / 2.0 + m, -h / 2.0), (w / 2.0 - m, -h / 2.0), (w / 2.0, 0.0),
+            (w / 2.0 - m, h / 2.0), (-w / 2.0 + m, h / 2.0), (-w / 2.0, 0.0),
+        ]
+        let segs: Vec<scene.Seg> = []
+        for j in 0..6 {
+            let p = pts[j]
+            if j == 0 { segs.push(.Move { x: cx + p.0, y: cy + p.1 }) } else { segs.push(.Line { x: cx + p.0, y: cy + p.1 }) }
+        }
+        segs.push(.Close)
+        s.shape(scene.Shape { geom: .Path { segs }, fill, stroke })
+    } else if shape == 7 {
+        s.shape(scene.Shape { geom: .Box { rect, radius: h / 2.0 }, fill, stroke })
+    }
+}
+
+pub fn draw<M: scene.Measure>(model: Mindmap, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let across = draw_mode(model, src, options, m, false)
+    if options.max_width is .Some(w) && std.f64.is_finite(w) && w > 0.0 && across.width > w && w < 640.0 {
+        let down = draw_mode(model, src, options, m, true)
+        if down.width < across.width { return down }
+    }
+    across
+}
+
+priv fn draw_mode<M: scene.Measure>(model: Mindmap, src: scene.Source, options: scene.Options, m: M, down: bool) -> scene.Scene {
+    let size = options.font_size
+    let pad = options.padding
+    let n = model.nodes.len()
+    let title = if model.title is .Some(t) && !t.is_empty() {
+        scene.layout(t, scene.Font { size, bold: true }, .Some(title_room(options)), false, m)
+    } else { scene.Label {} }
+    let title_h = if title.height > 0.0 { title.height + 16.0 } else { 0.0 }
+    let name: Option<str> = if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    if n == 0 {
+        let width = std.f64.ceil(std.f64.max(title.width, 0.0) + 2.0 * pad)
+        let height = std.f64.ceil(title_h + 2.0 * pad)
+        let s = scene.Scene { kind: "mindmap", width, height, title: name }
+        if title.width > 0.0 {
+            s.open(scene.Group { role: .Plain, class: "title" })
+            scene.put(mut s, title, width / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+            s.close()
+        }
+        return s
+    }
+    let used: Map<str, u64> = Map.new()
+    let ids: Vec<str> = Vec.new()
+    for i in 0..n {
+        let base = model.nodes[i].node_id.clone()
+        let cand = base.clone()
+        let suffix: u64 = 1
+        while used.contains(cand.clone()) {
+            cand = "$base-$suffix"
+            suffix += 1
+        }
+        used.insert(cand.clone(), 1)
+        ids.push(cand)
+    }
+    let wrap = if src.number("mindmap.maxNodeWidth") is .Some(v) && std.f64.is_finite(v) && v > 0.0 {
+        std.f64.min(v, 2000.0)
+    } else { 200.0 }
+    let room = if down && options.max_width is .Some(w) && std.f64.is_finite(w) && w > 0.0 {
+        w - 2.0 * pad
+    } else { std.f64.INFINITY }
+    let glyph = size * 1.25
+    let min_line = std.f64.round(size * 1.5)
+    let labels: Vec<scene.Label> = []
+    let shapes: Vec<u32> = []
+    let ws: Vec<f64> = []
+    let hs: Vec<f64> = []
+    let anchors: Vec<f64> = []
+    for i in 0..n {
+        let node = model.nodes[i]
+        let fit = if std.f64.is_finite(room) {
+            std.f64.min(wrap, std.f64.max(72.0, room - node.depth.to_f64() * INDENT - 2.0 * TEXT_PAD - (glyph + 6.0)))
+        } else { wrap }
+        let label = scene.layout(node.label.clone(), scene.Font { size }, .Some(fit), true, m)
+        let tw = label.width
+        let th = std.f64.max(label.height, min_line)
+        let shape: u32 = if node.shape == 0 && i == 0 { 7 } else { node.shape }
+        if down && i == 0 && shape != 2 && shape != 1 { shape = 7 }
+        let w = 0.0
+        let h = 0.0
+        if shape == 0 {
+            let pill = node.children.len() > 0
+            w = tw + 2.0 * if pill { PILL_PAD } else { TEXT_PAD }
+            h = th + if pill { 6.0 } else { 0.0 }
+        } else if shape == 1 || shape == 2 {
+            w = std.f64.max(tw + 2.0 * PAD_X, 2.0 * PAD_X + 12.0)
+            h = th + 2.0 * PAD_Y
+        } else if shape == 3 {
+            let d = std.f64.max(std.f64.hypot(tw, th) + 16.0, 44.0)
+            w = d
+            h = d
+        } else if shape == 4 || shape == 5 {
+            w = tw + 2.0 * PAD_X + if shape == 4 { 32.0 } else { 28.0 }
+            h = th + 2.0 * PAD_Y + 24.0
+        } else if shape == 6 {
+            h = th + 2.0 * PAD_Y
+            w = tw + 2.0 * PAD_X + h / 2.0
+        } else {
+            h = th + 2.0 * PAD_Y
+            w = tw + h * 0.5 + 2.0 * PAD_X - 8.0
+        }
+        shapes.push(shape)
+        ws.push(w)
+        hs.push(h)
+        anchors.push(h / 2.0)
+        labels.push(label)
+    }
+    let extent: Vec<f64> = Vec.filled(n, 0.0)
+    let rel: Vec<f64> = Vec.filled(n, 0.0)
+    let own: Vec<f64> = Vec.filled(n, 0.0)
+    let kid: Vec<f64> = Vec.filled(n, 0.0)
+    if n > 1 {
+        let i = n - 1
+        while i > 0 {
+            let ch = model.nodes[i].children.clone()
+            if ch.len() == 0 {
+                extent[i] = hs[i]
+            } else {
+                let res = stack_range(model.nodes, ch, 0, ch.len(), GAP_Y, extent, own, anchors, mut rel)
+                let top = res.middle - anchors[i]
+                let low = std.f64.min(0.0, top)
+                extent[i] = std.f64.max(res.stacked, top + hs[i]) - low
+                own[i] = top - low
+                kid[i] = -low
+            }
+            i -= 1
+        }
+    }
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    let y: Vec<f64> = Vec.filled(n, 0.0)
+    let band: Vec<f64> = Vec.filled(n, 0.0)
+    let side: Vec<i64> = Vec.filled(n, 0)
+    if down {
+        let row = 0.0
+        for i in 0..n {
+            if i > 0 && model.nodes[i].parent == 0 { row += ROW_GAP }
+            x[i] = model.nodes[i].depth.to_f64() * INDENT + ws[i] / 2.0
+            y[i] = row
+            row = row + hs[i] + ROW_GAP
+        }
+    } else {
+        let branches = model.nodes[0].children.clone()
+        let count = branches.len()
+        let total = 0.0
+        for b in branches { total = total + extent[b] }
+        let split = count
+        let best = std.f64.INFINITY
+        let right = 0.0
+        let k: u64 = 1
+        while k < count {
+            right = right + extent[branches[k - 1]]
+            let diff = std.f64.abs(2.0 * right - total + (2.0 * k.to_f64() - count.to_f64()) * BRANCH_GAP_Y)
+            if diff < best { best = diff; split = k }
+            k += 1
+        }
+        if split > 0 {
+            let res = stack_range(model.nodes, branches, 0, split, BRANCH_GAP_Y, extent, own, anchors, mut rel)
+            for k2 in 0..split {
+                let c = branches[k2]
+                band[c] = rel[c] - res.middle
+                side[c] = 1
+            }
+        }
+        if split < count {
+            let res = stack_range(model.nodes, branches, split, count, BRANCH_GAP_Y, extent, own, anchors, mut rel)
+            for k2 in split..count {
+                let c = branches[k2]
+                band[c] = rel[c] - res.middle
+                side[c] = -1
+            }
+        }
+        y[0] = -hs[0] / 2.0
+        for i in 0..n {
+            if i > 0 { y[i] = band[i] + own[i] }
+            let ch = model.nodes[i].children.clone()
+            for child in ch {
+                if i > 0 {
+                    side[child] = side[i]
+                    band[child] = band[i] + kid[i] + rel[child]
+                }
+                let gap = if i > 0 { GAP_X } else { BRANCH_GAP_X }
+                x[child] = x[i] + side[child].to_f64() * (ws[i] / 2.0 + gap + ws[child] / 2.0)
+            }
+        }
+    }
+    let min_x = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_y = -std.f64.INFINITY
+    for i in 0..n {
+        min_x = std.f64.min(min_x, x[i] - ws[i] / 2.0)
+        max_x = std.f64.max(max_x, x[i] + ws[i] / 2.0)
+        min_y = std.f64.min(min_y, y[i])
+        max_y = std.f64.max(max_y, y[i] + hs[i])
+    }
+    let inner_w = std.f64.max(max_x - min_x, title.width)
+    let total_width = std.f64.ceil(inner_w + 2.0 * pad)
+    let total_height = std.f64.ceil(max_y - min_y + title_h + 2.0 * pad)
+    let ox = pad + (inner_w - (max_x - min_x)) / 2.0 - min_x
+    let oy = pad + title_h - min_y
+    let s = scene.Scene { kind: "mindmap", width: total_width, height: total_height, title: name }
+    if title.width > 0.0 {
+        s.open(scene.Group { role: .Plain, class: "title" })
+        scene.put(mut s, title, total_width / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+        s.close()
+    }
+
+    let current: i64 = -1
+    for i in 1..n {
+        let node = model.nodes[i]
+        let sec = node.section
+        if current != sec.to_i64() {
+            if current >= 0 { s.close() }
+            current = sec.to_i64()
+            s.open(scene.Group { role: .Plain, class: "branch pele-section-$sec" })
+        }
+        let cx = x[i] + ox
+        let cy = y[i] + oy + hs[i] / 2.0
+        let idx = sec % 8
+        let sp = series_paint(src, idx)
+        let fp = tint_paint(src, idx)
+        let p = node.parent.to_u64()
+        let segs: Vec<scene.Seg> = []
+        if down {
+            let stem = if p == 0 { std.f64.min(std.f64.max(STEM, hs[0] / 2.0), INDENT - BEND) } else { STEM }
+            let x1 = x[p] - ws[p] / 2.0 + std.f64.min(stem, ws[p] / 2.0)
+            let y1 = y[p] + hs[p]
+            let x2 = x[i] - ws[i] / 2.0 + shape_inset(shapes[i], ws[i], hs[i], 3)
+            let y2 = y[i] + anchors[i]
+            let bend = std.f64.max(0.0, std.f64.min(BEND, std.f64.min(x2 - x1, y2 - y1)))
+            segs.push(.Move { x: x1 + ox, y: y1 + oy })
+            segs.push(.Line { x: x1 + ox, y: y2 - bend + oy })
+            segs.push(.Quad { cx: x1 + ox, cy: y2 + oy, x: x1 + bend + ox, y: y2 + oy })
+            segs.push(.Line { x: x2 + ox, y: y2 + oy })
+        } else {
+            let dir = side[i]
+            let from: u32 = if dir > 0 { 1 } else { 3 }
+            let x1 = x[p] + dir.to_f64() * (ws[p] / 2.0 - shape_inset(shapes[p], ws[p], hs[p], from))
+            let y1 = y[p] + anchors[p]
+            let near = x[i] - dir.to_f64() * ws[i] / 2.0
+            let x2 = near + dir.to_f64() * shape_inset(shapes[i], ws[i], hs[i], 4 - from)
+            let y2 = y[i] + anchors[i]
+            let mid = (x1 + x2) / 2.0
+            segs.push(.Move { x: x1 + ox, y: y1 + oy })
+            segs.push(.Cubic { ax: mid + ox, ay: y1 + oy, bx: mid + ox, by: y2 + oy, x: x2 + ox, y: y2 + oy })
+        }
+        s.open(scene.Group { role: .Edge, class: "edge", id: "edge-$i", from: ids[p].clone(), to: ids[i].clone() })
+        s.shape(scene.Shape { geom: .Path { segs }, stroke: sp, width: 1.5 })
+        s.close()
+        let rect = scene.Rect { x: cx - ws[i] / 2.0, y: y[i] + oy, w: ws[i], h: hs[i] }
+        let sname = shape_class(shapes[i], node.children.len() > 0)
+        let klass = if node.css_class.is_empty() { "node shape-$sname".clone() } else { "node shape-$sname ${node.css_class}" }
+        s.open(scene.Group { role: .Node, class: klass, id: ids[i].clone(), bounds: .Some(rect) })
+        if shapes[i] == 0 {
+            if node.children.len() > 0 {
+                s.shape(scene.Shape { geom: .Box { rect, radius: hs[i] / 2.0 }, fill: fp, stroke: sp })
+            }
+        } else {
+            draw_shape(mut s, shapes[i], cx, cy, ws[i], hs[i], fp, sp)
+        }
+        let lw = labels[i].width
+        if down && shapes[i] == 0 {
+            scene.put(mut s, labels[i], cx - lw / 2.0, cy, .Start, .Ink)
+        } else {
+            scene.put(mut s, labels[i], cx, cy, .Middle, .Ink)
+        }
+        s.close()
+    }
+    if current >= 0 { s.close() }
+
+    // Root is drawn last so branch links leave from under it.
+    let root = model.nodes[0]
+    let cx = x[0] + ox
+    let cy = y[0] + oy + hs[0] / 2.0
+    let rect = scene.Rect { x: cx - ws[0] / 2.0, y: y[0] + oy, w: ws[0], h: hs[0] }
+    let sname = shape_class(shapes[0], root.children.len() > 0)
+    let klass = if root.css_class.is_empty() { "node shape-$sname root".clone() } else { "node shape-$sname root ${root.css_class}" }
+    s.open(scene.Group { role: .Node, class: klass, id: ids[0].clone(), bounds: .Some(rect) })
+    if shapes[0] == 0 {
+        if root.children.len() > 0 {
+            s.shape(scene.Shape { geom: .Box { rect, radius: hs[0] / 2.0 }, fill: .Surface, stroke: .Border })
+        }
+    } else {
+        draw_shape(mut s, shapes[0], cx, cy, ws[0], hs[0], .Surface, .Border)
+    }
+    scene.put(mut s, labels[0], cx, cy, .Middle, .Ink)
+    s.close()
+    s
+}

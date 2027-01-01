@@ -1,0 +1,275 @@
+namespace quadrant
+
+priv fn drawn_quad<M: scene.Measure>(text: str, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, m)
+}
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    drawn_quad(text, options, scene.TableMeasure {})?
+}
+
+priv fn model_of(text: str) -> Model fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn text_of(o: Option<QText>) -> str {
+    if o is .Some(t) { t.text.clone() } else { "<none>" }
+}
+
+priv fn corpus_quadrant_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("quadrantChart\n    title Reach and engagement of campaigns\n    x-axis Low Reach --> High Reach\n    y-axis Low Engagement --> High Engagement\n    quadrant-1 We should expand\n    quadrant-2 Need to promote\n    quadrant-3 Re-evaluate\n    quadrant-4 May be improved\n    Campaign A: [0.3, 0.6]\n    Campaign B: [0.45, 0.23]\n    Campaign C: [0.57, 0.69]\n    Campaign D: [0.78, 0.34]\n    Campaign E: [0.40, 0.34]\n    Campaign F: [0.35, 0.78]\n")
+    out.push("---\nconfig:\n  quadrantChart:\n    chartWidth: 400\n    chartHeight: 400\n  themeVariables:\n    quadrant1TextFill: \"ff0000\"\n---\nquadrantChart\n  x-axis Urgent --> Not Urgent\n  y-axis Not Important --> \"Important ❤\"\n  quadrant-1 Plan\n  quadrant-2 Do\n  quadrant-3 Delegate\n  quadrant-4 Delete\n")
+    out.push("quadrantChart\n  title Reach and engagement of campaigns\n  x-axis Low Reach --> High Reach\n  y-axis Low Engagement --> High Engagement\n  quadrant-1 We should expand\n  quadrant-2 Need to promote\n  quadrant-3 Re-evaluate\n  quadrant-4 May be improved\n  Campaign A: [0.9, 0.0] radius: 12\n  Campaign B:::class1: [0.8, 0.1] color: #ff3300, radius: 10\n  Campaign C: [0.7, 0.2] radius: 25, color: #00ff33, stroke-color: #10f0f0\n  Campaign D: [0.6, 0.3] radius: 15, stroke-color: #00ff0f, stroke-width: 5px ,color: #ff33f0\n  Campaign E:::class2: [0.5, 0.4]\n  Campaign F:::class3: [0.4, 0.5] color: #0000ff\n  classDef class1 color: #109060\n  classDef class2 color: #908342, radius : 10, stroke-color: #310085, stroke-width: 10px\n  classDef class3 color: #f00fff, radius : 10\n")
+    out
+}
+
+test "every quadrant corpus example parses, draws and passes the checker" {
+    let inputs = corpus_quadrant_inputs()
+    assert inputs.len() == 3
+    for i in 0..inputs.len() {
+        let s = drawn_table(inputs[i].clone()) catch {
+            e => { dbg("quadrant corpus $i failed: ${e.message()}"); assert false; scene.Scene { kind: "quadrantChart", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("quadrant corpus $i: ${faults[0]}") }
+        assert faults.is_empty()
+    }
+}
+
+test "title, axes, quadrants, points and classes are read" {
+    let m = model_of(corpus_quadrant_inputs()[2].clone())?
+    assert m.title == .Some("Reach and engagement of campaigns")
+    assert text_of(m.x_left) == "Low Reach"
+    assert text_of(m.x_right) == "High Reach"
+    assert text_of(m.y_bottom) == "Low Engagement"
+    assert text_of(m.y_top) == "High Engagement"
+    assert text_of(m.q1) == "We should expand"
+    assert text_of(m.q4) == "May be improved"
+    assert m.points.len() == 6
+    assert m.points[1].class_name == "class1"
+    assert m.points[1].style.color == .Some(0xff3300ff)
+    if m.classes.lookup("class2") is .Some(c) {
+        assert c.radius == .Some(10.0)
+        assert c.color == .Some(0x908342ff)
+        assert c.stroke_color == .Some(0x310085ff)
+        assert c.stroke_width == .Some(10.0)
+    } else { assert false }
+    let s = drawn_table(corpus_quadrant_inputs()[2].clone())?
+    assert count_role(s, .Cluster) == 4
+    assert scene.check(s).is_empty()
+}
+
+test "point positions match their coordinates" {
+    let text = "---\nconfig:\n  quadrantChart:\n    chartWidth: 400\n    chartHeight: 400\n---\nquadrantChart\n  x-axis Low --> High\n  y-axis Low --> High\n  A: [0, 0]\n  B: [1, 1]\n  C: [0.5, 0.5]\n"
+    let s = drawn_table(text)?
+    let dots: Vec<(f64, f64)> = []
+    for item in s.items {
+        if item is .Shape(sh) {
+            if sh.geom is .Ellipse { cx, cy, rx, ry } && rx == ry { dots.push((cx, cy)) }
+        }
+    }
+    assert dots.len() == 3
+    // A is bottom left, B top right, C exactly between them.
+    // Drawn newest first: C is (0.5, 0.5), B is (1, 1), A is (0, 0).
+    let c = dots[0]
+    let b = dots[1]
+    let a = dots[2]
+    assert a.0 < c.0 && c.0 < b.0
+    assert a.1 > c.1 && c.1 > b.1
+    assert std.f64.abs(c.0 - (a.0 + b.0) / 2.0) < 0.01
+    assert std.f64.abs(c.1 - (a.1 + b.1) / 2.0) < 0.01
+    assert scene.check(s).is_empty()
+}
+
+test "point styles and classes reach the drawing" {
+    let text = corpus_quadrant_inputs()[2].clone()
+    let s = drawn_table(text)?
+    let svg = scene.to_svg(s)
+    assert svg.contains("#ff3300")
+    assert !svg.contains("#10f0f0")
+    assert svg.contains("stroke-width=\"5\"")
+    assert svg.contains("#310085")
+    assert svg.contains("#00ff0f")
+    assert count_role(s, .Label) >= 8
+}
+
+test "point labels do not overlap each other or leave the plot" {
+    let text = "quadrantChart\n  title Labelled\n  x-axis Low --> High\n  y-axis Low --> High\n  quadrant-1 One\n  quadrant-2 Two\n  quadrant-3 Three\n  quadrant-4 Four\n  Alpha: [0.2, 0.7]\n  Beta: [0.7, 0.7]\n  Gamma: [0.2, 0.3]\n  Delta: [0.7, 0.3]\n  Epsilon: [0.5, 0.5]\n"
+    let s = drawn_table(text)?
+    assert scene.check(s).is_empty()
+    let labels: Vec<scene.Rect> = []
+    for item in s.items {
+        if item is .Open(g) && g.class == "point-label" && g.bounds is .Some(r) { labels.push(r) }
+    }
+    assert labels.len() == 5
+    for i in 0..labels.len() {
+        for j in i + 1..labels.len() {
+            assert !labels[i].grow(-1.0).overlaps(labels[j].grow(-1.0))
+        }
+    }
+}
+
+test "out of range points are skipped and bad styles fail with a line" {
+    let s = drawn_table("quadrantChart\n  A: [0.5, 0.5]\n  B: [1.5, 0.5]\n  C: [0.5, -0.2]\n")?
+    assert count_role(s, .Label) == 1
+    let bad = try { let _ = model_of("quadrantChart\n  A: [0.5, 0.5] color: red")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert bad == 2
+    let bad2 = try { let _ = model_of("quadrantChart\n  classDef c fill: #fff")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert bad2 == 2
+    let bad3 = try { let _ = model_of("quadrantChart\n  A: [0.5, 0.5] radius: 5px")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert bad3 == 2
+    let bad4 = try { let _ = model_of("quadrantChart\n  A: [0.5]")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert bad4 == 2
+}
+
+test "markdown labels are styled" {
+    let text = "quadrantChart\n  title **Bold**\n  x-axis Low --> High\n  quadrant-1 **Win**\n  A: [0.5, 0.5]\n"
+    let s = drawn_table(text)?
+    let svg = scene.to_svg(s)
+    assert svg.contains("font-weight=\"bold\"")
+    assert scene.check(s).is_empty()
+}
+
+test "max_width is respected" {
+    let text = corpus_quadrant_inputs()[0].clone()
+    let s = drawn_table(text, scene.Options { max_width: .Some(240.0) })?
+    assert s.width <= 240.0
+    let faults = scene.check(s)
+    if !faults.is_empty() { dbg("quadrant narrow: ${faults[0]}") }
+    assert faults.is_empty()
+}
+
+test "hostile inputs finish safely or give clear errors" {
+    let nan = try { let _ = model_of("quadrantChart\n  A: [NaN, 0.5]")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert nan == 2
+    let inf = try { let _ = model_of("quadrantChart\n  A: [0.5, inf]")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert inf == 2
+    let huge = try { let _ = model_of("quadrantChart\n  A: [1e308, 0.5]")?; 0u64 } catch { scene.Error.Syntax { line, .. } => line, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 99 }
+    assert huge == 2
+    let big = drawn_table("quadrantChart\n  classDef huge radius: 999999\n  A:::huge: [0.0, 0.0]\n  B:::huge: [1.0, 1.0]\n")?
+    assert scene.check(big).is_empty()
+    let empty = drawn_table("quadrantChart\n  title Only a title\n")?
+    assert scene.check(empty).is_empty()
+}
+
+test "Pele issue 123 emoji labels still fit" {
+    let s = drawn_table("quadrantChart\n  title 🚀 Launch plan\n  x-axis Low 🚀 --> High 🚀\n  y-axis Slow --> Fast\n  quadrant-1 🚀 Go\n  quadrant-2 Wait\n  quadrant-3 Stop\n  quadrant-4 Fix\n  🚀 Rocket: [0.5, 0.5]\n")?
+    assert scene.to_svg(s).contains("🚀")
+    assert scene.check(s).is_empty()
+}
+
+test "Pele issue 152 unsafe style values are rejected" {
+    let a = try { let _ = model_of("quadrantChart\n  A: [0.5, 0.5] color: var(--red)")?; 0u64 } catch { scene.Error.Syntax { .. } => 1, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 2 }
+    assert a == 1
+    let b = try { let _ = model_of("quadrantChart\n  A: [0.5, 0.5] color: rgb(1,2,3)")?; 0u64 } catch { scene.Error.Syntax { .. } => 1, scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Limit { .. } => 2 }
+    assert b == 1
+    let s = drawn_table("quadrantChart\n  A: [0.5, 0.5] color: #abc\n")?
+    assert scene.check(s).is_empty()
+}
+
+test "config sizing and padding keys are applied" {
+    let text = "---\nconfig:\n  quadrantChart:\n    chartWidth: 600\n    chartHeight: 400\n    quadrantPadding: 20\n    titlePadding: 12\n    xAxisLabelPadding: 8\n    yAxisLabelPadding: 8\n    pointRadius: 8\n    pointTextPadding: 8\n    titleFontSize: 20\n    quadrantLabelFontSize: 18\n    xAxisLabelFontSize: 14\n    yAxisLabelFontSize: 14\n    pointLabelFontSize: 12\n---\nquadrantChart\n  title Styled\n  x-axis Low --> High\n  y-axis Slow --> Fast\n  quadrant-1 One\n  quadrant-2 Two\n  quadrant-3 Three\n  quadrant-4 Four\n  A: [0.4, 0.6]\n"
+    let s = drawn_table(text)?
+    assert s.width == 600.0 && s.height == 400.0
+    let svg = scene.to_svg(s)
+    assert svg.contains("font-size=\"20\"")
+    assert scene.check(s).is_empty()
+}
+
+test "diagram text cannot emit scripts or links" {
+    let s = drawn_table("quadrantChart\n  title <script>alert(1)</script>\n  x-axis <a href=\"javascript:alert(1)\">x</a> --> High\n  quadrant-1 <b>ok</b>\n  A<script>: [0.5, 0.5]\n")?
+    let svg = scene.to_svg(s)
+    assert !svg.contains("<script") && !svg.contains("<a href")
+    assert scene.check(s).is_empty()
+}
+
+test "random valid quadrants parse, draw and pass the checker" (seed: u64, mut random: std.Tape) {
+    let words = ["Alpha", "Beta launch", "Long point label here", "Δ", "C", "A point"]
+    let rounds: u64 = 20
+    let iter: u64 = 0
+    while iter < rounds {
+        let text = "quadrantChart\n"
+        if random.pick(2) == 0 { text.push("  title A random quadrant\n") }
+        text.push("  x-axis Low --> High\n  y-axis Slow --> Fast\n")
+        for q in 1..5 { text.push("  quadrant-${q} Quadrant ${q}\n") }
+        let n = random.pick(12) + 1
+        for i in 0..n {
+            let x = (random.pick(101)).to_f64() / 100.0
+            let y = (random.pick(101)).to_f64() / 100.0
+            let nm = words[random.pick(words.len())]
+            let style = if random.pick(3) == 0 { " radius: ${random.pick(20) + 2}" } else { "" }
+            text.push("  Point ${i} ${nm}: [${x}, ${y}]${style}\n")
+        }
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(180.0 + random.pick(500).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            e => { dbg("random quadrant failed: ${e.message()} for $text"); assert false; scene.Scene { kind: "quadrantChart", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        if !faults.is_empty() { dbg("quadrant fault: ${faults[0]} for $text") }
+        assert faults.is_empty()
+        if opts.max_width is .Some(mw) { assert s.width <= mw }
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch {
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true
+    }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "mutated quadrant text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = corpus_quadrant_inputs()
+    let fragments = [":", ":::", "[", "]", ",", "\"", "-->", "quadrant-1 ", "classDef x ", "radius: ", "color: #zzz", "title ", "1e308", "NaN", ";" , "\n"]
+    let rounds: u64 = 25
+    let iter: u64 = 0
+    while iter < rounds {
+        let base = bases[random.pick(bases.len())]
+        let text = base.clone()
+        let edits = random.pick(3) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            let a = text[0..cut].clone()
+            next.push(a)
+            if kind == 0 {
+                next.push(fragments[random.pick(fragments.len())])
+                let b = text[cut..len].clone()
+                next.push(b)
+            } else if kind == 1 {
+                let raw_end = cut + random.pick(8)
+                let endpos = std.text.floor_char_boundary(text, if raw_end < len { raw_end } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                let endpos = std.text.floor_char_boundary(text, if cut + 1 < len { cut + 1 } else { len })
+                let b = text[endpos..len].clone()
+                next.push(b)
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

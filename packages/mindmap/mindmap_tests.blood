@@ -1,0 +1,294 @@
+namespace mindmap
+
+priv fn drawn_table(text: str, options: scene.Options = scene.Options {}) -> scene.Scene fails { scene.Error } {
+    let src = scene.read(text, options)?
+    draw(parse(src, options)?, src, options, scene.TableMeasure {})
+}
+
+priv fn model_of(text: str) -> Mindmap fails { scene.Error } {
+    let src = scene.read(text)?
+    parse(src)?
+}
+
+priv fn syntax_line(text: str) -> u64 {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0 }
+    let parsed = parse(src) catch {
+        scene.Error.Syntax { line, .. } => return line,
+        scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return 0,
+    }
+    let _ = parsed
+    0
+}
+
+priv fn assert_syntax_err(text: str, line: u64) {
+    let got = syntax_line(text)
+    if got != line { dbg("expected syntax error on line $line, got $got for: $text") }
+    assert got == line
+}
+
+priv fn count_role(s: scene.Scene, role: scene.Role) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item is .Open(g) && g.role == role { n += 1 } }
+    n
+}
+
+priv fn corpus_inputs() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("mindmap\n  root((mindmap))\n    Origins\n      Long history\n      ::icon(fa fa-book)\n      Popularisation\n        British popular psychology author Tony Buzan\n    Research\n      On effectiveness<br/>and features\n      On Automatic creation\n        Uses\n            Creative techniques\n            Strategic planning\n            Argument mapping\n    Tools\n      Pen and paper\n      Mermaid\n\n")
+    out.push("mindmap\nRoot\n    A\n      B\n      C\n")
+    out.push("mindmap\n    id[I am a square]\n")
+    out.push("mindmap\n    id(I am a rounded square)\n")
+    out.push("mindmap\n    id((I am a circle))\n")
+    out.push("mindmap\n    id))I am a bang((\n")
+    out.push("mindmap\n    id)I am a cloud(\n")
+    out.push("mindmap\n    id{{I am a hexagon}}\n")
+    out.push("mindmap\n    I am the default shape\n")
+    out.push("mindmap\n    Root\n        A\n        ::icon(fa fa-book)\n        B(B)\n        ::icon(mdi mdi-skull-outline)\n")
+    out.push("mindmap\n    Root\n        A[A]\n        :::urgent large\n        B(B)\n        C\n")
+    out.push("mindmap\nRoot\n    A\n        B\n      C\n")
+    out.push("mindmap\n    id1[\"`**Root** with\na second line\nUnicode works too: 🤓`\"]\n      id2[\"`The dog in **the** hog... a *very long text* that wraps to a new line`\"]\n      id3[Regular labels still works]\n")
+    out
+}
+
+test "every corpus example renders and passes the checker" {
+    let inputs = corpus_inputs()
+    assert inputs.len() == 13
+    let n: u64 = 0
+    for text in inputs {
+        let s = drawn_table(text) catch {
+            e => { dbg("corpus $n failed: ${e.message()}"); assert false; scene.Scene { kind: "mindmap", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        for f in faults { dbg("corpus $n fault: $f") }
+        assert faults.is_empty()
+        n += 1
+    }
+    assert n == 13
+}
+
+test "indentation makes the tree and a second root is an error" {
+    let m = model_of("mindmap\nRoot\n    A\n        B\n      C\n")?
+    assert m.nodes.len() == 4
+    assert m.nodes[0].label == "Root" && m.nodes[0].is_root
+    assert m.nodes[0].children.len() == 1
+    assert m.nodes[1].label == "A" && m.nodes[1].depth == 1
+    assert m.nodes[2].label == "B" && m.nodes[2].depth == 2
+    assert m.nodes[3].label == "C" && m.nodes[3].parent == 1
+    assert_syntax_err("mindmap\na\nb\n", 3)
+    assert_syntax_err("mindmap\n  root\nchild\n", 3)
+}
+
+test "every node shape is recognised and drawn" {
+    let m = model_of("mindmap\n root\n  a[Square]\n  b(Rounded)\n  c((Circle))\n  d))Bang((\n  e)Cloud(\n  f{{Hex}}\n")?
+    assert m.nodes[0].shape == 0
+    assert m.nodes[1].shape == 2
+    assert m.nodes[2].shape == 1
+    assert m.nodes[3].shape == 3
+    assert m.nodes[4].shape == 5
+    assert m.nodes[5].shape == 4
+    assert m.nodes[6].shape == 6
+    let s = drawn_table("mindmap\n root((center))\n  a[Square]\n  b(Rounded)\n  c((Circle))\n  d))Bang((\n  e)Cloud(\n  f{{Hex}}\n")?
+    let svg = scene.to_svg(s)
+    assert svg.contains("shape-rect")
+    assert svg.contains("shape-rounded")
+    assert svg.contains("shape-circle")
+    assert svg.contains("shape-bang")
+    assert svg.contains("shape-cloud")
+    assert svg.contains("shape-hex")
+    assert count_role(s, .Node) == 7
+    assert scene.check(s).is_empty()
+}
+
+test "icons and classes attach to the node above them" {
+    let m = model_of("mindmap\n    Root\n        A[A]\n        :::urgent large\n        B(B)\n        ::icon(fa fa-book)\n")?
+    assert m.nodes[1].css_class == "urgent large"
+    assert m.nodes[1].icon == .None
+    assert m.nodes[2].icon == .Some("fa fa-book")
+    let s = drawn_table("mindmap\n    Root\n        A[A]\n        :::urgent large\n        B(B)\n        ::icon(fa fa-book)\n")?
+    assert scene.to_svg(s).contains("urgent large")
+    assert scene.check(s).is_empty()
+}
+
+test "markdown and multi-line labels parse and style" {
+    let m = model_of("mindmap\n    id1[\"`**Root** with\na second line\nUnicode works too: 🤓`\"]\n")?
+    assert m.nodes[0].label.contains("**Root**") && m.nodes[0].label.contains("\na second line")
+    let s = drawn_table("mindmap\n    id1[\"`**Root** with\na second line\nUnicode works too: 🤓`\"]\n")?
+    let svg = scene.to_svg(s)
+    assert svg.contains("font-weight=\"bold\"")
+    assert svg.contains("second line")
+    assert scene.check(s).is_empty()
+}
+
+test "branches split on both sides and get branch colours" {
+    let text = "mindmap\n root\n  A\n    A1\n    A2\n  B\n  C\n  D\n"
+    let full = "---\nconfig:\n  themeVariables:\n    cScale1: '#ff0000'\n    cScale2: '#00ff00'\n---\n$text"
+    let s = drawn_table(full)?
+    let svg = scene.to_svg(s)
+    assert svg.contains("pele-section-0")
+    assert svg.contains("pele-section-3")
+    assert svg.contains("#ff0000") && svg.contains("#00ff00")
+    assert scene.check(s).is_empty()
+}
+
+test "narrow width turns the map into an outline and wraps nodes" {
+    let text = "mindmap\n root\n  A long branch name that wraps\n    Child one\n    Child two\n  Second branch\n"
+    let wide = drawn_table(text)?
+    let narrow = drawn_table(text, scene.Options { max_width: .Some(220.0) })?
+    assert narrow.width <= 220.0
+    assert narrow.width < wide.width
+    assert scene.check(narrow).is_empty()
+    let small = drawn_table("mindmap\n root\n  a[Some long label that should wrap]\n", scene.Options { max_width: .Some(600.0) })?
+    let wide2 = drawn_table("mindmap\n root\n  a[Some long label that should wrap]\n")?
+    assert small.height >= wide2.height
+}
+
+test "maxNodeWidth wraps node labels" {
+    let text = "mindmap\n root\n  a[one two three four five six seven eight]\n"
+    let full2 = "%%{init: {'mindmap': {'maxNodeWidth': 60}}}%%\n$text"
+    let s = drawn_table(full2)?
+    assert s.height > drawn_table(text)?.height
+}
+
+test "errors carry their line numbers" {
+    assert_syntax_err("mindmap\n root\n  a[]\n", 3)
+    assert_syntax_err("mindmap\n root\n  a[never closed\n", 3)
+    assert_syntax_err("mindmap\n root\n  a[x] trailing\n", 3)
+    assert_syntax_err("mindmap\n root\n  ::icon(fa fa-x\n", 3)
+    assert_syntax_err("mindmap\n root\n  a[\"`never closed\n", 3)
+}
+
+test "empty mindmap and front matter title" {
+    let s = drawn_table("---\ntitle: Empty map\n---\nmindmap\n")?
+    assert s.title == .Some("Empty map")
+    assert s.width > 0.0 && s.height > 0.0
+    assert scene.check(s).is_empty()
+}
+
+test "Pele issue 123 del and issue 145 CJK and 124 emoji labels stay intact" {
+    let text = "mindmap\n root\n  a[\"/<del>gone</del>\"]\n  b[\"主人读草稿后采纳（成为新版本）\"]\n  c[\"✅✅✅✅\"]\n"
+    let s = drawn_table(text, scene.Options { max_width: .Some(240.0) })?
+    let svg = scene.to_svg(s)
+    assert svg.contains("line-through")
+    assert svg.contains("主人读草稿后采纳")
+    assert scene.check(s).is_empty()
+}
+
+test "deep nesting finishes or fails clearly" {
+    let text = "mindmap\n Root\n"
+    let pad = ""
+    for i in 0..300 {
+        pad.push(" ")
+        text.push("$pad N$i\n")
+    }
+    let s = drawn_table(text)?
+    assert count_role(s, .Node) == 301
+    assert scene.check(s).is_empty()
+    let huge = "mindmap\n Root\n"
+    let pad2 = ""
+    for i in 0..5000 {
+        pad2.push(" ")
+        huge.push("$pad2 N$i\n")
+    }
+    let handled = drawn_table(huge) catch {
+        scene.Error.Limit { .. } => scene.Scene { kind: "mindmap", width: 1.0, height: 1.0 }
+        e => { dbg("huge mindmap failed unexpectedly: ${e.message()}"); assert false; scene.Scene { kind: "mindmap", width: 1.0, height: 1.0 } }
+    }
+    assert handled.width > 0.0
+}
+
+priv fn random_map_text(mut random: std.Tape) -> str {
+    let labels = ["Node", "Long branch label", "A", "Research", "🚀 rocket", "主人读草稿", "one two three"]
+    let text = "mindmap\n root((center))\n"
+    let stack: Vec<u64> = Vec.new()
+    stack.push(0)
+    let count = random.pick(18) + 1
+    for i in 0..count {
+        let depth: u64 = if random.pick(4) == 0 { 1 } else { random.pick(std.num.min(stack.len() + 1, 4)) }
+        let pad = ""
+        for _ in 0..(2 * (depth + 1)) { pad.push(" ") }
+        let base = labels[random.pick(labels.len())]
+        let shape = random.pick(8)
+        let line = if shape == 0 {
+            "$base $i".clone()
+        } else if shape == 1 {
+            "n$i[$base $i]".clone()
+        } else if shape == 2 {
+            "n$i($base $i)".clone()
+        } else if shape == 3 {
+            "n$i(($base $i))".clone()
+        } else if shape == 4 {
+            "n$i))$base $i((".clone()
+        } else if shape == 5 {
+            "n$i)$base $i(".clone()
+        } else if shape == 6 {
+            "n$i{{$base $i}}".clone()
+        } else {
+            "n$i[\"`**$base** $i`\"]".clone()
+        }
+        text.push("$pad$line\n")
+        if random.pick(5) == 0 { text.push("$pad:::urgent\n") }
+        if random.pick(6) == 0 { text.push("$pad::icon(fa fa-book)\n") }
+    }
+    text
+}
+
+test "random valid mindmaps pass the checker" (seed: u64, mut random: std.Tape) {
+    let iter: u64 = 0
+    while iter < 20 {
+        let text = random_map_text(mut random)
+        let opts = if random.pick(3) == 0 {
+            scene.Options { max_width: .Some(180.0 + random.pick(500).to_f64()) }
+        } else { scene.Options {} }
+        let s = drawn_table(text, opts) catch {
+            e => { dbg("random mindmap failed: ${e.message()} for $text"); assert false; scene.Scene { kind: "mindmap", width: 1.0, height: 1.0 } }
+        }
+        let faults = scene.check(s)
+        for f in faults { dbg("random mindmap fault: $f for $text") }
+        assert faults.is_empty()
+        iter += 1
+    }
+}
+
+priv fn mutated_ok(text: str) -> bool {
+    let src = scene.read(text) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let parsed = parse(src) catch { scene.Error.Empty | scene.Error.Unsupported { .. } | scene.Error.Syntax { .. } | scene.Error.Limit { .. } => return true }
+    let s = draw(parsed, src, scene.Options {}, scene.TableMeasure {})
+    if !(std.f64.is_finite(s.width) && s.width > 0.0 && std.f64.is_finite(s.height) && s.height > 0.0) { return false }
+    !scene.to_svg(s).is_empty()
+}
+
+test "mutated mindmap text never traps or hangs" (seed: u64, mut random: std.Tape) {
+    let bases = [
+        "mindmap\n  root((mindmap))\n    Origins\n      Long history\n      ::icon(fa fa-book)\n    Tools\n      Pen and paper\n",
+        "mindmap\n id1[\"`**Root** with\na second line`\"]\n",
+        "mindmap\n root\n  a))bang((\n  b)cloud(\n  c{{hex}}\n",
+    ]
+    let fragments = ["", "\n", "  ", "(", ")", "[", "]", "{{", "}}", "\"", "`", ":::", "::icon(", "**", "%%", "---", "title ", "🚀", " ", ":"]
+    let iter: u64 = 0
+    while iter < 40 {
+        let text = bases[random.pick(bases.len())].clone()
+        let edits = random.pick(4) + 1
+        let e: u64 = 0
+        while e < edits {
+            let len = text.len()
+            let cut = std.text.floor_char_boundary(text, random.pick(len + 1))
+            let kind = random.pick(3)
+            let next = ""
+            if kind == 0 {
+                next.push(text[0..cut].clone())
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            } else if kind == 1 {
+                next.push(text[0..cut].clone())
+            } else {
+                next.push(fragments[random.pick(fragments.len())])
+                next.push(text[cut..len].clone())
+            }
+            text = next
+            e += 1
+        }
+        if !mutated_ok(text) { dbg("mutation trapped: $text") }
+        assert mutated_ok(text)
+        iter += 1
+    }
+}

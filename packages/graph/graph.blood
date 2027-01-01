@@ -1,0 +1,213 @@
+namespace graph
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Down, Up, Right, Left }
+
+@derive(Copy, Eq, Show)
+pub enum Endpoint { Node(u32), Cluster(u32) }
+
+@derive(Copy, Eq, Show)
+pub enum LimitKind { Nodes, Clusters, ClusterDepth, Edges, RankSpan }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    NodeParent { node: u32, parent: u32 }
+    ClusterParent { cluster: u32, parent: u32 }
+    ClusterCycle { cluster: u32 }
+    EdgeFromNode { edge: u32, node: u32 }
+    EdgeFromCluster { edge: u32, cluster: u32 }
+    EdgeToNode { edge: u32, node: u32 }
+    EdgeToCluster { edge: u32, cluster: u32 }
+    EdgeRankSpan { edge: u32, span: u32 }
+    BadNodeSize { node: u32 }
+    BadClusterSize { cluster: u32 }
+    BadEdgeLabel { edge: u32 }
+    BadOptions
+    Limit { what: LimitKind, max: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Node {
+    pub width: f64
+    pub height: f64
+    pub parent: Option<u32> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Cluster {
+    pub title_width: f64 = 0.0
+    pub title_height: f64 = 0.0
+    /// Space around the contents. Less than 4 counts as 4.
+    pub padding: f64 = 8.0
+    pub parent: Option<u32> = .None
+    pub direction: Option<Direction> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Edge {
+    pub from: Endpoint
+    pub to: Endpoint
+    pub min_rank_span: u32 = 1
+    pub label_width: f64 = 0.0
+    pub label_height: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub direction: Direction = .Down
+    pub rank_gap: f64 = 40.0
+    pub neighbor_gap: f64 = 30.0
+    pub work: u64 = 2_000_000
+    pub max_nodes: u64 = 5_000
+    pub max_clusters: u64 = 5_000
+    /// How deep clusters may nest.
+    pub max_cluster_depth: u64 = 100
+    pub max_edges: u64 = 10_000
+    pub max_rank_span: u32 = 10_000
+}
+
+pub struct EdgeLayout {
+    pub points: Vec<Point>
+    pub label: Rect
+    /// Every slanted piece crosses a gap with no boxes in it, so it can be bent freely.
+    pub curved: bool
+}
+
+pub struct Layout {
+    pub nodes: Vec<Rect>
+    pub clusters: Vec<Rect>
+    pub edges: Vec<EdgeLayout>
+    pub width: f64
+    pub height: f64
+}
+
+/// Helper constructors for callers.
+pub fn node(width: f64, height: f64) -> Node { Node { width, height } }
+pub fn edge(from: Endpoint, to: Endpoint) -> Edge { Edge { from, to } }
+
+priv fn valid_size(w: f64, h: f64) -> bool {
+    std.f64.is_finite(w) && std.f64.is_finite(h) && w > 0.0 && h > 0.0
+}
+
+priv fn validate(nodes: [Node], clusters: [Cluster], edges: [Edge], options: Options) -> Result<(), Error> fails { Error } {
+    if !std.f64.is_finite(options.rank_gap) || !std.f64.is_finite(options.neighbor_gap)
+        || options.rank_gap < 0.0 || options.neighbor_gap < 0.0 {
+        fail Error.BadOptions
+    }
+    if nodes.len() > options.max_nodes {
+        fail Error.Limit { what: .Nodes, max: options.max_nodes }
+    }
+    if clusters.len() > options.max_clusters {
+        fail Error.Limit { what: .Clusters, max: options.max_clusters }
+    }
+    if edges.len() > options.max_edges {
+        fail Error.Limit { what: .Edges, max: options.max_edges }
+    }
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if !valid_size(n.width, n.height) {
+            fail Error.BadNodeSize { node: i.to_u32() }
+        }
+        if n.parent is .Some(p) {
+            if p.to_u64() >= clusters.len() {
+                fail Error.NodeParent { node: i.to_u32(), parent: p }
+            }
+        }
+    }
+    for i in 0..clusters.len() {
+        let c = clusters[i]
+        if !std.f64.is_finite(c.title_width) || !std.f64.is_finite(c.title_height) || !std.f64.is_finite(c.padding)
+            || c.title_width < 0.0 || c.title_height < 0.0 || c.padding < 0.0 {
+            fail Error.BadClusterSize { cluster: i.to_u32() }
+        }
+        if c.parent is .Some(p) {
+            if p.to_u64() >= clusters.len() {
+                fail Error.ClusterParent { cluster: i.to_u32(), parent: p }
+            }
+            if p == i.to_u32() {
+                fail Error.ClusterCycle { cluster: i.to_u32() }
+            }
+        }
+    }
+    // Detect cluster parent cycles in linear time.
+    let state: Vec<u8> = Vec.filled(clusters.len(), 0u8)
+    for i in 0..clusters.len() {
+        if state[i] == 2 { continue }
+        let path: Vec<u32> = []
+        let cur = i
+        let done: bool = false
+        while !done && state[cur] == 0 {
+            state[cur] = 1
+            path.push(cur.to_u32())
+            match clusters[cur].parent {
+                .None => done = true,
+                .Some(p) => {
+                    let pu = p.to_u64()
+                    if state[pu] == 1 {
+                        fail Error.ClusterCycle { cluster: i.to_u32() }
+                    }
+                    if state[pu] == 2 { done = true } else { cur = pu }
+                }
+            }
+        }
+        for k in 0..path.len() {
+            state[path[k].to_u64()] = 2
+        }
+    }
+    for i in 0..clusters.len() {
+        let depth: u64 = 0
+        let up = clusters[i].parent
+        while up is .Some(p) {
+            depth += 1
+            if depth >= options.max_cluster_depth { fail Error.Limit { what: .ClusterDepth, max: options.max_cluster_depth } }
+            up = clusters[p.to_u64()].parent
+        }
+    }
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.label_width < 0.0 || e.label_height < 0.0
+            || !std.f64.is_finite(e.label_width) || !std.f64.is_finite(e.label_height) {
+            fail Error.BadEdgeLabel { edge: i.to_u32() }
+        }
+        if e.min_rank_span > options.max_rank_span {
+            fail Error.EdgeRankSpan { edge: i.to_u32(), span: e.min_rank_span }
+        }
+        if e.min_rank_span > 20_000 {
+            fail Error.Limit { what: .RankSpan, max: 20_000 }
+        }
+        match e.from {
+            .Node(n) => if n.to_u64() >= nodes.len() { fail Error.EdgeFromNode { edge: i.to_u32(), node: n } },
+            .Cluster(c) => if c.to_u64() >= clusters.len() { fail Error.EdgeFromCluster { edge: i.to_u32(), cluster: c } },
+        }
+        match e.to {
+            .Node(n) => if n.to_u64() >= nodes.len() { fail Error.EdgeToNode { edge: i.to_u32(), node: n } },
+            .Cluster(c) => if c.to_u64() >= clusters.len() { fail Error.EdgeToCluster { edge: i.to_u32(), cluster: c } },
+        }
+    }
+    .Ok(())
+}
+
+/// Lay out boxes, nested clusters and edges in layers.
+pub fn layout(nodes: [Node], clusters: [Cluster], edges: [Edge], options: Options) -> Layout fails { Error } {
+    validate(nodes, clusters, edges, options)?
+    // With no padding at all, a box can fill its cluster and leave edges no way past it.
+    let padded: Vec<Cluster> = []
+    for c in clusters {
+        padded.push(Cluster { title_width: c.title_width, title_height: c.title_height, padding: std.f64.max(c.padding, 4.0), parent: c.parent, direction: c.direction })
+    }
+    engine_layout(nodes, padded, edges, options)
+}

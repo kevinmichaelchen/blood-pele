@@ -1,0 +1,1094 @@
+//// Agentflow measuring, layout and drawing.
+namespace agentflow
+
+priv const NODE_SEP: f64 = 40.0
+priv const RANK_SEP: f64 = 48.0
+priv const GROUP_PAD: f64 = 20.0
+priv const LOOP: f64 = 26.0
+priv const DOTS: f64 = 14.0
+priv const PAD_X: f64 = 18.0
+priv const PAD_Y: f64 = 12.0
+priv const FLOW_END_TB: u64 = 2
+priv const FLOW_END_LR: u64 = 1
+priv const FLOW_END_BT: u64 = 0
+priv const FLOW_END_RL: u64 = 3
+
+@derive(Copy, Eq)
+priv enum VKind { Node, Collapsed }
+
+struct FlowState {
+    id: str,
+    title: str,
+    markdown: bool,
+    dir: Option<str>,
+    classes: Vec<str>,
+    styles: Vec<str>,
+    collapsed: bool,
+    raw_nodes: Vec<str>,
+    kept: Vec<str> = [],
+    parent_flow: Option<u64> = .None,
+    hidden: bool = false,
+    is_collapsed_child: bool = false,
+}
+
+struct NodeState {
+    id: str,
+    label: str,
+    markdown: bool,
+    shape: AShape,
+    slot: u32,
+    classes: Vec<str>,
+    styles: Vec<str>,
+    is_connector: bool,
+    link: Option<str>,
+    tooltip: Option<str>,
+    hidden: bool,
+    owner: Option<str>,
+    parent_flow: Option<u64>,
+}
+
+struct FlowView {
+    fi: u64,
+    id: str,
+    label: scene.Label,
+    markdown: bool,
+    style: flowchart.Style,
+    dir: Option<str>,
+    collapsed: bool,
+}
+
+struct NodeView {
+    kind: VKind,
+    id: str,
+    label: scene.Label,
+    markdown: bool,
+    style: flowchart.Style,
+    shape: AShape,
+    slot: u32,
+    w: f64,
+    h: f64,
+    dy: f64,
+    link: Option<str>,
+    internal_link: Option<str>,
+    tooltip: Option<str>,
+    loop_extra_w: f64,
+    loop_extra_h: f64,
+}
+
+struct EdgeView {
+    id: str,
+    from_id: str,
+    to_id: str,
+    label: scene.Label,
+    markdown: bool,
+    style: flowchart.Style,
+    arrow: u32,
+    dotted: bool,
+    minlen: u32,
+    curve: flowchart.Curve,
+    from_ep: graph.Endpoint,
+    to_ep: graph.Endpoint,
+}
+
+struct HeldView {
+    eve: u64,
+    outer_cluster: u64,
+    inner_is_node: bool,
+    inner_idx: u64,
+    inner_id: str,
+    outer_id: str,
+    out_edge: bool,
+    dir: str,
+}
+
+priv fn cfg_positive(src: scene.Source, key: str, fallback: f64) -> f64 {
+    if src.number(key) is .Some(v) {
+        if std.f64.is_finite(v) && v > 0.0 && v <= 2000.0 { return v }
+    }
+    fallback
+}
+
+priv fn dir_of_name(name: str) -> graph.Direction {
+    let low = std.text.ascii_lower_str(name.trim())
+    if low == "lr" { .Right }
+    else if low == "rl" { .Left }
+    else if low == "bt" { .Up }
+    else { .Down }
+}
+
+priv fn flowchart_dir_of_name(name: str) -> flowchart.Dir {
+    let low = std.text.ascii_lower_str(name.trim())
+    if low == "lr" { .Lr }
+    else if low == "rl" { .Rl }
+    else if low == "bt" { .Bt }
+    else { .Tb }
+}
+
+priv fn flow_direction_name(d: str) -> graph.Direction { dir_of_name(d) }
+
+priv fn map_shape(sh: AShape) -> flowchart.Shape {
+    match sh {
+        .Rounded => .Rounded,
+        .Subproc => .Subproc,
+        .LeanR => .LeanR,
+        .Diamond => .Diamond,
+        .LinDoc => .LinDoc,
+        .Hexagon => .Hexagon,
+    }
+}
+
+priv fn apply_style_list(base: flowchart.Style, raws: Vec<str>) -> flowchart.Style {
+    let st = base
+    for raw in raws { st = flowchart.merge_style(st, flowchart.parse_decls(raw)) }
+    st
+}
+
+priv fn compile_classes(defs: Map<str, Vec<str>>, names: Vec<str>) -> flowchart.Style {
+    let st = flowchart.Style {}
+    for name in names {
+        if defs.lookup(name.clone()) is .Some(raws) { st = apply_style_list(st, raws) }
+    }
+    st
+}
+
+priv fn node_style(defs: Map<str, Vec<str>>, n: NodeState) -> flowchart.Style {
+    let names: Vec<str> = []
+    names.push("default")
+    names.push("node")
+    for c in n.classes { names.push(c.clone()) }
+    let st = compile_classes(defs, names)
+    apply_style_list(st, n.styles)
+}
+
+priv fn flow_style(defs: Map<str, Vec<str>>, f: FlowState) -> flowchart.Style {
+    let st = compile_classes(defs, f.classes)
+    apply_style_list(st, f.styles)
+}
+
+priv fn edge_style(defs: Map<str, Vec<str>>, e: AEdge) -> flowchart.Style {
+    let st = compile_classes(defs, e.classes)
+    apply_style_list(st, e.styles)
+}
+
+priv fn style_font(st: flowchart.Style, base: f64) -> scene.Font {
+    scene.Font {
+        size: st.font_size ?? base,
+        bold: st.bold ?? false,
+        italic: st.italic ?? false,
+    }
+}
+
+priv fn safe_wrap<M: scene.Measure>(raw: str, wrap: f64, font: scene.Font, m: M) -> f64 {
+    let best = wrap
+    let n = raw.len()
+    let at: u64 = 0
+    while at < n {
+        while at < n {
+            let b = raw.byte(at)
+            if b == 32 || b == 9 || b == 10 || b == 13 { at += 1 } else { break }
+        }
+        let start = at
+        while at < n {
+            let b = raw.byte(at)
+            if b == 32 || b == 9 || b == 10 || b == 13 { break }
+            at += 1
+        }
+        if at > start {
+            let w = m.width(raw[start..at].clone(), font)
+            if w + 1.0 > best { best = w + 1.0 }
+        }
+    }
+    best
+}
+
+priv fn wrap_plain<M: scene.Measure>(raw: str, font: scene.Font, wrap: f64, m: M) -> str {
+    if raw.is_empty() { return raw.clone() }
+    if !std.f64.is_finite(wrap) || wrap <= 0.0 { return raw.clone() }
+    let out = ""
+    let n = raw.len()
+    let at: u64 = 0
+    let first_line = true
+    let space_w = m.width(" ", font)
+    while at <= n {
+        if at > n { break }
+        let line_end = raw.find_from("\n", at) catch { NotFound => n }
+        if !first_line { out.push("\n") }
+        first_line = false
+        let seg = raw[at..line_end].clone()
+        let mlen = seg.len()
+        let pos: u64 = 0
+        let cur = ""
+        let cur_w: f64 = 0.0
+        let started = false
+        while pos < mlen {
+            let sep_start = pos
+            while pos < mlen {
+                let b = seg.byte(pos)
+                if b == 32 || b == 9 { pos += 1 } else { break }
+            }
+            let sep = seg[sep_start..pos].clone()
+            if pos >= mlen { break }
+            let wstart = pos
+            while pos < mlen {
+                let b = seg.byte(pos)
+                if b == 32 || b == 9 { break }
+                pos += 1
+            }
+            let word = seg[wstart..pos].clone()
+            let ww = m.width(word.clone(), font)
+            let add = if started { cur_w + space_w + ww } else { ww }
+            if started && add > wrap + 0.00001 {
+                out.push(cur)
+                out.push("\n")
+                cur = word
+                cur_w = ww
+            } else {
+                if started { cur.push(sep) }
+                cur.push(word)
+                cur_w = add
+                started = true
+            }
+            let _ = sep_start
+        }
+        out.push(cur)
+        if line_end >= n { break }
+        at = line_end + 1
+    }
+    out
+}
+
+priv fn has_cjk(raw: str) -> bool {
+    for c in raw.chars() {
+        let u: u32 = c
+        if u >= 0x2E80 { return true }
+    }
+    false
+}
+
+priv fn label_text<M: scene.Measure>(raw: str, markdown: bool, font: scene.Font, wrap: f64, m: M) -> scene.Label {
+    if raw.is_empty() { return scene.Label {} }
+    if markdown {
+        let w = safe_wrap(raw.clone(), wrap, font, m)
+        return scene.layout(raw, font, .Some(w), true, m)
+    }
+    if has_cjk(raw) {
+        return scene.layout(raw, font, .Some(wrap), false, m)
+    }
+    let wrapped = wrap_plain(raw, font, wrap, m)
+    scene.layout(wrapped, font, .None, false, m)
+}
+
+priv fn shift_point(p: graph.Point, ox: f64, oy: f64) -> flowchart.P {
+    flowchart.P { x: p.x + ox, y: p.y + oy }
+}
+
+priv fn shift_rect_g(r: graph.Rect, ox: f64, oy: f64) -> scene.Rect {
+    scene.Rect { x: r.x + ox, y: r.y + oy, w: r.w, h: r.h }
+}
+
+priv fn rect_poly(r: scene.Rect) -> Vec<flowchart.P> {
+    let out: Vec<flowchart.P> = []
+    out.push(flowchart.P { x: r.x, y: r.y })
+    out.push(flowchart.P { x: r.x + r.w, y: r.y })
+    out.push(flowchart.P { x: r.x + r.w, y: r.y + r.h })
+    out.push(flowchart.P { x: r.x, y: r.y + r.h })
+    out
+}
+
+priv fn prepare_flows(model: Model) -> (Vec<FlowState>, Map<str, u64>, Map<str, str>) {
+    let flows: Vec<FlowState> = []
+    let flow_at: Map<str, u64> = Map.new()
+    for i in 0..model.flows.len() {
+        let mf = model.flows[i]
+        flows.push(FlowState {
+            id: mf.id.clone(), title: mf.title.clone(), markdown: mf.markdown,
+            dir: mf.dir.clone(), classes: mf.classes.clone(), styles: mf.styles.clone(),
+            collapsed: mf.collapsed, raw_nodes: mf.nodes.clone(),
+        })
+        flow_at.insert(mf.id.clone(), i)
+    }
+    // Filter memberships in closing order, as Pele does: the first flow to claim a thing owns it.
+    let owned: Map<str, bool> = Map.new()
+    for fi in 0..flows.len() {
+        let kept: Vec<str> = []
+        for id in flows[fi].raw_nodes.clone() {
+            if id == flows[fi].id { continue }
+            if owned.lookup(id.clone()) is .Some(_) { continue }
+            owned.insert(id.clone(), true)
+            kept.push(id.clone())
+        }
+        flows[fi].kept = kept
+    }
+    // Parent of every item (node or nested flow), processing the document in reverse closing order.
+    let parent_any: Map<str, str> = Map.new()
+    let mut_i = flows.len()
+    while mut_i > 0 {
+        mut_i -= 1
+        for id in flows[mut_i].kept.clone() {
+            parent_any.insert(id.clone(), flows[mut_i].id.clone())
+        }
+    }
+    for fi in 0..flows.len() {
+        let fid = flows[fi].id.clone()
+        if parent_any.lookup(fid) is .Some(pid) {
+            if flow_at.lookup(pid.clone()) is .Some(pi) { flows[fi].parent_flow = .Some(pi) }
+        }
+    }
+    (flows, flow_at, parent_any)
+}
+
+priv fn flow_ancestor(flows: Vec<FlowState>, parent_any: Map<str, str>, item_id: str, candidate: str) -> bool {
+    let mut_cur = item_id.clone()
+    let mut_g: u64 = 0
+    while mut_g <= flows.len() + 1 {
+        let pid = parent_any.lookup(mut_cur.clone()) ?? ""
+        if pid.is_empty() { return false }
+        if pid == candidate { return true }
+        mut_cur = pid
+        mut_g += 1
+    }
+    false
+}
+
+priv fn collapse_state(flows: Vec<FlowState>, flow_at: Map<str, u64>, parent_any: Map<str, str>) -> (Vec<str>, Map<str, str>) {
+    // Outermost collapsed flows hide everything below them.
+    let top_collapsed: Vec<u64> = []
+    for fi in 0..flows.len() {
+        if !flows[fi].collapsed { continue }
+        let mut_inner = false
+        let mut_p = flows[fi].parent_flow
+        while mut_p is .Some(pi) {
+            if flows[pi].collapsed { mut_inner = true; break }
+            mut_p = flows[pi].parent_flow
+        }
+        if !mut_inner { top_collapsed.push(fi) }
+    }
+    let owner: Map<str, str> = Map.new()
+    for ci in top_collapsed {
+        let cid = flows[ci].id.clone()
+        // Walk kept members iteratively.
+        let stack: Vec<str> = []
+        for id in flows[ci].kept.clone() { stack.push(id.clone()) }
+        let guard: u64 = 0
+        let mut_g = guard
+        let mut_head = 0
+        while mut_head < stack.len() && mut_g < 20000 {
+            let id = stack[mut_head].clone()
+            mut_head += 1
+            mut_g += 1
+            if flow_at.lookup(id.clone()) is .Some(fi) {
+                if fi == ci { continue }
+                if owner.lookup(id.clone()) is .None {
+                    owner.insert(id.clone(), cid.clone())
+                    for child in flows[fi].kept.clone() { stack.push(child.clone()) }
+                }
+            } else {
+                if owner.lookup(id.clone()) is .None { owner.insert(id.clone(), cid.clone()) }
+            }
+        }
+    }
+    let collapsed_ids: Vec<str> = []
+    for ci in top_collapsed { collapsed_ids.push(flows[ci].id.clone()) }
+    (collapsed_ids, owner)
+}
+
+struct Built {
+    width: f64,
+    height: f64,
+    title: scene.Label,
+    title_name: Option<str>,
+    descr: Option<str>,
+    pad: f64,
+    nviews: Vec<NodeView>,
+    node_at: Map<str, u64>,
+    fviews: Vec<FlowView>,
+    cluster_flow: Vec<u64>,
+    cluster_at: Map<str, u64>,
+    flow_at: Map<str, u64>,
+    parent_any: Map<str, str>,
+    flows: Vec<FlowState>,
+    eviews: Vec<EdgeView>,
+    held: Vec<HeldView>,
+    lay: graph.Layout,
+    ox: f64,
+    oy: f64,
+}
+
+priv fn has_class(classes: Vec<str>, name: str) -> bool {
+    for c in classes { if c == name { return true } }
+    false
+}
+
+priv fn build_state<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, dir_name: str, m: M) -> Built fails { scene.Error } {
+    let base = options.font_size
+    let edge_size = std.f64.round(base * 0.875)
+    let pad = options.padding
+    let wrap_w = cfg_positive(src, "agentflow.wrappingWidth", 120.0)
+    let min_w = cfg_positive(src, "agentflow.minNodeWidth", 120.0)
+    let node_sep = cfg_positive(src, "agentflow.nodeSpacing", NODE_SEP)
+    let rank_sep = cfg_positive(src, "agentflow.rankSpacing", RANK_SEP)
+    let default_curve = flowchart.parse_curve_name(src.text("flowchart.curve") ?? "basis") ?? .Smooth
+    let inherit_dir = src.flag("flowchart.inheritDir") ?? false
+    let (flows_in, flow_at_in, parent_any) = prepare_flows(model)
+    let (collapsed_ids, owner) = collapse_state(flows_in, flow_at_in, parent_any)
+    let mut_flows = flows_in
+    // Mark hidden flows and hidden nodes.
+    let collapsed_set: Map<str, bool> = Map.new()
+    for cid in collapsed_ids { collapsed_set.insert(cid.clone(), true) }
+    let hidden_flow: Vec<bool> = Vec.filled(mut_flows.len(), false)
+    for fi in 0..mut_flows.len() {
+        if owner.lookup(mut_flows[fi].id.clone()) is .Some(_) { hidden_flow[fi] = true }
+    }
+    // Build node states from model nodes.
+    let nstates: Vec<NodeState> = []
+    let node_at: Map<str, u64> = Map.new()
+    for nd in model.nodes {
+        let hidden = owner.lookup(nd.id.clone()) is .Some(_)
+        if hidden { continue }
+        let mut_parent: Option<u64> = .None
+        if parent_any.lookup(nd.id.clone()) is .Some(pid) {
+            if flow_at_in.lookup(pid.clone()) is .Some(fi) {
+                if !hidden_flow[fi] { mut_parent = .Some(fi) }
+            }
+        }
+        nstates.push(NodeState {
+            id: nd.id.clone(), label: nd.label.clone(), markdown: nd.markdown,
+            shape: nd.shape, slot: nd.kind, classes: nd.classes.clone(), styles: nd.styles.clone(),
+            is_connector: nd.is_connector, link: nd.link.clone(), tooltip: nd.tooltip.clone(),
+            hidden: false, owner: .None, parent_flow: mut_parent,
+        })
+        node_at.insert(nd.id.clone(), nstates.len() - 1)
+    }
+    // Collapsed flow nodes.
+    for ci in 0..mut_flows.len() {
+        if hidden_flow[ci] || !mut_flows[ci].collapsed { continue }
+        let fid = mut_flows[ci].id.clone()
+        let mut_parent: Option<u64> = .None
+        if mut_flows[ci].parent_flow is .Some(pi) {
+            if !hidden_flow[pi] { mut_parent = .Some(pi) }
+        }
+        nstates.push(NodeState {
+            id: fid.clone(), label: mut_flows[ci].title.clone(), markdown: mut_flows[ci].markdown,
+            shape: .Rounded, slot: 7, classes: mut_flows[ci].classes.clone(),
+            styles: mut_flows[ci].styles.clone(), is_connector: false,
+            link: .None, tooltip: .None, hidden: false, owner: .None, parent_flow: mut_parent,
+        })
+        node_at.insert(fid, nstates.len() - 1)
+    }
+
+    // Node views.
+    let nviews: Vec<NodeView> = []
+    for ns in nstates {
+        if ns.hidden { continue }
+        let st = if ns.slot == 7 && owner.lookup(ns.id.clone()) is .None && flow_at_in.lookup(ns.id.clone()) is .Some(fi) {
+            // collapsed flow node
+            let fst = flow_style(model.class_defs, mut_flows[fi])
+            fst
+        } else {
+            node_style(model.class_defs, ns)
+        }
+        let font = style_font(st, base)
+        if ns.slot == 7 && flow_at_in.lookup(ns.id.clone()) is .Some(fi) && !mut_flows[fi].kept.is_empty() || collapsed_set.lookup(ns.id.clone()) is .Some(_) {
+            // Collapsed flow node: custom size.
+            let label = label_text(ns.label.clone(), ns.markdown, font, wrap_w, m)
+            let w = std.f64.max(label.width, min_w) + 2.0 * PAD_X
+            let h = label.height + 2.0 * PAD_Y + DOTS
+            nviews.push(NodeView {
+                kind: .Collapsed, id: ns.id.clone(), label, markdown: ns.markdown, style: st,
+                shape: .Rounded, slot: 7, w: std.f64.max(w, 1.0), h: std.f64.max(h, 1.0),
+                dy: 0.0 - DOTS / 2.0, link: .None, internal_link: .None, tooltip: .None,
+                loop_extra_w: 0.0, loop_extra_h: 0.0,
+            })
+        } else {
+            let label = label_text(ns.label.clone(), ns.markdown, font, wrap_w, m)
+            let fshape = map_shape(ns.shape)
+            let tw = if ns.shape == .Diamond { label.width } else { std.f64.max(label.width, min_w) }
+            let sz = flowchart.shape_size(fshape, tw, label.height)
+            let internal: Option<str> = if has_class(ns.classes, "internal-link") {
+                .Some(scene.decode_entities(ns.label))
+            } else { .None }
+            nviews.push(NodeView {
+                kind: .Node, id: ns.id.clone(), label, markdown: ns.markdown, style: st,
+                shape: ns.shape, slot: ns.slot, w: std.f64.max(sz.w, 1.0), h: std.f64.max(sz.h, 1.0),
+                dy: sz.dy, link: ns.link.clone(), internal_link: internal, tooltip: ns.tooltip.clone(),
+                loop_extra_w: 0.0, loop_extra_h: 0.0,
+            })
+        }
+    }
+
+    // Measure flow label views for visible clusters.
+    let fviews_all: Vec<FlowView> = []
+    for fi in 0..mut_flows.len() {
+        let fst = flow_style(model.class_defs, mut_flows[fi])
+        let font = style_font(fst, base)
+        let label = if mut_flows[fi].title.is_empty() { scene.Label {} } else {
+            label_text(mut_flows[fi].title.clone(), mut_flows[fi].markdown, font, 4000.0, m)
+        }
+        fviews_all.push(FlowView {
+            fi: fi, id: mut_flows[fi].id.clone(), label, markdown: mut_flows[fi].markdown,
+            style: fst, dir: mut_flows[fi].dir.clone(), collapsed: mut_flows[fi].collapsed,
+        })
+    }
+
+    // Map visible non-collapsed flows to graph cluster indices.
+    let cluster_at: Map<str, u64> = Map.new()
+    let cluster_flow: Vec<u64> = []
+    for fi in 0..mut_flows.len() {
+        if hidden_flow[fi] || mut_flows[fi].collapsed { continue }
+        cluster_at.insert(mut_flows[fi].id.clone(), cluster_flow.len())
+        cluster_flow.push(fi)
+    }
+
+    let _ = collapsed_ids
+    // Effective directions for clusters.
+    let cluster_dirs: Vec<Option<flowchart.Dir>> = []
+    for ci in 0..cluster_flow.len() {
+        let fi = cluster_flow[ci]
+        let d: Option<flowchart.Dir> = if mut_flows[fi].dir is .Some(name) { .Some(flowchart_dir_of_name(name)) }
+            else if inherit_dir {
+                let mut_par = mut_flows[fi].parent_flow
+                let mut_res: Option<flowchart.Dir> = .None
+                while mut_par is .Some(pi) {
+                    if mut_flows[pi].dir is .Some(name) { mut_res = .Some(flowchart_dir_of_name(name)); break }
+                    mut_par = mut_flows[pi].parent_flow
+                }
+                if mut_res is .None { mut_res = .Some(flowchart_dir_of_name(dir_name)) }
+                mut_res
+            } else { .None }
+        cluster_dirs.push(d)
+    }
+
+    // Edge views.
+    let eviews: Vec<EdgeView> = []
+    let held: Vec<HeldView> = []
+    let mut_edge_idx: u64 = 0
+    // We need edges mapped to endpoints; build after node/cluster maps.
+    for e in model.edges {
+        let new_from = owner.lookup(e.from_id.clone()) ?? e.from_id.clone()
+        let new_to = owner.lookup(e.to_id.clone()) ?? e.to_id.clone()
+        if new_from == new_to && e.from_id != e.to_id { continue }
+        let from_ep: graph.Endpoint = .Node(0)
+        if flow_at_in.lookup(new_from.clone()) is .Some(fi) {
+            if collapsed_set.lookup(new_from.clone()) is .Some(_) {
+                from_ep = .Node((node_at.get(new_from.clone()) ?? 0).to_u32())
+            } else if cluster_at.lookup(new_from.clone()) is .Some(ci) {
+                from_ep = .Cluster(ci.to_u32())
+            } else {
+                from_ep = .Node((node_at.get(new_from.clone()) ?? 0).to_u32())
+            }
+        } else {
+            if node_at.lookup(new_from.clone()) is .None { continue }
+            from_ep = .Node((node_at.get(new_from.clone()) ?? 0).to_u32())
+        }
+        let to_ep: graph.Endpoint = .Node(0)
+        if flow_at_in.lookup(new_to.clone()) is .Some(fi) {
+            if collapsed_set.lookup(new_to.clone()) is .Some(_) {
+                to_ep = .Node((node_at.get(new_to.clone()) ?? 0).to_u32())
+            } else if cluster_at.lookup(new_to.clone()) is .Some(ci) {
+                to_ep = .Cluster(ci.to_u32())
+            } else {
+                to_ep = .Node((node_at.get(new_to.clone()) ?? 0).to_u32())
+            }
+        } else {
+            if node_at.lookup(new_to.clone()) is .None { continue }
+            to_ep = .Node((node_at.get(new_to.clone()) ?? 0).to_u32())
+        }
+        let st = edge_style(model.class_defs, e)
+        let ef = style_font(st, edge_size)
+        let label = if e.label.is_empty() { scene.Label {} } else {
+            label_text(e.label.clone(), e.markdown, ef, wrap_w, m)
+        }
+        let curve = if e.curve is .Some(name) { flowchart.parse_curve_name(name) ?? default_curve }
+            else { default_curve }
+        let idx = eviews.len()
+        // Held edges: one end is a flow cluster that encloses the other end.
+        let mut_is_held = false
+        let mut_outer_cluster: u64 = 0
+        let mut_inner_is_node = true
+        let mut_inner_idx: u64 = 0
+        let mut_inner_id = ""
+        let mut_outer_id = ""
+        let mut_out = false
+        if from_ep is .Cluster(fc) {
+            let fid = mut_flows[cluster_flow[fc.to_u64()]].id.clone()
+            if to_ep is .Node(nd) {
+                let nid = nviews[nd.to_u64()].id.clone()
+                if flow_ancestor(mut_flows, parent_any, nid, fid) {
+                    mut_is_held = true
+                    mut_outer_cluster = fc.to_u64(); mut_inner_is_node = true
+                    mut_inner_idx = nd.to_u64(); mut_inner_id = nid; mut_outer_id = fid
+                    mut_out = false
+                }
+            } else if to_ep is .Cluster(ic) {
+                let iid = mut_flows[cluster_flow[ic.to_u64()]].id.clone()
+                if flow_ancestor(mut_flows, parent_any, iid, fid) {
+                    mut_is_held = true
+                    mut_outer_cluster = fc.to_u64(); mut_inner_is_node = false
+                    mut_inner_idx = ic.to_u64(); mut_inner_id = iid; mut_outer_id = fid
+                    mut_out = false
+                }
+            }
+        }
+        if to_ep is .Cluster(fc) && !mut_is_held {
+            let fid = mut_flows[cluster_flow[fc.to_u64()]].id.clone()
+            if from_ep is .Node(nd) {
+                let nid = nviews[nd.to_u64()].id.clone()
+                if flow_ancestor(mut_flows, parent_any, nid, fid) {
+                    mut_is_held = true
+                    mut_outer_cluster = fc.to_u64(); mut_inner_is_node = true
+                    mut_inner_idx = nd.to_u64(); mut_inner_id = nid; mut_outer_id = fid
+                    mut_out = true
+                }
+            } else if from_ep is .Cluster(ic) {
+                let iid = mut_flows[cluster_flow[ic.to_u64()]].id.clone()
+                if flow_ancestor(mut_flows, parent_any, iid, fid) {
+                    mut_is_held = true
+                    mut_outer_cluster = fc.to_u64(); mut_inner_is_node = false
+                    mut_inner_idx = ic.to_u64(); mut_inner_id = iid; mut_outer_id = fid
+                    mut_out = true
+                }
+            }
+        }
+        if mut_is_held {
+            held.push(HeldView {
+                eve: idx, outer_cluster: mut_outer_cluster, inner_is_node: mut_inner_is_node,
+                inner_idx: mut_inner_idx, inner_id: mut_inner_id, outer_id: mut_outer_id,
+                out_edge: mut_out, dir: "TB",
+            })
+        }
+        eviews.push(EdgeView {
+            id: e.id.clone(), from_id: new_from, to_id: new_to, label, markdown: e.markdown,
+            style: st, arrow: e.arrow, dotted: e.dotted, minlen: e.minlen, curve,
+            from_ep, to_ep,
+        })
+        mut_edge_idx += 1
+    }
+
+    // Self-loop room.
+    let extra_w: Vec<f64> = Vec.filled(nviews.len(), 0.0)
+    let extra_h: Vec<f64> = Vec.filled(nviews.len(), 0.0)
+    let sideways_root = flow_direction_name(dir_name) == .Right || flow_direction_name(dir_name) == .Left
+    for i in 0..eviews.len() {
+        let ev = eviews[i]
+        if ev.from_ep is .Node(a) && ev.to_ep is .Node(b) && a == b {
+            let ni = a.to_u64()
+            if sideways_root {
+                extra_h[ni] += 2.0 * (LOOP + if ev.label.height > 0.0 { ev.label.height + 8.0 } else { 0.0 })
+            } else {
+                extra_w[ni] += 2.0 * (LOOP + if ev.label.width > 0.0 { ev.label.width + 12.0 } else { 0.0 })
+            }
+        }
+    }
+
+    // Graph nodes: visible nodes in order.
+    let gnode: Vec<graph.Node> = []
+    for i in 0..nviews.len() {
+        let id = nviews[i].id.clone()
+        let mut_p: Option<u32> = .None
+        if node_at.lookup(id.clone()) is .Some(ni) {
+            // Find its NodeState? parent flow was stored in nstates order; we lost it, so use parent_any.
+        }
+        if parent_any.lookup(id.clone()) is .Some(pid) {
+            if cluster_at.lookup(pid.clone()) is .Some(ci) { mut_p = .Some(ci.to_u32()) }
+        }
+        gnode.push(graph.Node {
+            width: std.f64.max(nviews[i].w + extra_w[i], 1.0),
+            height: std.f64.max(nviews[i].h + extra_h[i], 1.0),
+            parent: mut_p,
+        })
+    }
+    let gcluster: Vec<graph.Cluster> = []
+    for ci in 0..cluster_flow.len() {
+        let fi = cluster_flow[ci]
+        let fv = fviews_all[fi]
+        let title_h = if fv.label.height > 0.0 { fv.label.height + 16.0 } else { GROUP_PAD }
+        let mut_parent: Option<u32> = .None
+        if mut_flows[fi].parent_flow is .Some(pi) {
+            if cluster_at.lookup(mut_flows[pi].id.clone()) is .Some(pci) { mut_parent = .Some(pci.to_u32()) }
+        }
+        let gdir: Option<graph.Direction> = if cluster_dirs[ci] is .Some(d) { .Some(dir_of_dir(d)) } else { .None }
+        gcluster.push(graph.Cluster {
+            title_width: fv.label.width,
+            title_height: title_h,
+            padding: GROUP_PAD,
+            parent: mut_parent,
+            direction: gdir,
+        })
+    }
+
+    // Graph edges (non-held).
+    let gedge: Vec<graph.Edge> = []
+    for i in 0..eviews.len() {
+        let ev = eviews[i]
+        let mut_is_held = false
+        for h in held { if h.eve == i { mut_is_held = true } }
+        if mut_is_held { continue }
+        let lw = if ev.label.width > 0.0 || ev.label.height > 0.0 { ev.label.width + 12.0 } else { 0.0 }
+        let lh = if lw > 0.0 { ev.label.height + 4.0 } else { 0.0 }
+        let span: u32 = if ev.minlen < 1 { 1 } else if ev.minlen > 10 { 10 } else { ev.minlen }
+        gedge.push(graph.Edge {
+            from: ev.from_ep, to: ev.to_ep, min_rank_span: span,
+            label_width: lw, label_height: lh,
+        })
+    }
+    let opt = graph.Options {
+        direction: flow_direction_name(dir_name),
+        rank_gap: rank_sep,
+        neighbor_gap: node_sep,
+        max_nodes: options.max_nodes,
+        max_clusters: options.max_nodes,
+        max_cluster_depth: 101,
+        max_edges: options.max_edges,
+    }
+    let lay = flowchart.try_layout(gnode, gcluster, gedge, opt)?
+
+    // Title and canvas.
+    let title_font = scene.Font { size: base, bold: true }
+    let title_label = if model.title is .Some(t) && !t.is_empty() {
+        label_text(t.clone(), false, title_font, 4000.0, m)
+    } else { scene.Label {} }
+    let title_h = if title_label.height > 0.0 { title_label.height + 12.0 } else { 0.0 }
+    let inner_w = std.f64.max(lay.width, title_label.width)
+    let width = std.f64.ceil(std.f64.max(inner_w + 2.0 * pad, 2.0 * pad + 1.0))
+    let height = std.f64.ceil(std.f64.max(lay.height + title_h + 2.0 * pad, 2.0 * pad + 1.0))
+    let ox = pad + (inner_w - lay.width) / 2.0
+    let oy = pad + title_h
+    let name: Option<str> = if model.acc_title is .Some(t) { .Some(scene.decode_entities(t)) }
+        else if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+
+    // Fill held direction and label info later is fine.
+    let mut_held = held
+    for hi in 0..mut_held.len() {
+        let h = mut_held[hi]
+        let fid = if h.outer_id.is_empty() { "" } else { h.outer_id.clone() }
+        let fi = flow_at_in.get(fid.clone()) ?? 0
+        let mut_d = mut_flows[fi].dir.clone() ?? ""
+        if mut_d.is_empty() {
+            let mut_par = mut_flows[fi].parent_flow
+            let guard: u64 = 0
+            let mut_g = guard
+            while mut_par is .Some(pi) && mut_g < 1000 {
+                if mut_flows[pi].dir is .Some(dn) { mut_d = dn.clone(); break }
+                mut_par = mut_flows[pi].parent_flow
+                mut_g += 1
+            }
+            if mut_d.is_empty() { mut_d = dir_name.clone() }
+        }
+        mut_held[hi].dir = mut_d
+    }
+    let _ = mut_edge_idx
+    Built {
+        width, height, title: title_label, title_name: name, descr, pad,
+        nviews, node_at, fviews: fviews_all, cluster_flow, cluster_at, flow_at: flow_at_in,
+        parent_any, flows: mut_flows, eviews, held: mut_held, lay, ox, oy,
+    }
+}
+
+priv fn dir_of_dir(d: flowchart.Dir) -> graph.Direction {
+    match d { .Tb => .Down, .Bt => .Up, .Lr => .Right, .Rl => .Left }
+}
+
+priv fn paint_fill(st: flowchart.Style, slot: u32) -> scene.Paint {
+    if st.fill is .Some(c) { return flowchart.style_paint_color(c) }
+    .Tint(slot)
+}
+
+priv fn paint_stroke(st: flowchart.Style, slot: u32) -> scene.Paint {
+    if st.stroke is .Some(c) { return flowchart.style_paint_color(c) }
+    .Series(slot)
+}
+
+priv fn draw_collapsed(mut s: scene.Scene, v: NodeView, rect: scene.Rect) {
+    let st = v.style
+    let fill = paint_fill(st, 7)
+    let stroke = paint_stroke(st, 7)
+    let width = st.stroke_width ?? 1.0
+    let dash: scene.Dash = st.dash ?? .Solid
+    s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill, stroke, width, dash })
+    let cx = rect.x + rect.w / 2.0
+    let cy = rect.y + rect.h / 2.0
+    let line_y = cy + rect.h / 2.0 - (DOTS + 2.0)
+    let dots_y = line_y + (DOTS + 2.0) / 2.0
+    let segs: Vec<scene.Seg> = [
+        .Move { x: rect.x + 10.0, y: line_y }, .Line { x: rect.x + rect.w - 10.0, y: line_y },
+    ]
+    s.shape(scene.Shape { geom: .Path { segs }, fill: .None, stroke, width: 1.0, dash: .Dashed })
+    for dx in [-9.0f64, 0.0f64, 9.0f64] {
+        s.shape(scene.Shape {
+            geom: .Ellipse { cx: cx + dx, cy: dots_y, rx: 1.75, ry: 1.75 },
+            fill: stroke, stroke: .None,
+        })
+    }
+    if v.label.lines.len() > 0 {
+        let ink = flowchart.style_ink(st, st.fill is .Some(_))
+        scene.put(mut s, scene.copy_label(v.label), cx, cy + v.dy, .Middle, ink)
+    }
+}
+
+priv fn draw_node_view(mut s: scene.Scene, v: NodeView, rect: scene.Rect) {
+    let st = v.style
+    let id = v.id.clone()
+    let mut_href: Option<str> = v.link.clone()
+    if mut_href is .None { mut_href = v.internal_link.clone() }
+    let href = mut_href
+    s.open(scene.Group { role: .Node, class: "node", id: id, bounds: .Some(rect), href })
+    if v.kind == .Collapsed {
+        draw_collapsed(mut s, v, rect)
+    } else {
+        let fill = paint_fill(st, v.slot)
+        let stroke = paint_stroke(st, v.slot)
+        let width = st.stroke_width ?? 1.0
+        let dash: scene.Dash = st.dash ?? .Solid
+        let shape = map_shape(v.shape)
+        flowchart.draw_shape(mut s, shape, rect, fill, stroke, width, dash)
+        if v.label.lines.len() > 0 {
+            let ink = flowchart.style_ink(st, st.fill is .Some(_))
+            let cx = rect.x + rect.w / 2.0
+            let cy = rect.y + rect.h / 2.0 + v.dy
+            scene.put(mut s, scene.copy_label(v.label), cx, cy, .Middle, ink)
+        }
+    }
+    s.close()
+}
+
+priv fn add_arrow_marker(mut s: scene.Scene, arrow: u32, tip: flowchart.P, out_dir: flowchart.P, paint: scene.Paint, width: f64) {
+    if arrow == 1 { flowchart.add_marker(mut s, .Arrow, tip, out_dir, paint, .Background, width) }
+    else if arrow == 2 { flowchart.add_marker(mut s, .Cross, tip, out_dir, paint, .Background, width) }
+}
+
+priv fn draw_held(mut s: scene.Scene, b: Built, nrects: Vec<scene.Rect>, crects: Vec<scene.Rect>, hidden_other: Vec<scene.Rect>) {
+    for h in b.held {
+        let ev = b.eviews[h.eve]
+        let inner_rect = if h.inner_is_node { nrects[h.inner_idx] } else { crects[h.inner_idx] }
+        let outer_rect = crects[h.outer_cluster]
+        let flow_end: u64 = match std.text.ascii_lower_str(h.dir.trim()) {
+            "lr" => FLOW_END_LR, "rl" => FLOW_END_RL, "bt" => FLOW_END_BT, _ => FLOW_END_TB,
+        }
+        let first: u64 = if h.out_edge { flow_end } else { (flow_end + 2) % 4 }
+        let mut_route: Vec<flowchart.P> = []
+        let mut_side = first
+        let candidates = [first, (first + 1) % 4, (first + 3) % 4, (first + 2) % 4]
+        let mut_found = for side in candidates {
+            let upright = side == 0 || side == 2
+            let sign = if side == 0 || side == 3 { -1.0 } else { 1.0 }
+            let nx = if upright { inner_rect.x + inner_rect.w / 2.0 } else { inner_rect.x + inner_rect.w / 2.0 + sign * inner_rect.w / 2.0 }
+            let ny = if upright { inner_rect.y + inner_rect.h / 2.0 + sign * inner_rect.h / 2.0 } else { inner_rect.y + inner_rect.h / 2.0 }
+            let bx = if upright { nx } else { outer_rect.x + outer_rect.w / 2.0 + sign * outer_rect.w / 2.0 }
+            let by = if upright { outer_rect.y + outer_rect.h / 2.0 + sign * outer_rect.h / 2.0 } else { ny }
+            let a = flowchart.P { x: nx, y: ny }
+            let c = flowchart.P { x: bx, y: by }
+            let mut_blocked = for o in hidden_other {
+                if o.x == inner_rect.x && o.y == inner_rect.y && o.w == inner_rect.w && o.h == inner_rect.h { continue }
+                if o.x == outer_rect.x && o.y == outer_rect.y && o.w == outer_rect.w && o.h == outer_rect.h { continue }
+                let x0 = std.f64.min(a.x, c.x); let x1 = std.f64.max(a.x, c.x)
+                let y0 = std.f64.min(a.y, c.y); let y1 = std.f64.max(a.y, c.y)
+                if o.x + o.w > x0 - 1.0 && o.x < x1 + 1.0 && o.y + o.h > y0 - 1.0 && o.y < y1 + 1.0 { break true }
+            } else { false }
+            if !mut_blocked || side == (first + 2) % 4 {
+                if h.out_edge { mut_route.push(a); mut_route.push(c) } else { mut_route.push(c); mut_route.push(a) }
+                mut_side = side
+                break true
+            }
+        } else { false }
+        let _ = mut_side
+        if !mut_found { continue }
+        let from_pt = mut_route[0]
+        let to_pt = mut_route[1]
+        let rr = flowchart.make_route(mut_route, .Linear, .None, .None, nrects, .Tight)
+        if !rr.has_line { continue }
+        let paint: scene.Paint = if ev.style.stroke is .Some(c) { flowchart.style_paint_color(c) } else { .Line }
+        let sw = ev.style.stroke_width ?? 1.0
+        let dash: scene.Dash = if ev.dotted { .Dotted } else if ev.style.dash is .Some(d) { d } else { .Solid }
+        s.open(scene.Group { role: .Edge, class: "edge", id: ev.id.clone(), from: ev.from_id.clone(), to: ev.to_id.clone() })
+        s.shape(scene.Shape { geom: .Path { segs: rr.segs }, fill: .None, stroke: paint, width: sw, dash })
+        add_arrow_marker(mut s, ev.arrow, to_pt, flowchart.norm_vec(to_pt.x - from_pt.x, to_pt.y - from_pt.y), paint, sw)
+        s.close()
+        // Held edge label, centred on the line.
+        if ev.label.lines.len() > 0 {
+            let cx = (from_pt.x + to_pt.x) / 2.0
+            let cy = (from_pt.y + to_pt.y) / 2.0
+            let w = ev.label.width + 12.0
+            let hgt = ev.label.height + 4.0
+            let half_w = w / 2.0
+            let half_h = hgt / 2.0
+            let max_x = std.f64.max(b.width - b.pad - half_w, half_w)
+            let max_y = std.f64.max(b.height - b.pad - half_h, half_h)
+            let px = std.f64.min(std.f64.max(cx, half_w), max_x)
+            let py = std.f64.min(std.f64.max(cy, half_h), max_y)
+            let r = scene.Rect { x: px - half_w, y: py - half_h, w, h: hgt }
+            s.open(scene.Group { role: .Label, class: "edge-label", bounds: .Some(r) })
+            s.shape(scene.Shape { geom: .Box { rect: r, radius: 3.0 }, fill: .Background, stroke: .None })
+            let ink: scene.Paint = if ev.style.color is .Some(c) { flowchart.style_paint_color(c) } else { .Ink }
+            scene.put(mut s, scene.copy_label(ev.label), px, py, .Middle, ink)
+            s.close()
+        }
+    }
+}
+
+priv fn draw_scene(b: Built, model: Model, options: scene.Options) -> scene.Scene {
+    let s = scene.Scene {
+        kind: "agentflow", width: b.width, height: b.height,
+        title: b.title_name.clone(), descr: b.descr.clone(),
+    }
+    if b.title.height > 0.0 {
+        scene.put(mut s, scene.copy_label(b.title), b.width / 2.0, b.pad + b.title.height / 2.0, .Middle, .Ink)
+    }
+    let ox = b.ox
+    let oy = b.oy
+
+    // Actual node rects and outlines.
+    let nrects: Vec<scene.Rect> = []
+    let npolys: Vec<Vec<flowchart.P>> = []
+    let oversized: Vec<bool> = []
+    for i in 0..b.nviews.len() {
+        let lr = b.lay.nodes[i]
+        let v = b.nviews[i]
+        let r = scene.Rect {
+            x: lr.x + lr.w / 2.0 - v.w / 2.0 + ox,
+            y: lr.y + lr.h / 2.0 - v.h / 2.0 + oy,
+            w: v.w, h: v.h,
+        }
+        nrects.push(r)
+        oversized.push(lr.w > v.w + 0.5 || lr.h > v.h + 0.5)
+        if v.kind == .Collapsed {
+            npolys.push(rect_poly(r))
+        } else {
+            npolys.push(flowchart.shape_outline(map_shape(v.shape), r))
+        }
+    }
+    let crects: Vec<scene.Rect> = []
+    for i in 0..b.lay.clusters.len() {
+        crects.push(shift_rect_g(b.lay.clusters[i], ox, oy))
+    }
+
+    // Clusters (flow groups) first.
+    let hidden: Vec<bool> = Vec.filled(b.eviews.len(), false)
+    let mut_ci: Map<str, u64> = Map.new()
+    // Build flow label view lookup by id.
+    for i in 0..b.lay.clusters.len() {
+        // Cluster i corresponds to b.cluster_at entries in order: rebuild by scanning fviews.
+        let r = crects[i]
+        if r.w <= 0.0 || r.h <= 0.0 { continue }
+    }
+    for i in 0..b.lay.clusters.len() {
+        let r = crects[i]
+        if r.w <= 0.0 || r.h <= 0.0 { continue }
+        if i >= b.cluster_flow.len() { continue }
+        let fi = b.cluster_flow[i]
+        let fid = b.fviews[fi].id.clone()
+        let fv = b.fviews[fi]
+        let st = fv.style
+        let fill = paint_fill(st, 7)
+        let stroke = paint_stroke(st, 7)
+        let width = st.stroke_width ?? 1.0
+        let dash: scene.Dash = st.dash ?? .Solid
+        let flabel = scene.copy_label(fv.label)
+        s.open(scene.Group { role: .Cluster, class: "cluster flow", id: fid, bounds: .Some(r) })
+        s.shape(scene.Shape { geom: .Box { rect: r, radius: 4.0 }, fill, stroke, width, dash })
+        if flabel.lines.len() > 0 {
+            let strip = scene.Rect { x: r.x + 12.0, y: r.y + 8.0, w: std.f64.max(r.w - 24.0, 1.0), h: flabel.height }
+            let tx = flowchart.title_place(strip, flabel.width, hidden, b.lay, ox, oy)
+            let ink: scene.Paint = if st.color is .Some(c) { flowchart.style_paint_color(c) } else { .Muted }
+            scene.put(mut s, flabel, tx, r.y + 8.0 + flabel.height / 2.0, .Start, ink)
+        }
+        s.close()
+    }
+
+    // Regular edges: iterate graph edges in order, skipping held.
+    let mut_gi: u64 = 0
+    for i in 0..b.eviews.len() {
+        let ev = b.eviews[i]
+        let mut_held = false
+        for h in b.held { if h.eve == i { mut_held = true } }
+        if mut_held { continue }
+        if mut_gi >= b.lay.edges.len() { break }
+        let raw = b.lay.edges[mut_gi].points
+        mut_gi += 1
+        if raw.len() < 2 { continue }
+        let route_pts: Vec<flowchart.P> = []
+        for p in raw { route_pts.push(shift_point(p, ox, oy)) }
+        // Clip node endpoints to the drawn outline.
+        if ev.from_ep is .Node(ni) {
+            let idx = ni.to_u64()
+            if idx < nrects.len() {
+                if oversized[idx] {
+                    let c = flowchart.P { x: nrects[idx].x + nrects[idx].w / 2.0, y: nrects[idx].y + nrects[idx].h / 2.0 }
+                    route_pts[0] = flowchart.clip_edge_end(npolys[idx], nrects[idx], route_pts[1], c)
+                } else {
+                    route_pts[0] = flowchart.clip_edge_end(npolys[idx], nrects[idx], route_pts[1], route_pts[0])
+                }
+            }
+        }
+        let last = route_pts.len() - 1
+        if ev.to_ep is .Node(ni) {
+            let idx = ni.to_u64()
+            if idx < nrects.len() {
+                if oversized[idx] {
+                    let c = flowchart.P { x: nrects[idx].x + nrects[idx].w / 2.0, y: nrects[idx].y + nrects[idx].h / 2.0 }
+                    route_pts[last] = flowchart.clip_edge_end(npolys[idx], nrects[idx], route_pts[last - 1], c)
+                } else {
+                    route_pts[last] = flowchart.clip_edge_end(npolys[idx], nrects[idx], route_pts[last - 1], route_pts[last])
+                }
+            }
+        }
+        let marker: flowchart.Marker = if ev.arrow == 1 { .Arrow } else if ev.arrow == 2 { .Cross } else { .None }
+        let kind: flowchart.RouteKind = if ev.from_id == ev.to_id { .Loop }
+            else if b.lay.edges[mut_gi - 1].curved { .Flowing } else { .Tight }
+        let rr = flowchart.make_route(route_pts, ev.curve, .None, marker, nrects, kind)
+        if !rr.has_line { continue }
+        let paint: scene.Paint = if ev.style.stroke is .Some(c) { flowchart.style_paint_color(c) } else { .Line }
+        let sw = ev.style.stroke_width ?? 1.0
+        let dash: scene.Dash = if ev.dotted { .Dotted } else if ev.style.dash is .Some(d) { d } else { .Solid }
+        s.open(scene.Group { role: .Edge, class: "edge", id: ev.id.clone(), from: ev.from_id.clone(), to: ev.to_id.clone() })
+        s.shape(scene.Shape { geom: .Path { segs: rr.segs }, fill: .None, stroke: paint, width: sw, dash })
+        if marker != .None { flowchart.add_marker(mut s, marker, rr.end_tip, rr.end_out, paint, .Background, sw) }
+        s.close()
+    }
+
+    // Held edges.
+    let mut_others: Vec<scene.Rect> = []
+    for nr in nrects { mut_others.push(nr) }
+    for cr in crects { mut_others.push(cr) }
+    draw_held(mut s, b, nrects, crects, mut_others)
+
+    // Edge labels for regular edges.
+    let mut_gi2: u64 = 0
+    for i in 0..b.eviews.len() {
+        let ev = b.eviews[i]
+        let mut_held = false
+        for h in b.held { if h.eve == i { mut_held = true } }
+        if mut_held { continue }
+        if mut_gi2 >= b.lay.edges.len() { break }
+        let lr = b.lay.edges[mut_gi2].label
+        mut_gi2 += 1
+        if ev.label.lines.len() == 0 || lr.w <= 0.0 || lr.h <= 0.0 { continue }
+        let r = shift_rect_g(lr, ox, oy)
+        s.open(scene.Group { role: .Label, class: "edge-label", bounds: .Some(r) })
+        s.shape(scene.Shape { geom: .Box { rect: r, radius: 3.0 }, fill: .Background, stroke: .None })
+        let ink: scene.Paint = if ev.style.color is .Some(c) { flowchart.style_paint_color(c) } else { .Ink }
+        scene.put(mut s, scene.copy_label(ev.label), r.x + r.w / 2.0, r.y + r.h / 2.0, .Middle, ink)
+        s.close()
+    }
+
+    // Nodes last, so labels stay above lines.
+    for i in 0..b.nviews.len() {
+        draw_node_view(mut s, b.nviews[i], nrects[i])
+    }
+    let _ = options
+    let _ = mut_ci
+    s
+}
+
+pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let natural_b = build_state(model, src, options, model.direction.clone(), m)?
+    let natural = draw_scene(natural_b, model, options)
+    let avail = options.max_width ?? return natural
+    if !std.f64.is_finite(avail) || avail <= 0.0 || natural.width <= avail { return natural }
+    if avail >= 640.0 { return natural }
+    let low = std.text.ascii_lower_str(model.direction)
+    if low != "lr" && low != "rl" { return natural }
+    let turned_b = build_state(model, src, options, "TB", m)?
+    let turned = draw_scene(turned_b, model, options)
+    if turned.width < natural.width { turned } else { natural }
+}

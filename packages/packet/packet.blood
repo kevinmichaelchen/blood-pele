@@ -1,0 +1,362 @@
+/// Packet bit-field diagrams.
+namespace packet
+
+pub struct Block {
+    pub start: u64
+    pub end: u64
+    pub label: str
+    pub at: u64
+}
+
+pub struct Model {
+    pub title: Option<str> = .None
+    pub acc_title: Option<str> = .None
+    pub acc_descr: Option<str> = .None
+    pub bits_per_row: u64 = 32
+    pub blocks: Vec<Block> = []
+}
+
+priv const MAX_BITS: u64 = 1_000_000
+priv const MAX_ROWS: u64 = 10_000
+
+priv fn after(line: str, word: str) -> Option<str> {
+    if !line.starts_with(word) { return .None }
+    let rest = line[word.len()..line.len()].clone()
+    if rest.is_empty() || rest.starts_with(" ") || rest.starts_with("\t") { .Some(rest.trim().clone()) } else { .None }
+}
+
+priv fn labelled(line: str, word: str) -> Option<str> {
+    if !line.starts_with(word) { return .None }
+    let rest = line[word.len()..line.len()].trim().clone()
+    if rest.starts_with(":") { .Some(rest[1..rest.len()].trim().clone()) } else { .None }
+}
+
+priv fn unquote(raw: str) -> str {
+    let t = raw.trim().clone()
+    if t.len() >= 2 {
+        let a = t.byte(0)
+        let b = t.byte(t.len() - 1)
+        if (a == 34 && b == 34) || (a == 39 && b == 39) { return t[1..t.len() - 1].clone() }
+    }
+    t
+}
+
+priv fn quoted_at(raw: str, at: u64) -> Option<(str, u64)> {
+    if at >= raw.len() || raw.byte(at) != 34 { return .None }
+    let out = ""
+    let i = at + 1
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 92 && i + 1 < raw.len() {
+            let c = raw.byte(i + 1)
+            let d = std.text.decode_char(raw, i + 1)
+            if c == 110 { out.push("\n") } else { std.text.push_char(mut out, d.c) }
+            i = i + 1 + d.len
+            continue
+        }
+        if b == 34 { return .Some((out, i + 1)) }
+        let d = std.text.decode_char(raw, i)
+        std.text.push_char(mut out, d.c)
+        i += d.len
+    }
+    .None
+}
+
+priv fn parse_u64_at(raw: str, line: u64, what: str) -> u64 fails { scene.Error } {
+    let text = raw.trim().clone()
+    if text.is_empty() || !(text.byte(0) >= 48 && text.byte(0) <= 57) {
+        fail .Syntax { line, message: "$what must be a whole number." }
+    }
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow => fail .Syntax { line, message: "$what is not a whole number." }
+    }
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let head = src.lines[0]
+    if head.text != "packet" && head.text != "packet-beta" && head.text != "packet-beta:" && head.text != "packet:" {
+        fail .Syntax { line: head.at, message: "Expected packet or packet-beta on the first line." }
+    }
+    let m = Model { title: src.title.clone() }
+    if src.number("packet.bitsPerRow") is .Some(v) && std.f64.is_finite(v) && v >= 1.0 {
+        let n = std.f64.floor(v)
+        m.bits_per_row = if n > 4096.0 { 4096 } else { n.to_u64() }
+    }
+    let i: u64 = 1
+    let last: i64 = -1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        let line_no = line.at
+        i += 1
+        if after(line.text, "title") is .Some(t) { m.title = .Some(unquote(t)); continue }
+        let low = std.text.ascii_lower_str(line.text)
+        if low.starts_with("acctitle") || low.starts_with("accdescr") {
+            if low.starts_with("accdescr") && line.text.trim_end().ends_with("{") {
+                let parts: Vec<str> = []
+                while i < src.lines.len() && src.lines[i].text != "}" {
+                    parts.push(src.lines[i].text.clone())
+                    i += 1
+                }
+                if i == src.lines.len() { fail .Syntax { line: line_no, message: "accDescr has no closing brace." } }
+                i += 1
+                m.acc_descr = .Some(std.text.join(parts, "\n"))
+                continue
+            }
+            if labelled(line.text, "accTitle") is .Some(t) { m.acc_title = .Some(unquote(t)); continue }
+            if labelled(line.text, "accDescr") is .Some(t) { m.acc_descr = .Some(unquote(t)); continue }
+            if labelled(line.text, "accdescr") is .Some(t) { m.acc_descr = .Some(unquote(t)); continue }
+            fail .Syntax { line: line_no, message: "Expected a colon after accTitle or accDescr." }
+        }
+        let colon = line.text.find(":") catch { NotFound => fail .Syntax { line: line_no, message: "Expected a field such as 0-15: \"Source Port\"." } }
+        let spec = line.text[0..colon].trim().clone()
+        let rest = line.text[colon + 1..line.text.len()].trim().clone()
+        let .Some((raw_label, end_at)) = quoted_at(rest, 0) else {
+            fail .Syntax { line: line_no, message: "A packet field label must be in double quotes." }
+        }
+        if !rest[end_at..rest.len()].trim().is_empty() {
+            fail .Syntax { line: line_no, message: "Unexpected text after the field label." }
+        }
+        let label = scene.decode_entities(raw_label)
+        let start: u64 = 0
+        let end: u64 = 0
+        if spec.starts_with("+") {
+            let bits = parse_u64_at(spec[1..spec.len()], line_no, "The field width")?
+            if bits == 0 { fail .Syntax { line: line_no, message: "Cannot have a zero bit field." } }
+            if last < 0 { start = 0 } else { start = (last + 1).to_u64() }
+            if bits - 1 > std.u64.MAX - start { fail .Limit { what: "packet bits", max: MAX_BITS } }
+            end = start + bits - 1
+            if end >= MAX_BITS { fail .Limit { what: "packet bits", max: MAX_BITS } }
+        } else {
+            let dash = spec.find("-") catch { NotFound => std.u64.MAX }
+            if dash == std.u64.MAX {
+                if spec.is_empty() { fail .Syntax { line: line_no, message: "Expected a bit number." } }
+                start = parse_u64_at(spec, line_no, "The bit number")?
+                end = start
+            } else {
+                start = parse_u64_at(spec[0..dash], line_no, "The first bit")?
+                end = parse_u64_at(spec[dash + 1..spec.len()], line_no, "The last bit")?
+                if end < start { fail .Syntax { line: line_no, message: "Packet block $start - $end is invalid. End must be greater than start." } }
+            }
+            if start >= MAX_BITS || end >= MAX_BITS { fail .Limit { what: "packet bits", max: MAX_BITS } }
+        }
+        let expected: u64 = if last < 0 { 0 } else { (last + 1).to_u64() }
+        if start != expected {
+            fail .Syntax { line: line_no, message: "Packet block $start - $end is not contiguous. It should start from $expected." }
+        }
+        last = end.to_i64()
+        m.blocks.push(Block { start, end, label, at: line_no })
+        if m.blocks.len() > options.max_nodes { fail .Limit { what: "packet fields", max: options.max_nodes } }
+    }
+    m
+}
+
+priv fn clamp_f(src: scene.Source, key: str, fallback: f64, lo: f64, hi: f64) -> f64 {
+    if src.number(key) is .Some(v) { return std.f64.clamp(v, lo, hi) }
+    fallback
+}
+
+priv fn plain_font(size: f64) -> scene.Font { scene.Font { size } }
+priv fn bold_font(size: f64) -> scene.Font { scene.Font { size, bold: true } }
+
+/// Shrinks then wraps or cuts a label so it is never wider than `max_w` or taller than `max_h`.
+priv fn fit<M: scene.Measure>(raw: str, base: f64, max_w: f64, max_h: f64, m: M) -> scene.Label {
+    let text = raw.trim().clone()
+    if text.is_empty() || max_w <= 0.0 || max_h <= 0.0 { return scene.Label {} }
+    let bottom = std.f64.max(4.0, base * 0.45)
+    let sizes = [base, base * 0.875, base * 0.75, base * 0.625, base * 0.5]
+    for s in sizes {
+        let size = std.f64.max(bottom, std.f64.round(s))
+        let l = scene.layout(text, plain_font(size), .None, false, m)
+        if l.width <= max_w && l.height <= max_h { return l }
+    }
+    let min_size = bottom
+    let l = scene.layout(text, plain_font(min_size), .Some(max_w), false, m)
+    while l.lines.len() > 1 && l.height > max_h {
+        let _ = l.lines.pop() catch { NotFound => break }
+        l.height = l.line_height * l.lines.len().to_f64()
+        let w = 0.0
+        for line in l.lines { w = std.f64.max(w, line.width) }
+        l.width = w
+    }
+    if l.width > max_w { l = scene.shorten(l, max_w, m) }
+    if l.height > max_h && l.lines.len() > 1 {
+        let _ = l.lines.pop() catch { NotFound => scene.LabelLine { runs: [], text: "", width: 0.0 } }
+        l.height = l.line_height * l.lines.len().to_f64()
+        l = scene.shorten(l, max_w, m)
+    }
+    l
+}
+
+struct Piece {
+    start: u64,
+    end: u64,
+    label: str,
+    x: f64,
+    w: f64,
+    fitted: scene.Label,
+}
+
+struct Row {
+    pieces: Vec<Piece>,
+    height: f64,
+    top: f64,
+}
+
+priv fn build_rows<M: scene.Measure>(blocks: Vec<Block>, bp: u64, bit_width: f64, gap: f64, padding_x: f64, label_size: f64, row_height: f64, down: bool, m: M) -> Vec<Row> fails { scene.Error } {
+    let rows: Vec<Row> = []
+    for b in blocks {
+        let s = b.start
+        while s <= b.end {
+            let row_idx = s / bp
+            let row_end = (row_idx + 1) * bp - 1
+            let e = if b.end < row_end { b.end } else { row_end }
+            let need = row_idx + 1
+            while rows.len() < need {
+                if rows.len() >= MAX_ROWS { fail .Limit { what: "packet rows", max: MAX_ROWS } }
+                rows.push(Row { pieces: [], height: row_height, top: 0.0 })
+            }
+            rows[row_idx].pieces.push(Piece { start: s, end: e, label: b.label.clone(), x: 0.0, w: 0.0, fitted: scene.Label {} })
+            s = e + 1
+        }
+    }
+    let top = 0.0
+    for ri in 0..rows.len() {
+        let h = row_height
+        let np = rows[ri].pieces.len()
+        for pi in 0..np {
+            let p_start = rows[ri].pieces[pi].start
+            let p_end = rows[ri].pieces[pi].end
+            let p_label = rows[ri].pieces[pi].label.clone()
+            let count = p_end - p_start + 1
+            let w = count.to_f64() * bit_width - gap
+            let max_w = std.f64.max(1.0, w - 6.0)
+            let max_h = if down { 400.0 } else { std.f64.max(4.0, row_height - 4.0) }
+            let fitted = fit(p_label, label_size, max_w, max_h, m)
+            rows[ri].pieces[pi].w = w
+            rows[ri].pieces[pi].fitted = fitted
+            h = std.f64.max(h, rows[ri].pieces[pi].fitted.height + 10.0)
+        }
+        rows[ri].height = h
+        rows[ri].top = top
+        top += h
+    }
+    rows
+}
+
+pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene fails { scene.Error } {
+    let base = options.font_size
+    let label_size = std.f64.round(base * 0.875)
+    let bit_size = std.f64.round(base * 0.625)
+    let pad = options.padding
+    let row_height = clamp_f(src, "packet.rowHeight", 32.0, 1.0, 400.0)
+    let config_bit_width = clamp_f(src, "packet.bitWidth", 32.0, 1.0, 400.0)
+    let padding_x = clamp_f(src, "packet.paddingX", 5.0, 0.0, 400.0)
+    let padding_y = clamp_f(src, "packet.paddingY", 5.0, 0.0, 400.0)
+    let show_bits = src.flag("packet.showBits") ?? true
+    let descending = (src.text("packet.bitOrder") ?? "ascending") == "descending"
+    let bp = model.bits_per_row
+    let bit_width = config_bit_width
+    let gap = std.f64.min(padding_x, std.f64.max(bit_width - 1.0, 0.0))
+    let avail_opt = options.max_width
+    let avail = if avail_opt is .Some(w) && std.f64.is_finite(w) && w > 0.0 { std.f64.max(w - 2.0 * pad, 1.0) } else { std.f64.INFINITY }
+    let down = false
+    if std.f64.is_finite(avail) {
+        let natural_w = bp.to_f64() * bit_width - gap
+        if natural_w > avail { down = true }
+        let guard: u64 = 0
+        while bp > 1 && bp.to_f64() * bit_width - std.f64.min(padding_x, std.f64.max(bit_width - 1.0, 0.0)) > avail && guard < 64 {
+            bp = std.f64.max(1.0, std.f64.floor(bp.to_f64() / 2.0)).to_u64()
+            guard += 1
+        }
+        gap = std.f64.min(padding_x, std.f64.max(bit_width - 1.0, 0.0))
+        if bp.to_f64() * bit_width - gap > avail {
+            bit_width = std.f64.max(1.0, std.f64.floor((avail + gap) / bp.to_f64()))
+            gap = std.f64.min(padding_x, std.f64.max(bit_width - 1.0, 0.0))
+        }
+    }
+    let rows = build_rows(model.blocks.clone(), bp, bit_width, gap, padding_x, label_size, row_height, down, m)?
+    let grid_w = if rows.len() > 0 { bp.to_f64() * bit_width - gap } else { 0.0 }
+    let numbers = if show_bits { bit_size + 4.0 } else { 0.0 }
+    let rows_h = 0.0
+    for r in rows { rows_h += numbers + r.height + padding_y }
+    if rows.len() > 0 { rows_h -= padding_y }
+    let top_acc = 0.0
+    for ri in 0..rows.len() {
+        rows[ri].top = top_acc
+        top_acc += numbers + rows[ri].height + padding_y
+    }
+
+    let title_room = if std.f64.is_finite(avail) { std.f64.max(avail, 1.0) } else { 4000.0 }
+    let title_raw = if model.title is .Some(t) { t.clone() } else { "" }
+    let title = scene.layout(title_raw.clone(), bold_font(base), if std.f64.is_finite(avail) { .Some(title_room) } else { .None }, false, m)
+    if title.width > title_room { title = scene.shorten(title, title_room, m) }
+    let content_w = std.f64.max(grid_w, title.width)
+    let width = std.f64.ceil(content_w + 2.0 * pad)
+    let title_gap = if title.height > 0.0 && rows.len() > 0 { 12.0 } else { 0.0 }
+    let height = std.f64.ceil(rows_h + title_gap + title.height + 2.0 * pad)
+
+    let name: Option<str> = if model.acc_title is .Some(t) { .Some(scene.decode_entities(t)) } else if model.title is .Some(t) { .Some(scene.decode_entities(t)) } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let s = scene.Scene { kind: "packet", width, height, title: name, descr }
+    let left = pad + std.f64.max(0.0, (content_w - grid_w) / 2.0)
+
+    s.open(scene.Group { class: "packet-fields" })
+    for ri in 0..rows.len() {
+        let row = rows[ri]
+        let y = pad + row.top + numbers
+        for p in row.pieces {
+            let count = p.end - p.start + 1
+            let first = p.start % bp
+            let slot = if descending { bp - first - count } else { first }
+            let x = left + slot.to_f64() * bit_width
+            let w = count.to_f64() * bit_width - gap
+            let rect = scene.Rect { x, y, w, h: row.height }
+            s.open(scene.Group { role: .Node, class: "packet-field", id: "${p.start}-${p.end}", bounds: .Some(rect) })
+            s.shape(scene.Shape { geom: .Box { rect, radius: 4.0 }, fill: .Surface, stroke: .Border })
+            if p.fitted.lines.len() > 0 {
+                scene.put(mut s, p.fitted, x + w / 2.0, y + row.height / 2.0, .Middle, .Ink)
+            }
+            s.close()
+        }
+    }
+    s.close()
+
+    if show_bits && rows.len() > 0 {
+        s.open(scene.Group { class: "packet-bits" })
+        let bit_font = plain_font(bit_size)
+        let bit_paint: scene.Paint = .Muted
+        for ri in 0..rows.len() {
+            let row = rows[ri]
+            let y = pad + row.top + numbers
+            for p in row.pieces {
+                let count = p.end - p.start + 1
+                let first = p.start % bp
+                let slot = if descending { bp - first - count } else { first }
+                let x = left + slot.to_f64() * bit_width
+                let w = count.to_f64() * bit_width - gap
+                let leading = if descending { p.end } else { p.start }
+                let trailing = if descending { p.start } else { p.end }
+                if count == 1 {
+                    let text = "$leading"
+                    let tw = m.width(text, bit_font)
+                    s.text(scene.Text { text: move text, x: x + w / 2.0, y: y - 5.0, width: tw, font: bit_font, anchor: .Middle, paint: bit_paint })
+                } else {
+                    let text = "$leading"
+                    let tw = m.width(text, bit_font)
+                    s.text(scene.Text { text: move text, x, y: y - 5.0, width: tw, font: bit_font, anchor: .Start, paint: bit_paint })
+                    let text2 = "$trailing"
+                    let tw2 = m.width(text2, bit_font)
+                    s.text(scene.Text { text: move text2, x: x + w, y: y - 5.0, width: tw2, font: bit_font, anchor: .End, paint: bit_paint })
+                }
+            }
+        }
+        s.close()
+    }
+
+    if title.height > 0.0 {
+        s.open(scene.Group { class: "title" })
+        scene.put(mut s, title, width / 2.0, height - pad - title.height / 2.0, .Middle, .Ink)
+        s.close()
+    }
+    s
+}

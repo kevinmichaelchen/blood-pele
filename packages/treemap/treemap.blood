@@ -1,0 +1,1066 @@
+/// Treemaps: nested sections and leaves sized by their values.
+namespace treemap
+
+pub struct Item {
+    pub name: str,
+    pub leaf: bool,
+    pub value: f64 = 0.0,
+    pub class_sel: str = "",
+    pub parent: i64 = -1,
+    pub children: Vec<u64> = [],
+    pub series: u64 = 0,
+}
+
+pub struct ClassDef {
+    pub name: str,
+    pub decls: Vec<(str, str)> = [],
+}
+
+pub struct Model {
+    pub title: Option<str> = .None,
+    pub acc_title: Option<str> = .None,
+    pub acc_descr: Option<str> = .None,
+    pub items: Vec<Item> = [],
+    pub roots: Vec<u64> = [],
+    pub classes: Vec<ClassDef> = [],
+}
+
+priv const HEADER: f64 = 28.0
+priv const SHORT_HEADER: f64 = 18.0
+priv const LINE: f64 = 1.25
+priv const SIDE: f64 = 6.0
+
+priv fn after_word(line: str, word: str) -> Option<str> {
+    if !line.starts_with(word) { return .None }
+    if line.len() == word.len() { return .Some("") }
+    let b = line.byte(word.len())
+    if b == 32 || b == 9 || b == 58 { .Some(line[word.len()..line.len()].trim().clone()) } else { .None }
+}
+
+priv fn unquote_name(raw: str, line: u64) -> str fails { scene.Error } {
+    if raw.len() < 2 { fail .Syntax { line, message: "Expected a quoted name." } }
+    let q = raw.byte(0)
+    if q != 34 && q != 39 { fail .Syntax { line, message: "Expected a quoted name." } }
+    let end = raw.find_from(if q == 34 { "\"" } else { "'" }, 1) catch {
+        NotFound => fail .Syntax { line, message: "The name has no closing quote." }
+    }
+    raw[1..end].clone()
+}
+
+priv fn split_style_decls(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let parts: Vec<str> = []
+    let n = raw.len()
+    let i: u64 = 0
+    let cur = ""
+    let depth: i64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == 92 && i + 1 < n {
+            cur.push("\\")
+            i += 1
+            let next = std.text.decode_char(raw, i)
+            std.text.push_char(mut cur, next.c)
+            i += next.len
+            continue
+        }
+        if b == 40 { depth += 1 }
+        else if b == 41 && depth > 0 { depth -= 1 }
+        if (b == 44 || b == 59) && depth == 0 {
+            parts.push(cur.clone())
+            cur = ""
+            i += 1
+            continue
+        }
+        let next = std.text.decode_char(raw, i)
+        std.text.push_char(mut cur, next.c)
+        i += next.len
+    }
+    parts.push(cur)
+    for part in parts {
+        let t = part.trim().clone().replace("\\,", ",")
+        if t.is_empty() { continue }
+        let colon = t.find(":") catch { NotFound => continue }
+        let key = std.text.ascii_lower_str(t[0..colon].trim())
+        let val = t[colon + 1..t.len()].trim().clone()
+        if !key.is_empty() && !val.is_empty() { out.push((key, val)) }
+    }
+    out
+}
+
+priv fn contains_ci(hay: str, needle: str) -> bool {
+    let low = std.text.ascii_lower_str(hay)
+    low.contains(needle)
+}
+
+priv fn parse_number_token(raw: str, line: u64) -> f64 fails { scene.Error } {
+    let t = raw.trim().clone()
+    if t.is_empty() { fail .Syntax { line, message: "Expected a leaf value." } }
+    let clean = t.replace(",", "").replace("_", "")
+    let v = std.num.parse_f64(clean) catch { std.Malformed { .. } => fail .Syntax { line, message: "\"$t\" is not a number." } }
+    if !std.f64.is_finite(v) { fail .Syntax { line, message: "\"$t\" is not a finite number." } }
+    v
+}
+
+priv fn read_acc_descr(lines: Vec<scene.Line>, start: u64, line_no: u64, first: str, mut m: Model) -> u64 fails { scene.Error } {
+    let text = first.trim().clone()
+    let at = text.find("{") catch {
+        NotFound => { m.acc_descr = .Some(text.clone()); return start }
+    }
+    let rest = text[at + 1..text.len()].clone()
+    let close_same = rest.find("}") catch { NotFound => std.u64.MAX }
+    if close_same != std.u64.MAX {
+        m.acc_descr = .Some(rest[0..close_same].trim().clone())
+        return start
+    }
+    let parts: Vec<str> = []
+    if !rest.trim().is_empty() { parts.push(rest.trim().clone()) }
+    let i = start
+    while i < lines.len() {
+        let t = lines[i].text.clone()
+        if t.ends_with("}") {
+            let body = t[0..t.len() - 1].trim().clone()
+            if !body.is_empty() { parts.push(body) }
+            i += 1
+            m.acc_descr = .Some(std.text.join(parts, "\n"))
+            return i
+        }
+        parts.push(t)
+        i += 1
+    }
+    fail .Syntax { line: line_no, message: "accDescr has no closing brace." }
+}
+
+pub fn parse(src: scene.Source, options: scene.Options = scene.Options {}) -> Model fails { scene.Error } {
+    let first = src.lines[0].text.clone()
+    let low_head = std.text.ascii_lower_str(first)
+    if !(low_head == "treemap" || low_head == "treemap-beta" || low_head.starts_with("treemap ") || low_head.starts_with("treemap-beta ")) {
+        fail .Syntax { line: src.lines[0].at, message: "Expected treemap or treemap-beta on the first line." }
+    }
+    let m = Model { title: src.title.clone() }
+    let stack: Vec<(u64, u64)> = []
+    let i: u64 = 1
+    while i < src.lines.len() {
+        let line = src.lines[i]
+        let line_no = line.at
+        let text = line.text.clone()
+        let level = line.indent
+        i += 1
+        if after_word(text, "title") is .Some(t) {
+            let v = if t.starts_with(":") { t[1..t.len()].trim().clone() } else { t }
+            m.title = .Some(v)
+            continue
+        }
+        if after_word(text, "accTitle") is .Some(t) {
+            if !t.starts_with(":") { fail .Syntax { line: line_no, message: "Expected a colon after accTitle." } }
+            m.acc_title = .Some(t[1..t.len()].trim().clone())
+            continue
+        }
+        if after_word(text, "accDescr") is .Some(t) {
+            i = read_acc_descr(src.lines, i, line_no, t, mut m)?
+            continue
+        }
+        if after_word(text, "classDef") is .Some(rest) {
+            let t = rest.trim().clone()
+            if t.is_empty() { fail .Syntax { line: line_no, message: "classDef needs a class name." } }
+            // The name runs to the first whitespace.
+            let cut = t.len()
+            let k: u64 = 0
+            while k < t.len() {
+                let b = t.byte(k)
+                if b == 32 || b == 9 { cut = k; break }
+                k += 1
+            }
+            let name = t[0..cut].clone()
+            let style_raw = t[cut..t.len()].trim().clone()
+            let decls = split_style_decls(style_raw)
+            let found = for c in 0..m.classes.len() {
+                if m.classes[c].name == name {
+                    for d in decls { m.classes[c].decls.push(d.clone()) }
+                    break true
+                }
+            } else { false }
+            if !found {
+                m.classes.push(ClassDef { name, decls })
+                if m.classes.len() > options.max_nodes { fail .Limit { what: "classes", max: options.max_nodes } }
+            }
+            continue
+        }
+        // A node row starts with a quoted name.
+        if text.is_empty() || (text.byte(0) != 34 && text.byte(0) != 39) {
+            fail .Syntax { line: line_no, message: "Expected a quoted section or leaf name." }
+        }
+        let q = text.byte(0)
+        let close = text.find_from(if q == 34 { "\"" } else { "'" }, 1) catch {
+            NotFound => fail .Syntax { line: line_no, message: "The name has no closing quote." }
+        }
+        let name = text[1..close].clone()
+        let rest = text[close + 1..text.len()].trim().clone()
+        let leaf = !rest.starts_with(":::") && !rest.is_empty() && (rest.byte(0) == 58 || rest.byte(0) == 44)
+        let item = Item { name, leaf, parent: -1, series: 0 }
+        if leaf {
+            let after = rest[1..rest.len()].trim().clone()
+            let end = after.len()
+            let k: u64 = 0
+            while k < after.len() {
+                let b = after.byte(k)
+                if b == 58 || b == 32 || b == 9 { end = k; break }
+                k += 1
+            }
+            let num_text = after[0..end].trim().clone()
+            let val = parse_number_token(num_text, line_no)?
+            if val < 0.0 { fail .Syntax { line: line_no, message: "A leaf value cannot be negative." } }
+            item.value = val
+            let tail = after[end..after.len()].trim().clone()
+            if tail.starts_with(":::") {
+                let cls = tail[3..tail.len()].trim().clone()
+                if cls.is_empty() { fail .Syntax { line: line_no, message: "Expected a class name after :::." } }
+                item.class_sel = cls
+            } else if !tail.is_empty() {
+                fail .Syntax { line: line_no, message: "Unexpected text after the leaf value." }
+            }
+        } else if rest.starts_with(":::") {
+            let cls = rest[3..rest.len()].trim().clone()
+            if cls.is_empty() { fail .Syntax { line: line_no, message: "Expected a class name after :::." } }
+            item.class_sel = cls
+        } else if !rest.is_empty() {
+            fail .Syntax { line: line_no, message: "Expected : value or :::class after the name." }
+        }
+        // Attach to the nearest enclosing section with a smaller indent.
+        while !stack.is_empty() && stack[stack.len() - 1].1 >= level { let _ = stack.pop() catch { NotFound => break } }
+        let idx = m.items.len()
+        if stack.is_empty() {
+            item.parent = -1
+            item.series = m.roots.len()
+            m.roots.push(idx)
+        } else {
+            let p = stack[stack.len() - 1].0
+            item.parent = p.to_i64()
+            item.series = m.items[p].series
+            m.items[p].children.push(idx)
+        }
+        m.items.push(item)
+        if m.items.len() > options.max_nodes { fail .Limit { what: "treemap nodes", max: options.max_nodes } }
+        if !leaf { stack.push((idx, level)) }
+    }
+    m
+}
+
+// ---- style handling ----
+
+priv struct Style {
+    fill: Option<u32> = .None,
+    fill_opacity: Option<f64> = .None,
+    stroke: Option<u32> = .None,
+    stroke_width: Option<f64> = .None,
+    color: Option<u32> = .None,
+    font_size: Option<f64> = .None,
+    bold: bool = false,
+    italic: bool = false,
+}
+
+priv fn hex_digit(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { b.to_i64() - 48 }
+    else if b >= 97 && b <= 102 { b.to_i64() - 87 }
+    else if b >= 65 && b <= 70 { b.to_i64() - 55 }
+    else { -1 }
+}
+
+priv fn named_color(name: str) -> Option<u32> {
+    match name {
+        "black" => .Some(0x000000ff),
+        "silver" => .Some(0xc0c0c0ff),
+        "gray" | "grey" => .Some(0x808080ff),
+        "white" => .Some(0xffffffff),
+        "maroon" => .Some(0x800000ff),
+        "red" => .Some(0xff0000ff),
+        "purple" => .Some(0x800080ff),
+        "fuchsia" | "magenta" => .Some(0xff00ffff),
+        "green" => .Some(0x008000ff),
+        "lime" => .Some(0x00ff00ff),
+        "olive" => .Some(0x808000ff),
+        "yellow" => .Some(0xffff00ff),
+        "navy" => .Some(0x000080ff),
+        "blue" => .Some(0x0000ffff),
+        "teal" => .Some(0x008080ff),
+        "aqua" | "cyan" => .Some(0x00ffffff),
+        "orange" => .Some(0xffa500ff),
+        "gold" => .Some(0xffd700ff),
+        "pink" => .Some(0xffc0cbff),
+        "brown" => .Some(0xa52a2aff),
+        "coral" => .Some(0xff7f50ff),
+        "tomato" => .Some(0xff6347ff),
+        "salmon" => .Some(0xfa8072ff),
+        "violet" => .Some(0xee82eeff),
+        "indigo" => .Some(0x4b0082ff),
+        "turquoise" => .Some(0x40e0d0ff),
+        "steelblue" => .Some(0x4682b4ff),
+        "skyblue" => .Some(0x87ceebff),
+        "lightgray" | "lightgrey" => .Some(0xd3d3d3ff),
+        "darkgray" | "darkgrey" => .Some(0xa9a9a9ff),
+        "rebeccapurple" => .Some(0x663399ff),
+        "transparent" => .Some(0x00000000),
+        _ => .None,
+    }
+}
+
+priv fn parse_color(raw: str) -> Option<u32> {
+    let t = raw.trim().clone()
+    let low = std.text.ascii_lower_str(t)
+    if low.starts_with("#") {
+        let n = t.len() - 1
+        if n != 3 && n != 4 && n != 6 && n != 8 { return .None }
+        let out: u64 = 0
+        let i: u64 = 1
+        while i < t.len() {
+            let d = hex_digit(t.byte(i))
+            if d < 0 { return .None }
+            out = out * 16 + d.to_u64()
+            i += 1
+        }
+        if n == 3 || n == 4 {
+            let r = (out >> (if n == 3 { 8 } else { 12 })) & 15
+            let g = (out >> (if n == 3 { 4 } else { 8 })) & 15
+            let b = (out >> (if n == 3 { 0 } else { 4 })) & 15
+            let rv = r * 17; let gv = g * 17; let bv = b * 17
+            let av: u64 = if n == 4 { (out & 15) * 17 } else { 255 }
+            return .Some(((rv << 24) | (gv << 16) | (bv << 8) | av).to_u32())
+        }
+        return .Some(((out << 8) | 255).to_u32())
+    }
+    if low.starts_with("rgb(") || low.starts_with("rgba(") {
+        let open = low.find("(") catch { NotFound => return .None }
+        let close = low.find(")") catch { NotFound => return .None }
+        let inner = t[open + 1..close].trim().clone()
+        let parts: Vec<str> = inner.split(",")
+        if parts.len() != 3 && parts.len() != 4 { return .None }
+        let vals: Vec<f64> = []
+        for p in parts {
+            let s = p.trim().clone()
+            let pct = s.ends_with("%")
+            let body = if pct { s[0..s.len() - 1].trim().clone() } else { s.clone() }
+            let v = std.num.parse_f64(body) catch { std.Malformed { .. } => return .None }
+            if !std.f64.is_finite(v) { return .None }
+            if pct { vals.push(v / 100.0) } else { vals.push(v) }
+        }
+        let r = std.f64.clamp(if parts.len() > 0 && parts[0].trim().clone().ends_with("%") { vals[0] * 255.0 } else { vals[0] }, 0.0, 255.0)
+        let g = std.f64.clamp(if parts.len() > 0 && parts[1].trim().clone().ends_with("%") { vals[1] * 255.0 } else { vals[1] }, 0.0, 255.0)
+        let b = std.f64.clamp(if parts.len() > 0 && parts[2].trim().clone().ends_with("%") { vals[2] * 255.0 } else { vals[2] }, 0.0, 255.0)
+        let a = if parts.len() == 4 {
+            let pct = parts[3].trim().clone().ends_with("%")
+            std.f64.clamp(if pct { vals[3] } else { vals[3] }, 0.0, if pct { 1.0 } else { 1.0 })
+        } else { 1.0 }
+        let av = if parts.len() == 4 && parts[3].trim().clone().ends_with("%") { a } else { a }
+        let alpha = std.f64.clamp(if parts.len() == 4 { if parts[3].trim().clone().ends_with("%") { av } else { av } } else { 1.0 }, 0.0, 1.0)
+        return .Some(((r.to_u64() << 24) | (g.to_u64() << 16) | (b.to_u64() << 8) | std.f64.round(alpha * 255.0).to_u64()).to_u32())
+    }
+    named_color(low)
+}
+
+priv fn clean_style_value(raw: str) -> str {
+    let v = raw.trim().clone()
+    let low = std.text.ascii_lower_str(v)
+    if low.contains("url(") || low.contains("expression(") || low.contains("javascript:") || low.contains("@import") || low.contains("image-set") || low.contains("/*") {
+        return ""
+    }
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if b == 60 || b == 62 || b == 123 || b == 125 || b == 92 || b == 59 { return "" }
+    }
+    v.replace("!important", "").replace("!IMPORTANT", "").trim().clone()
+}
+
+priv fn parse_number_prefix(raw: str) -> Option<f64> {
+    let t = raw.trim().clone()
+    let end: u64 = 0
+    let dot = false
+    while end < t.len() {
+        let b = t.byte(end)
+        if (b >= 48 && b <= 57) { end += 1; continue }
+        if b == 46 && !dot { dot = true; end += 1; continue }
+        if (b == 45 || b == 43) && end == 0 { end += 1; continue }
+        break
+    }
+    if end == 0 { return .None }
+    let v = std.num.parse_f64(t[0..end].clone()) catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn apply_decl(mut st: Style, key: str, raw: str) {
+    let val = clean_style_value(raw)
+    if val.is_empty() { return }
+    let low = std.text.ascii_lower_str(val)
+    if key == "fill" {
+        if low == "none" { st.fill = .Some(0) } else if parse_color(val) is .Some(c) { st.fill = .Some(c) }
+    } else if key == "stroke" {
+        if low == "none" { st.stroke = .Some(0) } else if parse_color(val) is .Some(c) { st.stroke = .Some(c) }
+    } else if key == "color" {
+        if parse_color(val) is .Some(c) { st.color = .Some(c) }
+    } else if key == "fill-opacity" {
+        let v = parse_number_prefix(val) ?? -1.0
+        if v >= 0.0 { st.fill_opacity = .Some(std.f64.clamp(v, 0.0, 1.0)) }
+    } else if key == "opacity" {
+        let v = parse_number_prefix(val) ?? -1.0
+        if v >= 0.0 { st.fill_opacity = .Some(std.f64.clamp(v, 0.0, 1.0)) }
+    } else if key == "stroke-width" {
+        if parse_number_prefix(val) is .Some(w) { st.stroke_width = .Some(std.f64.clamp(w, 0.0, 100.0)) }
+    } else if key == "font-size" {
+        if parse_number_prefix(val) is .Some(s) && s > 0.0 && s <= 200.0 { st.font_size = .Some(s) }
+    } else if key == "font-weight" {
+        if low == "bold" || low == "bolder" { st.bold = true }
+        else if low == "normal" || low == "lighter" { st.bold = false }
+        else if parse_number_prefix(val) is .Some(w) && w >= 600.0 { st.bold = true }
+    } else if key == "font-style" {
+        if low == "italic" || low == "oblique" { st.italic = true }
+        else if low == "normal" { st.italic = false }
+    }
+}
+
+priv fn style_for(model: Model, sel: str) -> Style {
+    let st = Style {}
+    if sel.is_empty() { return st }
+    for c in model.classes {
+        if c.name != sel { continue }
+        for d in c.decls {
+            apply_decl(mut st, d.0, d.1)
+        }
+    }
+    st
+}
+
+priv fn with_alpha(rgba: u32, factor: f64) -> u32 {
+    let a = (rgba & 0xff).to_f64()
+    let na = std.f64.clamp(std.f64.round(a * factor), 0.0, 255.0).to_u64()
+    ((rgba & 0xffffff00).to_u64() | na).to_u32()
+}
+
+priv fn luminance(rgba: u32) -> f64 {
+    let r = ((rgba >> 24) & 0xff).to_f64()
+    let g = ((rgba >> 16) & 0xff).to_f64()
+    let b = ((rgba >> 8) & 0xff).to_f64()
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
+priv fn ink_on(rgba: u32) -> scene.Paint {
+    let a = (rgba & 0xff).to_u64()
+    if a < 128 { return .Ink }
+    if luminance(rgba) > 140.0 { .Fixed(0x1f1f1fff) } else { .Fixed(0xffffffff) }
+}
+
+priv fn parse_hex_palette(raw: str) -> Option<u32> {
+    parse_color(raw)
+}
+
+priv fn palette_at(src: scene.Source, idx: u64) -> Option<u32> {
+    let key = "themeVariables.cScale${idx % 8}"
+    if src.text(key) is .Some(v) { return parse_hex_palette(v) }
+    .None
+}
+
+priv fn series_paint(src: scene.Source, idx: u64) -> scene.Paint {
+    if palette_at(src, idx) is .Some(c) { .Fixed(c) } else { .Series((idx % 8).to_u32()) }
+}
+
+priv fn series_ink(src: scene.Source, idx: u64) -> scene.Paint {
+    if palette_at(src, idx) is .Some(c) { ink_on(c) } else { .OnSeries((idx % 8).to_u32()) }
+}
+
+// ---- layout ----
+
+struct Box {
+    item: u64,
+    value: f64,
+    raw: f64,
+    series: u64,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    w: f64 = 0.0,
+    h: f64 = 0.0,
+    headed: bool = false,
+    header: f64 = 0.0,
+}
+
+priv fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn place_items(mut boxes: Vec<Box>, mut order: Vec<u64>, child_ids: Vec<u64>, x: f64, y: f64, w: f64, h: f64, gap: f64) {
+    let shown: Vec<u64> = []
+    let total = 0.0
+    for id in child_ids {
+        if boxes[id].value > 0.0 {
+            // Stable insertion sort by value descending.
+            let at = shown.len()
+            while at > 0 {
+                if boxes[shown[at - 1]].value < boxes[id].value { at -= 1 } else { break }
+            }
+            shown.push(id)
+            let k = shown.len() - 1
+            while k > at {
+                shown[k] = shown[k - 1]
+                k -= 1
+            }
+            shown[at] = id
+            total += boxes[id].value
+        }
+    }
+    if shown.is_empty() || !(total > 0.0) || !std.f64.is_finite(total) { return }
+    let ww = std.f64.max(w, 0.0)
+    let hh = std.f64.max(h, 0.0)
+    if ww > 0.0 && hh > 0.0 {
+        // Rows are added along the shorter side.
+        let rest = total
+        let from: u64 = 0
+        let rx = x - gap / 2.0
+        let ry = y - gap / 2.0
+        let rw = ww + gap
+        let rh = hh + gap
+        while from < shown.len() && rest > 0.0 {
+            let scale = if rest > 0.0 { (rw * rh) / rest } else { 0.0 }
+            let side = std.f64.min(rw, rh)
+            if !(side > 0.0) { break }
+            let first = boxes[shown[from]].value * scale
+            let sum = first
+            let largest = first
+            let worst = if sum > 0.0 { std.f64.max((side * side * largest) / (sum * sum), (sum * sum) / (side * side * largest)) } else { 1e300 }
+            let to = from + 1
+            while to < shown.len() {
+                let smallest = boxes[shown[to]].value * scale
+                let next = sum + smallest
+                let ratio = if smallest > 0.0 { std.f64.max((side * side * largest) / (next * next), (next * next) / (side * side * smallest)) } else { 1e300 }
+                if ratio > worst { break }
+                worst = ratio
+                sum = next
+                to += 1
+            }
+            let thickness = sum / side
+            let offset = 0.0
+            let i = from
+            while i < to {
+                let id = shown[i]
+                let length = if i == to - 1 { side - offset } else if thickness > 0.0 { (boxes[id].value * scale) / thickness } else { 0.0 }
+                let bx = if rw >= rh { rx } else { rx + offset }
+                let by = if rw >= rh { ry + offset } else { ry }
+                let bw = if rw >= rh { thickness } else { length }
+                let bh = if rw >= rh { length } else { thickness }
+                let gx = if std.f64.round(bx + bw - gap / 2.0) > std.f64.round(bx + gap / 2.0) { gap / 2.0 } else { 0.0 }
+                let gy = if std.f64.round(by + bh - gap / 2.0) > std.f64.round(by + gap / 2.0) { gap / 2.0 } else { 0.0 }
+                boxes[id].x = std.f64.round(bx + gx)
+                boxes[id].y = std.f64.round(by + gy)
+                boxes[id].w = std.f64.round(bx + bw - gx) - boxes[id].x
+                boxes[id].h = std.f64.round(by + bh - gy) - boxes[id].y
+                offset += length
+                rest -= boxes[id].value
+                i += 1
+            }
+            if rw >= rh {
+                rx += thickness
+                rw -= thickness
+            } else {
+                ry += thickness
+                rh -= thickness
+            }
+            from = to
+        }
+    }
+    for id in shown {
+        let x0 = clamp(boxes[id].x, x, x + ww)
+        let y0 = clamp(boxes[id].y, y, y + hh)
+        boxes[id].w = clamp(boxes[id].x + boxes[id].w, x0, x + ww) - x0
+        boxes[id].h = clamp(boxes[id].y + boxes[id].h, y0, y + hh) - y0
+        boxes[id].x = x0
+        boxes[id].y = y0
+        order.push(id)
+    }
+}
+
+priv fn layout(model: Model, width: f64, height: f64, gap: f64, header: f64, short: f64, side: f64) -> (Vec<Box>, Vec<u64>) {
+    let n = model.items.len()
+    let boxes: Vec<Box> = []
+    for i in 0..n {
+        let it = model.items[i]
+        boxes.push(Box { item: i, value: 0.0, raw: 0.0, series: it.series })
+    }
+    // Leaf values, then section totals from the leaves up.
+    for i in 0..n {
+        let it = model.items[i]
+        if it.leaf && std.f64.is_finite(it.value) && it.value > 0.0 {
+            boxes[i].value = it.value
+            boxes[i].raw = it.value
+        }
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let p = model.items[i].parent
+        if p >= 0 {
+            let pi = p.to_u64()
+            boxes[pi].value += boxes[i].value
+            boxes[pi].raw += boxes[i].raw
+        }
+    }
+    // Scale by the largest value so sums cannot overflow.
+    let top = 0.0
+    for b in boxes { if b.value > top { top = b.value } }
+    if top > 0.0 && std.f64.is_finite(top) {
+        for i in 0..n { boxes[i].value = boxes[i].value / top }
+    } else if !std.f64.is_finite(top) {
+        for i in 0..n { boxes[i].value = 0.0 }
+    }
+    let order: Vec<u64> = []
+    place_items(mut boxes, mut order, model.roots, 0.0, 0.0, width, height, gap)
+    let qi: u64 = 0
+    while qi < order.len() {
+        let id = order[qi]
+        qi += 1
+        let children = model.items[id].children.clone()
+        if children.is_empty() { continue }
+        let bx = boxes[id].x
+        let by = boxes[id].y
+        let bw = boxes[id].w
+        let bh = boxes[id].h
+        let top_header = if bh - header - side >= 12.0 { header } else { short }
+        let headed = bw > std.f64.max(24.0, 2.0 * side) && bh - top_header - side >= 8.0
+        boxes[id].headed = headed
+        boxes[id].header = if headed { top_header } else { 0.0 }
+        if headed {
+            place_items(mut boxes, mut order, children, bx + side, by + top_header, bw - 2.0 * side, bh - top_header - side, gap)
+        } else {
+            place_items(mut boxes, mut order, children, bx, by, bw, bh, gap)
+        }
+    }
+    (boxes, order)
+}
+
+// ---- text fitting ----
+
+priv fn single_layout<M: scene.Measure>(text: str, font: scene.Font, m: M) -> scene.Label {
+    if text.is_empty() { return scene.Label {} }
+    scene.layout(text, font, .None, false, m)
+}
+
+priv fn fit_text<M: scene.Measure>(text: str, max_w: f64, max_size: f64, min_size: f64, bold: bool, italic: bool, m: M) -> Option<(scene.Label, f64)> {
+    if text.is_empty() || max_w <= 0.0 || max_size <= 0.0 { return .None }
+    let base = scene.Font { size: max_size, bold, italic }
+    let l = single_layout(text, base, m)
+    if l.width <= max_w { return .Some((l, max_size)) }
+    if l.width > 0.0 && min_size < max_size {
+        let size = std.f64.floor((max_size * max_w) / l.width)
+        let floor_size = std.f64.max(std.f64.round(min_size), 1.0)
+        while size >= floor_size {
+            let font = scene.Font { size, bold, italic }
+            let fl = single_layout(text, font, m)
+            if fl.width <= max_w { return .Some((fl, size)) }
+            size -= 1.0
+        }
+    }
+    let min_font = scene.Font { size: std.f64.max(std.f64.round(min_size), 1.0), bold, italic }
+    let ml = single_layout(text, min_font, m)
+    if ml.width > max_w {
+        let room = std.f64.max(1.0, max_w)
+        let cut = scene.shorten(ml, room, m)
+        if cut.lines.is_empty() || cut.width > max_w + 0.01 { return .None }
+        return .Some((cut, min_font.size))
+    }
+    .Some((ml, min_font.size))
+}
+
+// ---- value format ----
+
+@derive(Copy)
+struct Fmt {
+    dollar: bool = false,
+    comma: bool = false,
+    plus: bool = false,
+    precision: Option<u64> = .None,
+    kind: u8 = 0, // 0 default, 1 f, 2 %, 3 d, 4 e
+    trim: bool = false,
+}
+
+priv fn parse_fmt(spec_in: str) -> Fmt {
+    let spec_raw = spec_in.trim().clone()
+    let spec = if spec_raw == "$0,0" { "$," } else { spec_raw }
+    // A simple parser for the subset of d3-format specs treemap uses.
+    let n = spec.len()
+    let f = Fmt {}
+    let i: u64 = 0
+    // Optional fill and align: any char followed by <, > or ^.
+    if n >= 2 {
+        let b = spec.byte(1)
+        if b == 60 || b == 62 || b == 94 { i = 2 }
+    }
+    if i < n {
+        let b = spec.byte(i)
+        if b == 45 || b == 40 || b == 43 || b == 32 {
+            if b == 43 { f.plus = true }
+            i += 1
+        }
+    }
+    if i < n && spec.byte(i) == 36 { f.dollar = true; i += 1 }
+    if i < n && spec.byte(i) == 48 { i += 1 }
+    let digits: u64 = 0
+    while i < n {
+        let b = spec.byte(i)
+        if b >= 48 && b <= 57 { digits = digits * 10 + (b - 48).to_u64(); i += 1 } else { break }
+    }
+    if i < n && spec.byte(i) == 44 { f.comma = true; i += 1 }
+    if i < n && spec.byte(i) == 46 {
+        i += 1
+        let p: u64 = 0
+        let any = false
+        while i < n {
+            let b = spec.byte(i)
+            if b >= 48 && b <= 57 { p = p * 10 + (b - 48).to_u64(); any = true; i += 1 } else { break }
+        }
+        if any { f.precision = .Some(std.f64.min(p.to_f64(), 20.0).to_u64()) }
+    }
+    if i < n && spec.byte(i) == 126 { f.trim = true; i += 1 }
+    if i < n {
+        let b = spec.byte(i)
+        if b == 102 { f.kind = 1 }
+        else if b == 37 { f.kind = 2 }
+        else if b == 100 { f.kind = 3 }
+        else if b == 101 { f.kind = 4 }
+    }
+    // Anything that did not parse falls back to the default thousands format.
+    if i < n {
+        let b = spec.byte(i)
+        if !(b == 102 || b == 37 || b == 100 || b == 101) { return Fmt { comma: true } }
+    }
+    f
+}
+
+priv fn group_digits(digits: str) -> str {
+    let out = ""
+    let n = digits.len()
+    let first = n % 3
+    if first > 0 { out.push(digits[0..first].clone()) }
+    let i = first
+    while i < n {
+        if !out.is_empty() { out.push(",") }
+        out.push(digits[i..i + 3].clone())
+        i += 3
+    }
+    out
+}
+
+priv fn push_fixed(mut out: str, v: f64, dec: u64) {
+    let d: u8 = if dec > 20 { 20 } else { dec.to_u8() }
+    std.text.push_f64_trimmed(mut out, v, d)
+    if dec == 0 { return }
+    let dot = out.find(".") catch { NotFound => std.u64.MAX }
+    if dot == std.u64.MAX {
+        out.push(".")
+        for _ in 0..dec { out.push("0") }
+    } else {
+        let have = out.len() - dot - 1
+        if have < dec { for _ in 0..(dec - have) { out.push("0") } }
+    }
+}
+
+priv fn format_value(f: Fmt, value: f64) -> str {
+    if !std.f64.is_finite(value) { return "" }
+    let abs = std.f64.abs(value)
+    let p = f.precision ?? 6
+    let body = ""
+    let suffix = ""
+    if f.kind == 1 {
+        push_fixed(mut body, abs, p)
+    } else if f.kind == 2 {
+        push_fixed(mut body, abs * 100.0, p)
+        suffix = "%"
+    } else if f.kind == 3 {
+        std.text.push_f64_trimmed(mut body, std.f64.round(abs), 0)
+    } else if f.kind == 4 {
+        // Scientific notation with the requested digits.
+        if abs == 0.0 { body = "0" }
+        else {
+            let exp = std.f64.floor(std.f64.log10(abs))
+            let mant = abs / std.f64.pow(10.0, exp)
+            std.text.push_f64_trimmed(mut body, mant, p.to_u8())
+            body.push("e")
+            let e = exp.to_i64()
+            if e >= 0 { body.push("+") }
+            std.text.push_i64(mut body, e)
+        }
+    } else {
+        let sig = f.precision ?? 12
+        if abs == 0.0 { body = "0" }
+        else if abs >= 1e12 || abs < 1e-6 {
+            let exp = std.f64.floor(std.f64.log10(abs))
+            let mant = abs / std.f64.pow(10.0, exp)
+            let dec: u64 = if sig > 1 { if sig - 1 > 20 { 20 } else { sig - 1 } } else { 0 }
+            push_fixed(mut body, mant, dec)
+            if f.trim || true {
+                while body.ends_with("0") { body = body[0..body.len() - 1].clone() }
+                if body.ends_with(".") { body = body[0..body.len() - 1].clone() }
+            }
+            body.push("e")
+            let e = exp.to_i64()
+            if e >= 0 { body.push("+") }
+            std.text.push_i64(mut body, e)
+        } else {
+            let mag = std.f64.floor(std.f64.log10(abs))
+            let dec = if sig.to_i64() - 1 > mag.to_i64() { (sig.to_i64() - 1 - mag.to_i64()).to_u64() } else { 0 }
+            let cap = std.f64.min(dec.to_f64(), 20.0).to_u64()
+            std.text.push_f64_trimmed(mut body, abs, cap.to_u8())
+        }
+    }
+    if f.trim && f.kind != 4 && !body.contains("e") {
+        if body.contains(".") {
+            while body.ends_with("0") { body = body[0..body.len() - 1].clone() }
+            if body.ends_with(".") { body = body[0..body.len() - 1].clone() }
+        }
+    }
+    if f.comma && !body.contains("e") {
+        let dot = body.find(".") ?? std.u64.MAX
+        if dot == std.u64.MAX {
+            body = group_digits(body)
+        } else {
+            let head = group_digits(body[0..dot].clone())
+            body = "$head.${body[dot + 1..body.len()].clone()}"
+        }
+    }
+    let sign = if value < 0.0 { "-" } else if f.plus { "+" } else { "" }
+    let prefix = if f.dollar { "$" } else { "" }
+    "$sign$prefix$body$suffix"
+}
+
+priv fn fit_wrapped<M: scene.Measure>(raw: str, font: scene.Font, room: f64, m: M) -> scene.Label {
+    if raw.is_empty() { return scene.Label {} }
+    let safe = std.f64.max(room, 8.0)
+    let l = scene.layout(raw, font, .Some(safe), false, m)
+    if l.width > safe { scene.shorten(l, safe, m) } else { l }
+}
+
+priv fn count_leaves(model: Model) -> u64 {
+    let n: u64 = 0
+    for it in model.items {
+        if it.leaf && std.f64.is_finite(it.value) && it.value > 0.0 { n += 1 }
+    }
+    n
+}
+
+priv fn opt_num(src: scene.Source, key: str, bare: str, fallback: f64, lo: f64, hi: f64) -> f64 {
+    let v = src.number(key)
+    if v is .Some(x) { if x >= lo { return std.f64.min(x, hi) } }
+    let b = src.number(bare)
+    if b is .Some(x) { if x >= lo { return std.f64.min(x, hi) } }
+    fallback
+}
+
+priv fn opt_flag(src: scene.Source, key: str, bare: str, fallback: bool) -> bool {
+    if src.flag(key) is .Some(v) { return v }
+    if src.flag(bare) is .Some(v) { return v }
+    fallback
+}
+
+pub fn draw<M: scene.Measure>(model: Model, src: scene.Source, options: scene.Options, m: M) -> scene.Scene {
+    let size = options.font_size
+    let small = std.f64.round(size * 0.875)
+    let tiny = std.f64.round(size * 0.75)
+    let least = std.f64.round(size * 0.5625)
+    let config_pad: Option<f64> = if src.number("treemap.diagramPadding") is .Some(v) { .Some(v) } else { src.number("diagramPadding") }
+    let pad = options.padding
+    if config_pad is .Some(v) { if v >= 0.0 { pad = std.f64.min(v, 2000.0) } }
+    let node_w = opt_num(src, "treemap.nodeWidth", "nodeWidth", 64.0, 1.0, 400.0)
+    let node_h = opt_num(src, "treemap.nodeHeight", "nodeHeight", 40.0, 1.0, 400.0)
+    let natural_w = std.f64.round(node_w * 10.0)
+    let least_w = 200.0
+    let width = natural_w
+    if options.max_width is .Some(avail) {
+        if std.f64.is_finite(avail) && avail > 0.0 {
+            let capped = avail - 2.0 * pad
+            width = std.f64.max(std.f64.min(least_w, natural_w), std.f64.min(natural_w, capped))
+        }
+    }
+    width = std.f64.round(width)
+    let height = std.f64.round(node_h * 10.0)
+    let show_values = opt_flag(src, "treemap.showValues", "showValues", true)
+    let fmt = parse_fmt(src.text("treemap.valueFormat") ?? src.text("valueFormat") ?? ",")
+
+    let leaves = count_leaves(model)
+    let area = width * height
+    let crowd = if area > 0.0 && leaves > 0 {
+        std.f64.clamp(std.f64.log10(area / leaves.to_f64() / 800.0), 0.0, 1.0)
+    } else { 0.0 }
+    let gap = opt_num(src, "treemap.padding", "padding", std.f64.round(2.0 + 2.0 * crowd), 0.0, 200.0)
+    let side = std.f64.round(3.0 + 3.0 * crowd)
+    let (boxes, order) = layout(model, width, height, gap, HEADER, SHORT_HEADER, side)
+
+    let title_raw = if model.title is .Some(t) { t.clone() } else { "" }
+    let room = match options.max_width {
+        .Some(w) => if std.f64.is_finite(w) && w > 0.0 { std.f64.max(80.0, w - 2.0 * pad) } else { 4000.0 },
+        .None => 4000.0,
+    }
+    let title_font = scene.Font { size, bold: true }
+    let title = fit_wrapped(title_raw, title_font, room, m)
+    let title_h = if title.height > 0.0 { title.height + 8.0 } else { 0.0 }
+    let left = pad + std.f64.max(0.0, (title.width - width) / 2.0)
+    let top = pad + title_h
+    let total_w = std.f64.ceil(std.f64.max(width, title.width) + 2.0 * pad)
+    let total_h = std.f64.ceil(height + title_h + 2.0 * pad)
+
+    let name: Option<str> = if model.acc_title is .Some(t) {
+        .Some(scene.decode_entities(t))
+    } else if model.title is .Some(t) {
+        .Some(scene.decode_entities(t))
+    } else { .None }
+    let descr: Option<str> = if model.acc_descr is .Some(d) { .Some(scene.decode_entities(d)) } else { .None }
+    let s = scene.Scene { kind: "treemap", width: total_w, height: total_h, title: name, descr }
+    if title.height > 0.0 {
+        s.open(scene.Group { class: "title" })
+        scene.put(mut s, title, total_w / 2.0, pad + title.height / 2.0, .Middle, .Ink)
+        s.close()
+    }
+
+    // Sections first, then leaves on top.
+    s.open(scene.Group { class: "sections" })
+    for id in order.clone() {
+        let it = model.items[id]
+        if it.leaf { continue }
+        let b = boxes[id]
+        let st = style_for(model, it.class_sel)
+        let series = b.series
+        let x = left + b.x
+        let y = top + b.y
+        let cls = if it.class_sel.is_empty() { "node section" } else { "node section ${it.class_sel}" }
+        s.open(scene.Group { role: .Cluster, class: cls, id: it.name.clone(), bounds: .Some(scene.Rect { x, y, w: b.w, h: b.h }) })
+        let pal = palette_at(src, series)
+        let fill_paint: scene.Paint = if st.fill is .Some(c) {
+            if c == 0 { .None } else {
+                let alpha = st.fill_opacity ?? 1.0
+                .Fixed(with_alpha(c, alpha))
+            }
+        } else if b.headed {
+            let alpha = st.fill_opacity ?? 0.12
+            if pal is .Some(c) { .Fixed(with_alpha(c, alpha)) } else { .Tint(series.to_u32()) }
+        } else { .None }
+        let stroke_paint: scene.Paint = if st.stroke is .Some(c) {
+            if c == 0 { .None } else { .Fixed(c) }
+        } else if b.headed {
+            if pal is .Some(c) { .Fixed(c) } else { .Series(series.to_u32()) }
+        } else { .None }
+        let sw = st.stroke_width ?? 1.0
+        if b.headed {
+            let radius = std.f64.min(4.0, std.f64.min(b.w, b.h) / 4.0)
+            s.shape(scene.Shape {
+                geom: .Box { rect: scene.Rect { x, y, w: b.w, h: b.h }, radius },
+                fill: fill_paint,
+                stroke: stroke_paint,
+                width: sw,
+            })
+        } else {
+            s.shape(scene.Shape { geom: .Box { rect: scene.Rect { x, y, w: b.w, h: b.h }, radius: 0.0 }, fill: .None })
+        }
+        let ink: scene.Paint = if st.color is .Some(c) {
+            if c == 0 { .Ink } else { .Fixed(c) }
+        } else if st.fill is .Some(c) && c != 0 {
+            ink_on(c)
+        } else if pal is .Some(c) {
+            ink_on(c)
+        } else if b.headed {
+            .Ink
+        } else {
+            .Ink
+        }
+        let short = b.header < HEADER
+        let label_size = st.font_size ?? (if short { tiny } else { small })
+        let value_size = st.font_size ?? tiny
+        if b.headed {
+            let room_w = std.f64.max(1.0, b.w - 2.0 * SIDE - 4.0)
+            let vtext = if show_values { format_value(fmt, b.raw) } else { "" }
+            let vfont = scene.Font { size: value_size, bold: st.bold, italic: st.italic }
+            let vw = if vtext.is_empty() { 0.0 } else { single_layout(vtext.clone(), vfont, m).width }
+            let with_value = !short && !vtext.is_empty() && room_w - vw - 12.0 >= 3.0 * label_size
+            let label_room = if with_value { room_w - vw - 12.0 } else { room_w }
+            let label_raw = scene.decode_entities(it.name).trim().clone()
+            let cyd = y + b.header / 2.0 + 1.0
+            if label_size * LINE < b.header {
+                let fitted = fit_text(label_raw, label_room, label_size, label_size, true, st.italic, m)
+                if fitted is .Some((lab, _sz)) {
+                    scene.put(mut s, lab, x + SIDE + 2.0, cyd, .Start, ink)
+                }
+            }
+            if with_value && value_size * LINE <= HEADER {
+                let fitted_v = fit_text(vtext.clone(), std.f64.max(1.0, room_w), value_size, std.f64.max(1.0, value_size * 0.7), st.bold, st.italic, m)
+                if fitted_v is .Some((vlab, _)) {
+                    let paint: scene.Paint = if st.color is .Some(_) { ink } else if ink == .Ink { .Muted } else { ink }
+                    scene.put(mut s, vlab, x + b.w - SIDE - 2.0, cyd, .End, paint)
+                }
+            }
+        }
+        s.close()
+    }
+    s.close()
+
+    s.open(scene.Group { class: "leaves" })
+    for id in order {
+        let it = model.items[id]
+        if !it.leaf { continue }
+        let b = boxes[id]
+        let st = style_for(model, it.class_sel)
+        let series = b.series
+        let x = left + b.x
+        let y = top + b.y
+        let cls = if it.class_sel.is_empty() { "node leaf" } else { "node leaf ${it.class_sel}" }
+        s.open(scene.Group { role: .Node, class: cls, id: it.name.clone(), bounds: .Some(scene.Rect { x, y, w: b.w, h: b.h }) })
+        let pal = palette_at(src, series)
+        let fill_paint: scene.Paint = if st.fill is .Some(c) {
+            if c == 0 { .None } else {
+                let alpha = st.fill_opacity ?? 1.0
+                .Fixed(with_alpha(c, alpha))
+            }
+        } else if pal is .Some(c) { .Fixed(c) } else { .Series(series.to_u32()) }
+        let stroke_paint: scene.Paint = if st.stroke is .Some(c) {
+            if c == 0 { .None } else { .Fixed(c) }
+        } else { .None }
+        let sw = st.stroke_width ?? 1.0
+        let radius = std.f64.min(4.0, std.f64.min(b.w, b.h) / 4.0)
+        s.shape(scene.Shape {
+            geom: .Box { rect: scene.Rect { x, y, w: b.w, h: b.h }, radius },
+            fill: fill_paint,
+            stroke: stroke_paint,
+            width: sw,
+        })
+        let ink: scene.Paint = if st.color is .Some(c) {
+            if c == 0 { .Ink } else { .Fixed(c) }
+        } else if st.fill is .Some(c) && c != 0 {
+            ink_on(c)
+        } else if pal is .Some(c) {
+            ink_on(c)
+        } else {
+            series_ink(src, series)
+        }
+        let room_w = std.f64.max(1.0, b.w - 8.0)
+        let smallest = st.font_size ?? least
+        let max_size = if st.font_size is .Some(fs) {
+            if fs * LINE <= b.h - 4.0 { fs } else { 0.0 }
+        } else {
+            std.f64.min(size, std.f64.floor((b.h - 4.0) / LINE))
+        }
+        let label_raw = scene.decode_entities(it.name).trim().clone()
+        if max_size >= smallest && room_w > 0.0 {
+            if fit_text(label_raw, room_w, max_size, smallest, st.bold, st.italic, m) is .Some((lab, lsize)) {
+                let vtext = if show_values { format_value(fmt, b.raw) } else { "" }
+                let value_size = st.font_size ?? std.f64.max(least, std.f64.round(lsize * 0.8))
+                let lines_h = (lsize + value_size) * LINE
+                let vfont = scene.Font { size: value_size, bold: st.bold, italic: st.italic }
+                let v_lab = if !vtext.is_empty() { single_layout(vtext.clone(), vfont, m) } else { scene.Label {} }
+                let cx = x + b.w / 2.0
+                let cy = y + b.h / 2.0
+                if !vtext.is_empty() && lines_h <= b.h - 4.0 && v_lab.width <= room_w && v_lab.height > 0.0 {
+                    let first_cy = cy - lines_h / 2.0 + (lsize * LINE) / 2.0
+                    let second_cy = cy + lines_h / 2.0 - (value_size * LINE) / 2.0
+                    scene.put(mut s, lab, cx, first_cy, .Middle, ink)
+                    scene.put(mut s, v_lab, cx, second_cy, .Middle, ink)
+                } else {
+                    scene.put(mut s, lab, cx, cy, .Middle, ink)
+                }
+            }
+        }
+        s.close()
+    }
+    s.close()
+    s
+}

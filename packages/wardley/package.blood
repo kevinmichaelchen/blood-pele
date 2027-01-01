@@ -1,0 +1,8 @@
+/// Wardley maps: components, evolution, links, notes and annotations.
+Package {
+    name: "wardley"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scene" }]
+}
