@@ -123,12 +123,22 @@ pub struct Group {
     pub href: Option<str> = .None
 }
 
+/// A place for an icon. Which artwork goes there is settled when the SVG is written.
+pub struct IconPlace {
+    /// Such as `logos:postgresql`.
+    pub name: str
+    pub rect: Rect
+    /// For icons that have no colours of their own.
+    pub ink: Paint = .Ink
+}
+
 /// Items in painting order. Every `Open` has a matching `Close`.
 pub enum Item {
     Open(Group)
     Close
     Shape(Shape)
     Text(Text)
+    Icon(IconPlace)
 }
 
 pub struct Scene {
@@ -146,6 +156,7 @@ pub fn Scene.open(mut s: Scene, move g: Group) { s.items.push(.Open(move g)) }
 pub fn Scene.close(mut s: Scene) { s.items.push(.Close) }
 pub fn Scene.shape(mut s: Scene, move shape: Shape) { s.items.push(.Shape(move shape)) }
 pub fn Scene.text(mut s: Scene, move text: Text) { s.items.push(.Text(move text)) }
+pub fn Scene.icon(mut s: Scene, move icon: IconPlace) { s.items.push(.Icon(move icon)) }
 
 /// Why a diagram could not be drawn. Lines count from 1 in the original text.
 @derive(Eq, Show)

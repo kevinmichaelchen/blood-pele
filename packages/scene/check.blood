@@ -169,6 +169,7 @@ pub fn check(s: Scene) -> Vec<str> {
                     if shape.fill == .None && line.is_empty() { line = move pts }
                 }
             }
+            .Icon(icon) => if !inside(icon.rect, canvas) { faults.push("icon ${icon.name} is outside the drawing") }
             .Text(t) => {
                 let b = t.bounds()
                 if !inside(b, canvas) { faults.push("text \"${t.text}\" is outside the drawing") }

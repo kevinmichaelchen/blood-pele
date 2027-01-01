@@ -16,6 +16,10 @@ pub enum Curve { Smooth, Linear, StepBefore, StepAfter, Step, StepMiddle }
 @derive(Copy, Eq, Show)
 pub struct DirChoice { pub set: bool = false, pub dir: Dir = .Tb }
 
+/// What is drawn behind an icon.
+@derive(Copy, Eq)
+pub enum IconForm { Bare, Square, Rounded, Circle }
+
 pub struct Node {
     pub id: str,
     pub label: str,
@@ -25,6 +29,10 @@ pub struct Node {
     pub classes: Vec<str> = [],
     pub asset: bool = false,
     pub asset_h: Option<f64> = .None,
+    /// Such as `logos:postgresql`. The label then goes below, or above if `label_above`.
+    pub icon: Option<str> = .None,
+    pub form: IconForm = .Bare,
+    pub label_above: bool = false,
     pub explicit_label: bool = false,
 }
 
@@ -82,6 +90,9 @@ pub fn clone_node(n: Node) -> Node {
         classes,
         asset: n.asset,
         asset_h: n.asset_h,
+        icon: n.icon.clone(),
+        form: n.form,
+        label_above: n.label_above,
         explicit_label: n.explicit_label,
     }
 }

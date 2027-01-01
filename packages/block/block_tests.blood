@@ -457,7 +457,7 @@ test "composite containers use the lighter subgraph fill" {
                     if sh.fill == .Surface { fill_ok = true }
                 }
             },
-            .Text(_) => {}
+            .Text(_) | .Icon(_) => {}
         }
     }
     assert fill_ok

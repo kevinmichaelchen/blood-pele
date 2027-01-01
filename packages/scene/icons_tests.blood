@@ -1,0 +1,102 @@
+namespace scene
+
+priv fn pack(body: str) -> str {
+    let quoted = std.json.encode(body)
+    "{\"prefix\":\"t\",\"width\":24,\"icons\":{\"a\":{\"body\":$quoted,\"height\":30,\"left\":2}},\"aliases\":{\"b\":{\"parent\":\"a\"},\"c\":{\"parent\":\"a\",\"hFlip\":true}}}"
+}
+
+priv fn body_of(raw: str) -> Option<str> {
+    let icons = load_icons(pack(raw), ["t:a"]) catch { std.json.Bad { .. } => return .None }
+    if icons.is_empty() { .None } else { .Some(icons[0].body.clone()) }
+}
+
+priv fn one_icon(name: str) -> Scene {
+    let s = Scene { kind: "test", width: 100.0, height: 100.0 }
+    s.icon(IconPlace { name: name.clone(), rect: Rect { x: 10.0, y: 10.0, w: 48.0, h: 48.0 } })
+    s.icon(IconPlace { name: name.clone(), rect: Rect { x: 10.0, y: 60.0, w: 20.0, h: 20.0 } })
+    s
+}
+
+test "an icon is written once and used in each place" {
+    let s = one_icon("t:a")
+    assert check(s).is_empty() && icon_names(s) == ["t:a"]
+    let svg = to_svg(s, Options {}, .Variables, load_icons(pack("<path d=\"M1 1h5\"/>"), ["t:a"])?)
+    assert svg.contains("<defs><symbol id=\"pele-icon-t.a\" viewBox=\"2 0 24 30\"><path d=\"M1 1h5\"/></symbol></defs>")
+    assert svg.contains("<use href=\"#pele-icon-t.a\" x=\"10\" y=\"10\" width=\"48\" height=\"48\" color=\"var(--_fg)\"/>")
+    assert svg.contains("y=\"60\" width=\"20\"")
+}
+
+test "an icon nobody supplied is a box with a cross" {
+    let svg = to_svg(one_icon("t:\"><script>"))
+    assert !svg.contains("<use") && !svg.contains("<defs") && !svg.contains("<script")
+    assert svg.contains("<rect ")
+}
+
+test "names find their pack, aliases their parent" {
+    let p = pack("<g/>")
+    assert load_icons(p, ["t:a", "t:b", "other:a", "a", "t:", "t:A"])?.len() == 2
+    // Drawing it unmirrored would be wrong, so it counts as not found.
+    assert load_icons(p, ["t:c"])?.is_empty()
+    let fa = "{\"prefix\":\"fa6-solid\",\"icons\":{\"truck\":{\"body\":\"<g/>\"}}}"
+    let icons = load_icons(fa, ["fa:fa-truck", "fas:truck"])?
+    assert icons.len() == 2 && icons[0].name == "fa:fa-truck" && icons[0].w == 16.0
+}
+
+test "a file that is not a pack is refused" {
+    for bad in ["", "[]", "{}", "{\"prefix\":\"t\"}", "{\"prefix\":\"t\",\"icons\":{\"a\":{}}}", "{\"prefix\":\"t\",\"icons\":{"] {
+        let refused = false
+        let none: Vec<Icon> = []
+        let _ = load_icons(bad, ["t:a"]) catch { std.json.Bad { .. } => { refused = true; none } }
+        assert refused
+    }
+}
+
+test "ids in an icon get its name in front" {
+    let body = body_of("<defs><linearGradient id=\"g\"/></defs><path id=\"p\" fill=\"url(#g)\"/><use xlink:href=\"#p\"/>") ?? ""
+    assert body == "<defs><linearGradient id=\"pele-icon-t.a.g\"/></defs><path id=\"pele-icon-t.a.p\" fill=\"url(#pele-icon-t.a.g)\"/><use href=\"#pele-icon-t.a.p\"/>"
+}
+
+test "scripts, links and outside references are left out" {
+    for bad in [
+        "<script>alert(1)</script>", "<g><script><![CDATA[alert(1)]]></script></g>", "<g onload=\"alert(1)\"/>",
+        "<a href=\"javascript:alert(1)\"><g/></a>", "<use href=\"https://x.test/#a\"/>", "<use href=\"data:alert\"/>",
+        "<image href=\"https://x.test/alert\"/>", "<foreignObject><g><script>alert(1)</script></g></foreignObject>",
+        "<path fill=\"url(https://x.test/alert)\"/>", "<path fill=\"u\\72l(//x.test/alert)\"/>", "<path fill=\"URL(//x.test/alert)\"/>",
+        "<path style=\"fill:url(//x.test/alert)\"/>", "<style>@import 'x.test/alert'</style>", "<animate onbegin=\"alert(1)\"/>",
+        "<path fill=\"url(#a) url(//x.test/alert)\"/>", "<SCRIPT>alert(1)</SCRIPT>", "<svg:script>alert(1)</svg:script>", "alert(1)",
+    ] {
+        let body = body_of(bad) ?? ""
+        for word in ["alert", "script", "x.test", "onload", "data:", "SCRIPT"] { assert !body.contains(word) }
+    }
+    assert body_of("<g fill=\"&quot;&gt;&lt;script&gt;\"/>") == .Some("<g fill=\"&quot;&gt;&lt;script&gt;\"/>")
+}
+
+test "what follows an element left out is kept" {
+    assert body_of("<text>x<g><path d=\"M0 0\"/></g></text><path d=\"M1 1\"/>") == .Some("<path d=\"M1 1\"/>")
+}
+
+test "broken, deep and huge icons are not used" {
+    assert body_of("<g>").is_none() && body_of("</g>").is_none() && body_of("<g></path>").is_none() && body_of("<g a=>").is_none()
+    let deep = ""
+    for _ in 0..200 { deep.push("<g>") }
+    for _ in 0..200 { deep.push("</g>") }
+    assert body_of(deep).is_none()
+    let huge = ""
+    for _ in 0..40_000 { huge.push("<path/>") }
+    assert body_of(huge).is_none()
+}
+
+test "only an icon without colours of its own takes the ink" {
+    let plain = to_svg(one_icon("t:a"), Options {}, .Variables, load_icons(pack("<path fill=\"currentColor\"/>"), ["t:a"])?)
+    let painted = to_svg(one_icon("t:a"), Options {}, .Variables, load_icons(pack("<path/><path fill=\"#f00\"/>"), ["t:a"])?)
+    assert !plain.contains("fill=\"#000\"") && painted.contains("viewBox=\"2 0 24 30\" fill=\"#000\"")
+}
+
+test "random markup never traps and stays harmless" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let bits = ["<", ">", "/", "g", "path", "script", " d=\"", "\"", " onload='", "'", "url(#", ")", "é", "🚀", "&lt;", "&", "<!--", "-->", "<![CDATA[", "]]>", "#a", " href=\"", " id=\"", "<g>", "</g>"]
+    let raw = ""
+    for _ in 0..random.pick(40) { raw.push(bits[random.pick(bits.len())]) }
+    let body = body_of(raw) ?? ""
+    assert !body.contains("<script") && !body.contains(" onload=")
+}

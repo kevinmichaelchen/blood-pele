@@ -1,0 +1,257 @@
+/// Icons from Iconify packs. A diagram only names an icon; the caller supplies the packs. Their markup
+/// is rebuilt from a list of known elements and attributes, so a pack cannot bring in a script or a link.
+namespace scene
+
+/// The artwork of one larger than this would dwarf any drawing.
+priv const MAX_ICON: u64 = 262_144
+priv const MAX_DEPTH: u64 = 64
+
+/// One icon, ready to write.
+pub struct Icon {
+    /// As the diagram wrote it.
+    pub name: str
+    /// The same in every drawing, so that drawings on one page can share it.
+    id: str
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    body: str
+    /// Has colours of its own, so what it leaves unpainted is black and not the theme's ink.
+    colored: bool
+}
+
+/// The names of the icons a drawing uses, each once.
+pub fn icon_names(s: Scene) -> Vec<str> {
+    let seen: Set<str> = Set.new<str>()
+    let out: Vec<str> = []
+    for item in s.items {
+        if item is .Icon(i) && !seen.contains(i.name) {
+            seen.insert(i.name.clone())
+            out.push(i.name.clone())
+        }
+    }
+    out
+}
+
+/// Splits `set:name`, and turns Font Awesome's short names into those of its packs.
+priv fn full_name(raw: str) -> Option<(str, str)> {
+    let cut = raw.find(":") catch { NotFound => return .None }
+    let set = raw[0..cut].trim().clone()
+    let name = raw[cut + 1..raw.len()].trim().clone()
+    if name.starts_with("fa-") { name = name[3..name.len()].clone() }
+    let pack: str = match set {
+        "fa" | "fas" => "fa6-solid",
+        "far" => "fa6-regular",
+        "fab" => "fa6-brands",
+        "si" => "simple-icons",
+        _ => set,
+    }
+    if !plain_name(pack) || !plain_name(name) { return .None }
+    .Some((pack, name))
+}
+
+/// Iconify names hold only these, which are also safe in an id.
+priv fn plain_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 200 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45) { return false }
+    }
+    true
+}
+
+/// Reads the icons in `wanted` from an Iconify JSON pack. Those it lacks, or whose markup is broken or
+/// too large, are left out. Goes over the pack a fixed number of times, however many are wanted.
+pub fn load_icons(pack: str, wanted: [str]) -> Vec<Icon> fails { std.json.Bad } {
+    let out: Vec<Icon> = []
+    let root = std.json.Cursor.new(std.bytes.of_str(pack))
+    let prefix = root.field("prefix")?.as_str()?
+    // Names as written in the diagram, under the name in the pack.
+    let asked: Map<str, Vec<str>> = Map.new()
+    for raw in wanted {
+        if full_name(raw) is .Some(n) && n.0 == prefix { ask(mut asked, n.1, raw) }
+    }
+    if asked.is_empty() { return out }
+    let w = number(root, "width", 16.0)?
+    let h = number(root, "height", 16.0)?
+    if root.opt_field("aliases")? is .Some(found) {
+        let list = found
+        while list.next_field()? is .Some(f) {
+            let name = std.text.from_utf8_lossy(f.key_raw)
+            if asked.lookup(name) is .None || turned(f.value)? { continue }
+            let parent = f.value.field("parent")?.as_str()?
+            let names: Vec<str> = []
+            for n in asked.get(name) ?? [] { names.push(n.clone()) }
+            for n in names { ask(mut asked, parent, n) }
+        }
+    }
+    let icons = root.field("icons")?
+    while icons.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        if asked.lookup(name) is .None || turned(f.value)? { continue }
+        let body = f.value.field("body")?.as_str()?
+        let id = "pele-icon-$prefix.$name"
+        let clean = clean_markup(body, id) ?? continue
+        for written in asked.get(name) ?? [] {
+            out.push(Icon {
+                name: written.clone(), id: id.clone(),
+                x: number(f.value, "left", 0.0)?, y: number(f.value, "top", 0.0)?,
+                w: number(f.value, "width", w)?, h: number(f.value, "height", h)?,
+                body: clean.clone(), colored: clean.contains("\"#"),
+            })
+        }
+    }
+    out
+}
+
+priv fn ask(mut asked: Map<str, Vec<str>>, name: str, written: str) {
+    let names: Vec<str> = []
+    for n in asked.get(name) ?? [] { names.push(n.clone()) }
+    names.push(written.clone())
+    asked.insert(name.clone(), names)
+}
+
+/// Turned and mirrored icons are not supported. Leaving one out beats drawing it the wrong way round.
+priv fn turned(icon: std.json.Cursor) -> bool fails { std.json.Bad } {
+    icon.opt_field("rotate")?.is_some() || icon.opt_field("hFlip")?.is_some() || icon.opt_field("vFlip")?.is_some()
+}
+
+priv fn number(at: std.json.Cursor, key: str, fallback: f64) -> f64 fails { std.json.Bad } {
+    let v = if at.opt_field(key)? is .Some(c) { c.as_f64()? } else { fallback }
+    if std.f64.abs(v) < 1.0e6 { v } else { fallback }
+}
+
+priv fn known_element(name: str) -> bool {
+    match name {
+        "g" | "defs" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "use" | "symbol"
+        | "linearGradient" | "radialGradient" | "stop" | "clipPath" | "mask" | "pattern" | "filter"
+        | "feBlend" | "feColorMatrix" | "feComposite" | "feFlood" | "feGaussianBlur" | "feMerge" | "feMergeNode"
+        | "feMorphology" | "feOffset" => true,
+        _ => false,
+    }
+}
+
+priv fn known_attribute(name: str) -> bool {
+    match name {
+        "d" | "points" | "x" | "y" | "x1" | "y1" | "x2" | "y2" | "cx" | "cy" | "r" | "rx" | "ry" | "fx" | "fy" | "dx" | "dy"
+        | "width" | "height" | "viewBox" | "transform" | "opacity" | "color" | "display" | "overflow"
+        | "fill" | "fill-opacity" | "fill-rule" | "clip-rule" | "clip-path" | "mask" | "filter"
+        | "stroke" | "stroke-width" | "stroke-opacity" | "stroke-linecap" | "stroke-linejoin" | "stroke-miterlimit"
+        | "stroke-dasharray" | "stroke-dashoffset" | "vector-effect" | "paint-order"
+        | "offset" | "stop-color" | "stop-opacity" | "flood-color" | "flood-opacity" | "spreadMethod"
+        | "gradientUnits" | "gradientTransform" | "patternUnits" | "patternTransform" | "patternContentUnits"
+        | "clipPathUnits" | "maskUnits" | "maskContentUnits" | "filterUnits" | "primitiveUnits" | "color-interpolation-filters"
+        | "in" | "in2" | "result" | "mode" | "type" | "values" | "operator" | "radius" | "stdDeviation"
+        | "k1" | "k2" | "k3" | "k4" => true,
+        _ => false,
+    }
+}
+
+priv fn plain_id(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+        if !ok { return false }
+    }
+    true
+}
+
+/// The value to write, or none to leave the attribute out. Ids, and references to them, get `id` in
+/// front: two icons may use the same ones.
+priv fn clean_value(name: str, value: str, id: str) -> Option<str> {
+    if name == "id" { return if plain_id(value) { .Some("$id.$value") } else { .None } }
+    if name == "href" {
+        if !value.starts_with("#") { return .None }
+        let to = value[1..value.len()].clone()
+        return if plain_id(to) { .Some("#$id.$to") } else { .None }
+    }
+    if name == "style" {
+        // Some logos need these two. Nothing else in a style is worth the risk.
+        return match value.trim() {
+            "mask-type:alpha" | "mask-type:luminance" | "mix-blend-mode:multiply" | "mix-blend-mode:screen" => .Some(value.clone()),
+            _ => .None,
+        }
+    }
+    if !known_attribute(name) { return .None }
+    let low = std.text.ascii_lower_str(value)
+    if low.contains("url") || low.contains("\\") {
+        if !value.starts_with("url(#") || !value.ends_with(")") { return .None }
+        let to = value[5..value.len() - 1].clone()
+        return if plain_id(to) { .Some("url(#$id.$to)") } else { .None }
+    }
+    .Some(value.clone())
+}
+
+/// Writes `body` again with only what is known to be harmless. Gives none if it is not well formed.
+priv fn clean_markup(body: str, id: str) -> Option<str> {
+    if body.len() > MAX_ICON { return .None }
+    let scan = xml.Scanner.with_options(xml.Options { max_token_bytes: MAX_ICON + 1 })
+    scan.push(std.bytes.of_str(body))
+    scan.finish()
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64)
+    let open: Vec<str> = []
+    // How many of the open elements are inside one that is left out, counting that one.
+    let hidden: u64 = 0
+    while true {
+        let token = match scan.next() catch {
+            xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. }
+            | xml.Error.WrongState { .. } => return .None
+        } {
+            .Token { token } => token,
+            .Eof => break,
+            .NeedMore => return .None,
+        }
+        let src = scan.buffer()
+        let name = xml.decode(token.qualified(src))
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                let keep = hidden == 0 && known_element(name)
+                let empty = token.kind == .EmptyTag
+                if keep {
+                    out.push_byte('<')
+                    out.push_str(name)
+                    let attrs = token.attrs(src)
+                    while attrs.next(src) is .Some(a) {
+                        let key = xml.decode(a.qualified(src))
+                        if key == "xlink:href" { key = "href" }
+                        if clean_value(key, a.value(src), id) is .Some(v) { text_attr(mut out, key, v) }
+                    }
+                    out.push_str(if empty { "/>" } else { ">" })
+                }
+                if !empty {
+                    if open.len() >= MAX_DEPTH { return .None }
+                    open.push(name)
+                    if !keep { hidden += 1 }
+                }
+            }
+            .EndTag => {
+                let last = open.pop() catch { NotFound => return .None }
+                if last != name { return .None }
+                if hidden > 0 { hidden -= 1 } else {
+                    out.push_str("</")
+                    out.push_str(name)
+                    out.push_byte('>')
+                }
+            }
+            _ => {}
+        }
+    }
+    if !open.is_empty() { return .None }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Drawn where an icon was not found.
+priv fn missing_icon(r: Rect, ink: Paint) -> (Shape, Shape) {
+    let k = std.f64.min(r.w, r.h) * 0.36
+    let box = Rect { x: r.x + r.w / 2.0 - k * 0.85, y: r.y + r.h / 2.0 - k * 0.85, w: 1.7 * k, h: 1.7 * k }
+    let cross: Vec<Seg> = [
+        .Move { x: box.x + box.w * 0.25, y: box.y + box.h * 0.25 },
+        .Line { x: box.x + box.w * 0.75, y: box.y + box.h * 0.75 },
+        .Move { x: box.x + box.w * 0.75, y: box.y + box.h * 0.25 },
+        .Line { x: box.x + box.w * 0.25, y: box.y + box.h * 0.75 },
+    ]
+    (Shape { geom: .Box { rect: box, radius: 4.0 }, stroke: ink, width: 1.4 },
+        Shape { geom: .Path { segs: cross }, stroke: ink, width: 1.4 })
+}

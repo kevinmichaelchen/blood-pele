@@ -1133,6 +1133,9 @@ priv fn translate_item(move item: scene.Item, dx: f64, dy: f64) -> scene.Item {
             }
             .Shape(scene.Shape { geom, fill: sh.fill, stroke: sh.stroke, width: sh.width, dash: sh.dash })
         }
+        .Icon(icon) => .Icon(scene.IconPlace {
+            name: icon.name.clone(), rect: scene.Rect { x: icon.rect.x + dx, y: icon.rect.y + dy, w: icon.rect.w, h: icon.rect.h }, ink: icon.ink,
+        }),
         .Text(t) => .Text(scene.Text {
             text: t.text, x: t.x + dx, y: t.y + dy, width: t.width, font: t.font, anchor: t.anchor, paint: t.paint, runs: t.runs, turn: t.turn,
         }),

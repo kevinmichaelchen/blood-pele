@@ -708,6 +708,10 @@ priv fn scale_scene(s: scene.Scene, k: f64) -> scene.Scene {
                 }
                 out.shape(scene.Shape { geom, fill: sh.fill, stroke: sh.stroke, width: sh.width * k, dash: sh.dash })
             }
+            .Icon(icon) => {
+                let r = icon.rect
+                out.icon(scene.IconPlace { name: icon.name.clone(), rect: scene.Rect { x: r.x * k, y: r.y * k, w: r.w * k, h: r.h * k }, ink: icon.ink })
+            }
             .Text(t) => {
                 let runs: Vec<scene.TextRun> = []
                 for r in t.runs {

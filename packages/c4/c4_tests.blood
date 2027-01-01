@@ -177,7 +177,7 @@ priv fn labels_near_lines(s: scene.Scene) -> bool {
                     }
                 }
             }
-            .Text(_) => {}
+            .Text(_) | .Icon(_) => {}
         }
     }
     for lab in labels {
@@ -434,7 +434,7 @@ test "boundaries stay clear unless given a colour" {
                     if sh.fill == .None { fill_ok = true }
                 }
             },
-            .Text(_) => {}
+            .Text(_) | .Icon(_) => {}
         }
     }
     assert fill_ok

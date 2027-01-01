@@ -517,6 +517,9 @@ priv fn shifted_item(item: scene.Item, dx: f64, dy: f64) -> scene.Item {
         }
         .Close => .Close,
         .Shape(s) => .Shape(scene.Shape { geom: shifted_geom(s.geom, dx, dy), fill: s.fill, stroke: s.stroke, width: s.width, dash: s.dash }),
+        .Icon(icon) => .Icon(scene.IconPlace {
+            name: icon.name.clone(), rect: scene.Rect { x: icon.rect.x + dx, y: icon.rect.y + dy, w: icon.rect.w, h: icon.rect.h }, ink: icon.ink,
+        }),
         .Text(t) => {
             let truns: Vec<scene.TextRun> = []
             for r in t.runs {

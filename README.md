@@ -14,6 +14,7 @@ blood build cli.main --release -o ./pele
 | `-o FILE` | Write to a file instead of standard output |
 | `--width PX` | Fit the drawing to this width |
 | `--theme light\|dark\|css` | Fixed colours, or CSS variables the page can set (default) |
+| `--icons PACK.json` | Draw icons from this [Iconify](https://iconify.design) pack. Can be given more than once |
 | `--check` | Also report drawing faults such as overlaps and overflowing text |
 
 Arrows can move, with Mermaid's own syntax, in flowcharts, swimlanes and use case diagrams:
@@ -25,6 +26,20 @@ flowchart LR
 ```
 
 `animation: fast` and `animation: slow` set the speed. The movement is CSS inside the SVG, so it needs no script, and it stops for readers who ask their system for less motion.
+
+Flowcharts, swimlanes and architecture diagrams can show icons:
+
+```
+flowchart LR
+  api@{ icon: "logos:go", label: "API" } --> db@{ icon: "logos:postgresql", form: "rounded", label: "Orders" }
+```
+
+```sh
+npm pack @iconify-json/logos && tar xzf iconify-json-logos-*.tgz   # package/icons.json
+./pele diagram.mmd --icons package/icons.json -o diagram.svg
+```
+
+No icons are built in, and nothing is downloaded while drawing. `form` is `square`, `rounded` or `circle`; `h` sets the height, and `pos: "t"` puts the label on top. An icon that is not in the packs is drawn as a crossed box and named on standard error. Packs have their own licences, and logos are often trademarks. The browser viewer cannot take packs yet.
 
 ## In a page
 
