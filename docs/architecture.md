@@ -28,7 +28,7 @@ flowchart LR
 - **Scene:** a plain list of shapes, text and groups. Each type builds one, so SVG output and checks are written once. The fork plan made this optional, because Pele's renderers already worked without it. Starting fresh, it costs nothing extra.
 - **Checker:** finds edges through boxes, edges that miss their target, overlapping boxes, text that overflows, and anything outside the drawing. It runs in tests and with `--check`.
 - **Layered layout:** a separate package that takes box sizes and arrows and returns positions. Flowchart, class, state and entity diagrams share it. It also lays out lanes, where every lane follows the same steps.
-- **Measuring:** a trait. A built-in width table is the default. Blood does not let a trait like this call out to JavaScript, so a browser will measure the characters in the text first and pass their widths in as data. How far that differs from real text, because of kerning, is not tested yet.
+- **Measuring:** a trait. A built-in width table is the default. Blood does not let a trait like this call out to JavaScript, so a browser will measure the characters in the text first and pass their widths in as data. Against 1,546 pieces of real text in Chromium and WebKit, the sum of the characters was never more than 0.03% short, and up to 6% long where letters are kerned, so text does not outgrow its box.
 - **One package per type,** so types can be built and tested separately.
 
 ## How much can be Blood
@@ -51,16 +51,18 @@ Target: beat Pele on all three with our own renderer.
 
 ### In a browser
 
-The same Blood package as WebAssembly, run in Node 26. Its SVG matches the native build byte for byte.
+All 33 types, measured in headless Chromium and WebKit from a local server, over Pele's 522 documentation examples:
 
-| | Pele 1.13.0 | Blood, fastest build | Blood, smallest build |
-|---|---:|---:|---:|
-| Download, gzipped | 270 kB for 33 types | 338 kB for 5 types | 264 kB for 5 types |
-| First render | 6.0 ms | about 8.7 ms | about 7.0 ms |
-| 5 nodes, warmed up | 0.066 ms | 0.043 ms | 0.067 ms |
-| 50 nodes, warmed up | 0.89 ms | 0.33 ms | 0.85 ms |
+| | Pele 1.13.0 | Blood |
+|---|---:|---:|
+| Download, gzipped | 273 kB | 993 kB |
+| Load and first drawing, Chromium | 28 ms | 30 ms |
+| Load and first drawing, WebKit | 31 ms | 23 ms |
+| Each drawing once warm, Chromium | 0.06 ms | 0.08 ms |
+| Each drawing once warm, WebKit | 0.08 ms | 0.09 ms |
+| 150-arrow flowchart, Chromium | 1.3 ms | 0.9 ms |
 
-So the browser version gains speed only once warm, and is likely to be a larger download than Pele. The command-line tool is where Blood clearly wins. Splitting the browser build by diagram type is the first thing to try.
+So in a browser the two are about level, and our download is nearly four times larger. A build without `--opt z` is 1.3 MB and barely faster. The code is spread evenly over the types, so splitting by type is the only large saving left. The command-line tool is where Blood clearly wins.
 
 Building it needs LLVM's `clang` and `wasm-ld`, because Apple's `clang` cannot target WebAssembly.
 
@@ -71,7 +73,7 @@ Building it needs LLVM's `clang` and `wasm-ld`, because Apple's `clang` cannot t
 3. **Styled text in labels:** bold, italic, HTML tags and entities such as `&lt;`. Shared by every type. *Done.*
 4. **Flowchart, state, class and entity diagrams.** *Done.*
 5. **The remaining types,** simplest first (done: packet, radar, quadrant, XY chart, Gantt, timeline, journey, mindmap, kanban, tree view, ishikawa, info, git graph, sankey, treemap, venn, railroad, Wardley, Cynefin, event modeling, use case, agentflow, swimlane, requirement, architecture, block, C4), following [parity.md](parity.md).
-6. **Browser viewer,** designed around the seven zoom bugs.
+6. **Browser viewer,** designed around the seven zoom bugs. *Done.*
 7. **PNG and extras:** folding, square corners, custom layouts.
 
 ## Risks
@@ -81,5 +83,4 @@ Building it needs LLVM's `clang` and `wasm-ld`, because Apple's `clang` cannot t
 | Blood is pre-alpha and changes without notice | The compiler version is pinned in `workspace.blood` |
 | Pele has 33 types | Build by usefulness. Stop when the rest are not worth it |
 | The browser download is larger than Pele's | Measure size as types are added, and split by type |
-| Measured widths differ from drawn text | Compare against real browsers before flowchart is called done |
 | Layout quality is hard to test | The checker catches faults. Looks still need a person to compare side by side |

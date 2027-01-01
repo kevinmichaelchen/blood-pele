@@ -1,4 +1,4 @@
-namespace pele
+namespace cli
 
 priv const USAGE: str = "usage: pele [FILE] [-o OUT] [--width PX] [--theme light|dark|css] [--today YYYY-MM-DD] [--check]\nReads standard input when FILE is missing or -.\n"
 
@@ -59,7 +59,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { st
     }
     let text = if file == "-" { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } else { std.sys.Fs.read_text(file)? }
     if checking {
-        let drawn = layout(text, options, scene.TableMeasure {}) catch {
+        let drawn = pele.layout(text, options, scene.TableMeasure {}) catch {
             e => { std.sys.Stdio.eprintln("pele: ${e.message()}"); return 1 }
         }
         let faults = scene.check(drawn)
@@ -69,7 +69,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { st
         if out is .Some(path) { std.sys.write_text(path, svg)? } else { std.sys.Stdio.write_out(svg)? }
         return 0
     }
-    let svg = render(text, options, colors) catch {
+    let svg = pele.render(text, options, colors) catch {
         e => { std.sys.Stdio.eprintln("pele: ${e.message()}"); return 1 }
     }
     if out is .Some(path) { std.sys.write_text(path, svg)? } else { std.sys.Stdio.write_out(svg)? }

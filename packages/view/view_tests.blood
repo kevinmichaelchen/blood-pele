@@ -1,0 +1,104 @@
+namespace view
+
+priv fn start(nat_w: f64, nat_h: f64, box_w: f64, box_h: f64) -> View {
+    let v = View {
+        nat_w: 0.0, nat_h: 0.0, box_w: 0.0, box_h: 0.0, fit: 0.0, scale: 0.0, x: 0.0, y: 0.0,
+        resting: 1.0, most: 3.0, always: 0.0, loose: 0.0, align: 0.0, shown_w: 0.0, shown_h: 0.0,
+    }
+    v.fit_to(nat_w, nat_h, box_w, box_h)
+    v
+}
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.001 }
+
+test "a wide drawing rests whole inside its box" {
+    let v = start(1000.0, 500.0, 400.0, 200.0)
+    assert near(v.scale, 0.4) && near(v.shown_w, 1000.0) && near(v.shown_h, 500.0)
+    assert v.zoomable() && v.can_enlarge() && !v.can_reduce()
+}
+
+test "a drawing that fits is left alone" {
+    let v = start(200.0, 100.0, 400.0, 100.0)
+    assert !v.zoomable()
+    v.zoom_to(2.0, 10.0, 10.0)
+    assert near(v.scale, 1.0) && v.resting == 1.0
+}
+
+test "zooming keeps the point under the pointer in place" {
+    let v = start(1000.0, 500.0, 400.0, 200.0)
+    v.zoom_to(0.8, 200.0, 100.0)
+    let x = v.x + 150.0 / v.scale
+    let y = v.y + 80.0 / v.scale
+    v.zoom_to(1.6, 150.0, 80.0)
+    assert near(v.x + 150.0 / v.scale, x) && near(v.y + 80.0 / v.scale, y)
+}
+
+test "Pele issue 154 a change in the box's size does not undo a zoom" {
+    let v = start(1000.0, 500.0, 400.0, 200.0)
+    v.zoom_to(1.0, 200.0, 100.0)
+    let mid = v.x + v.shown_w / 2.0
+    v.fit_to(1000.0, 500.0, 385.0, 192.0)
+    assert near(v.scale, 1.0) && near(v.x + v.shown_w / 2.0, mid)
+}
+
+test "Pele issue 105 a saved place can be restored" {
+    let v = start(1000.0, 500.0, 400.0, 200.0)
+    v.zoom_to(1.5, 300.0, 50.0)
+    let other = start(1000.0, 500.0, 400.0, 200.0)
+    other.set(v.scale, v.x, v.y)
+    assert other == v
+}
+
+test "Pele issue 113 a loose drawing can be dragged before it is enlarged" {
+    let fixed = start(200.0, 100.0, 400.0, 300.0)
+    assert !fixed.drag(30.0, 30.0)
+    let v = fixed.clone()
+    v.loose = 1.0
+    assert v.drag(30.0, 40.0)
+    assert near(v.x, -30.0) && near(v.y, -40.0)
+    let _ = v.drag(9000.0, 9000.0)
+    assert near(v.x, -200.0) && near(v.y, -200.0)
+}
+
+test "Pele issue 132 a swipe past the edge belongs to the page" {
+    let v = start(1000.0, 500.0, 400.0, 200.0)
+    assert !v.takes_swipe(0.0, -20.0)
+    v.zoom_to(1.0, 0.0, 0.0)
+    assert v.takes_swipe(0.0, -20.0)
+    assert !v.takes_swipe(0.0, 20.0)
+    let _ = v.drag(0.0, -9000.0)
+    assert !v.takes_swipe(0.0, -20.0)
+    assert v.takes_swipe(0.0, 20.0)
+}
+
+test "a redraw keeps the reader's place" {
+    let v = start(1000.0, 500.0, 400.0, 200.0)
+    v.zoom_to(1.0, 200.0, 100.0)
+    let x = v.x
+    v.fit_to(1000.0, 620.0, 400.0, 248.0)
+    assert near(v.scale, 1.0) && near(v.x, x)
+}
+
+test "any events leave a finite view inside the drawing" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let pick: Vec<f64> = [0.0, 1.0, -7.5, 40.0, 1.0e12, -1.0e12, std.f64.NAN, std.f64.INFINITY, 0.001, 333.0]
+    let v = start(pick[random.pick(10)], pick[random.pick(10)], pick[random.pick(10)], pick[random.pick(10)])
+    v.loose = (random.pick(2)).to_f64()
+    v.always = (random.pick(2)).to_f64()
+    for _ in 0..40 {
+        let (a, b, c) = (pick[random.pick(10)], pick[random.pick(10)], pick[random.pick(10)])
+        match random.pick(5) {
+            0 => v.zoom_to(a, b, c),
+            1 => { let _ = v.drag(a, b) }
+            2 => v.fit_to(a, b, c, 200.0),
+            3 => v.set(a, b, c),
+            _ => v.rest(),
+        }
+        assert std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && v.scale > 0.0
+        assert v.shown_w > 0.0 && v.shown_h > 0.0
+        // Whichever is smaller, the drawing or the view, lies inside the other.
+        let slack = v.nat_w - v.shown_w
+        let give = 0.001 + std.f64.abs(slack) * 1.0e-9
+        assert v.x >= std.f64.min(slack, 0.0) - give && v.x <= std.f64.max(slack, 0.0) + give
+    }
+}

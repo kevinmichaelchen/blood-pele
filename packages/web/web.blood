@@ -1,0 +1,138 @@
+/// Exports for the page. Text comes in as UTF-8, and so do the widths of its characters, because
+/// the page knows its fonts and this module does not.
+namespace web
+
+priv const STYLES: u64 = 4
+
+/// Widths measured by the page for an em of 1: regular, bold, mono and bold mono for each character.
+pub struct PageMeasure { chars: Vec<u32>, widths: Vec<f64>, ascii: Vec<u32> }
+
+pub fn page_measure(chars: [u32], widths: [f64]) -> PageMeasure {
+    let m = PageMeasure { chars: [], widths: [], ascii: Vec.filled(128, std.u32.MAX) }
+    if widths.len() != chars.len() * STYLES { return m }
+    for i in 0..chars.len() {
+        // The search below needs them in order. Out of order, the built-in table is used.
+        if i > 0 && chars[i] <= chars[i - 1] { break }
+        if chars[i] < 128 { m.ascii[chars[i].to_u64()] = i.to_u32() }
+        m.chars.push(chars[i])
+        for k in 0..STYLES {
+            let w = widths[i * STYLES + k]
+            m.widths.push(if std.f64.is_finite(w) && w >= 0.0 && w < 20.0 { w } else { 0.6 })
+        }
+    }
+    m
+}
+
+priv fn PageMeasure.find(m: PageMeasure, c: u32) -> Option<u64> {
+    if c < 128 {
+        let i = m.ascii[c.to_u64()]
+        return if i == std.u32.MAX { .None } else { .Some(i.to_u64()) }
+    }
+    let lo: u64 = 0
+    let hi = m.chars.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.chars[mid] < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < m.chars.len() && m.chars[lo] == c { .Some(lo) } else { .None }
+}
+
+impl scene.Measure for PageMeasure {
+    fn width(m: Self, text: str, font: scene.Font) -> f64 {
+        let style: u64 = (if font.mono { 2 } else { 0 }) + if font.bold { 1 } else { 0 }
+        let sum = 0.0
+        let at: u64 = 0
+        let n = text.len()
+        while at < n {
+            let c: u32 = std.text.decode_char(text, at).c
+            let end = at + 1
+            if c >= 128 {
+                end = std.text.cluster_at(text, at).end
+                if end <= at { break }
+            }
+            // Joined characters, such as family emoji, take the room of the first.
+            sum += if m.find(c) is .Some(i) { m.widths[i * STYLES + style] * font.size }
+                else { scene.TableMeasure {}.width(text[at..end], font) }
+            at = end
+        }
+        sum
+    }
+}
+
+/// A finished drawing or the reason there is none, kept until the page has copied it.
+struct Answer { status: u32, line: u32, text: str }
+
+/// `opts` holds width (0 for any), font size, padding, colours (0 page, 1 light, 2 dark) and today in days.
+pub fn answer(text: [u8], opts: [f64], chars: [u32], widths: [f64]) -> (u32, u32, str) {
+    let source = std.text.from_utf8_slice(text) catch { std.Malformed { .. } => return (3, 0, "The text is not valid UTF-8.") }
+    let options = scene.Options {}
+    let colors: scene.Colors = .Variables
+    if opts.len() >= 5 {
+        if std.f64.is_finite(opts[0]) && opts[0] > 0.0 { options.max_width = .Some(opts[0]) }
+        if opts[1] >= 1.0 && opts[1] <= 200.0 { options.font_size = opts[1] }
+        if opts[2] >= 0.0 && opts[2] <= 1000.0 { options.padding = opts[2] }
+        colors = if opts[3] == 1.0 { .Light } else if opts[3] == 2.0 { .Dark } else { .Variables }
+        if std.f64.abs(opts[4]) < 1.0e8 { options.today = .Some(opts[4].to_i32()) }
+    }
+    let drawn = pele.layout(source, options, page_measure(chars, widths)) catch {
+        e => {
+            let (status, line): (u32, u32) = match e {
+                .Empty => (1, 0),
+                .Unsupported { .. } => (2, 0),
+                .Syntax { line, .. } => (3, line.to_u32()),
+                .Limit { .. } => (4, 0),
+            }
+            return (status, line, e.message())
+        }
+    }
+    (0, 0, scene.to_svg(drawn, options, colors))
+}
+
+/// Returns a handle for the calls below, or 0.
+@export("pele_render")
+pub fn pele_render(text: [u8], opts: [f64], chars: [u32], widths: [f64]) -> u64 {
+    let (status, line, out) = answer(text, opts, chars, widths)
+    std.hot.box_new(Answer { status, line, text: out })
+}
+
+/// 0 drawn, 1 empty, 2 unknown type, 3 syntax, 4 a limit was reached.
+@export("pele_status")
+pub fn pele_status(handle: u64) -> u32 { std.hot.with_box<Answer, u32>(handle, { a => a.status }) }
+
+@export("pele_line")
+pub fn pele_line(handle: u64) -> u32 { std.hot.with_box<Answer, u32>(handle, { a => a.line }) }
+
+@export("pele_size")
+pub fn pele_size(handle: u64) -> u32 { std.hot.with_box<Answer, u32>(handle, { a => a.text.len().to_u32() }) }
+
+/// Copies the answer out and frees it.
+@export("pele_take")
+pub fn pele_take(handle: u64, mut out: [u8]) {
+    let a = std.hot.box_into_inner<Answer>(handle)
+    let n = std.num.min(out.len(), a.text.len())
+    for i in 0..n { out[i] = a.text.byte(i) }
+}
+
+@export("pele_view_fit")
+pub fn pele_view_fit(mut v: view.View, nat_w: f64, nat_h: f64, box_w: f64, box_h: f64) { v.fit_to(nat_w, nat_h, box_w, box_h) }
+
+@export("pele_view_rest")
+pub fn pele_view_rest(mut v: view.View) { v.rest() }
+
+@export("pele_view_zoom")
+pub fn pele_view_zoom(mut v: view.View, scale: f64, px: f64, py: f64) { v.zoom_to(scale, px, py) }
+
+@export("pele_view_drag")
+pub fn pele_view_drag(mut v: view.View, dx: f64, dy: f64) { let _ = v.drag(dx, dy) }
+
+@export("pele_view_set")
+pub fn pele_view_set(mut v: view.View, scale: f64, x: f64, y: f64) { v.set(scale, x, y) }
+
+@export("pele_view_takes_swipe")
+pub fn pele_view_takes_swipe(mut v: view.View, dx: f64, dy: f64) -> bool { v.takes_swipe(dx, dy) }
+
+/// Which controls apply: 1 can be zoomed at all, 2 can go larger, 4 can go smaller.
+@export("pele_view_can")
+pub fn pele_view_can(mut v: view.View) -> u32 {
+    (if v.zoomable() { 1 } else { 0 }) + (if v.can_enlarge() { 2 } else { 0 }) + if v.can_reduce() { 4 } else { 0 }
+}

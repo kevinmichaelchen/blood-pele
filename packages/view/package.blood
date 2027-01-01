@@ -1,0 +1,8 @@
+/// Zoom and pan arithmetic for the browser viewer. Knows nothing about browsers.
+Package {
+    name: "view"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: []
+}

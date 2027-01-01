@@ -1,0 +1,8 @@
+/// The command-line tool. Apart from `pele` so that the browser build can use that package too.
+Package {
+    name: "cli"
+    version: "0.1.0"
+    src: "."
+    entry: "cli.main"
+    deps: [Dep { name: "scene" }, Dep { name: "gantt" }, Dep { name: "pele" }]
+}
