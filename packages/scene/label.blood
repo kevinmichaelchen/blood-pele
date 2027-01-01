@@ -1150,3 +1150,19 @@ priv fn put_line(mut sc: Scene, l: Label, i: u64, x: f64, y: f64, anchor: Anchor
     }
     sc.text(Text { text: line.text.clone(), x, y, width: line.width, font: l.font, anchor, paint, runs, turn })
 }
+
+/// The widest word of a label, where a word is what wrapping would only split as a last resort.
+pub fn widest_word<M: Measure>(raw: str, font: Font, markdown: bool, m: M) -> f64 {
+    let best = 0.0
+    for line in layout(raw, font, .None, markdown, m).lines {
+        for f in build_frags(line, m) { best = std.f64.max(best, f.width) }
+    }
+    best
+}
+
+/// Wraps at `max_width`, or a little wider where that keeps a word in one piece. Words wider than
+/// `most` are split all the same.
+pub fn layout_whole<M: Measure>(raw: str, font: Font, max_width: f64, most: f64, markdown: bool, m: M) -> Label {
+    let room = if max_width >= most { max_width } else { std.f64.max(max_width, std.f64.min(most, widest_word(raw, font, markdown, m))) }
+    layout(raw, font, .Some(room), markdown, m)
+}

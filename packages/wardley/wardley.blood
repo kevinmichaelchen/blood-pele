@@ -1329,6 +1329,14 @@ priv fn draw_plot<M: scene.Measure>(model: Model, src: scene.Source, options: sc
     s.open(scene.Group { class: "wardley-frame" })
     // Frame paths are drawn after computing stage labels; collect stage labels separately.
     let stage_labels: Vec<(scene.Label, f64)> = []
+    // On a narrow map the stage names are set smaller, down to 9, before any word is split.
+    let stage_size = small
+    if !custom && !stages.is_empty() {
+        let room = std.f64.max(48.0, plot_w / stages.len().to_f64() - 12.0)
+        let widest = 0.0
+        for name in stages { widest = std.f64.max(widest, scene.widest_word(name, scene.Font { size: small }, false, m)) }
+        if widest > room { stage_size = std.f64.max(std.f64.min(9.0, small), std.f64.floor(small * room / widest * 10.0) / 10.0) }
+    }
     for i in 0..stages.len() {
         let start = if custom { mut_previous } else { i.to_f64() / stages.len().to_f64() }
         let end = if custom { clamp(boundaries[i], 0.0, 1.0) } else { (i.to_f64() + 1.0) / stages.len().to_f64() }
@@ -1338,7 +1346,7 @@ priv fn draw_plot<M: scene.Measure>(model: Model, src: scene.Source, options: sc
             frame_segs.push(.Line { x: start * plot_w, y: plot_h })
         }
         let max_lab = std.f64.max(48.0, std.f64.abs(end - start) * plot_w - 12.0)
-        let label = text_label(stages[i].clone(), small, max_lab, false, m)
+        let label = text_label(stages[i], stage_size, max_lab, false, m)
         let lx = ((start + end) / 2.0) * plot_w
         if plot_h + 8.0 + label.height > mut_stage_bottom { mut_stage_bottom = plot_h + 8.0 + label.height }
         stage_labels.push((label, lx))

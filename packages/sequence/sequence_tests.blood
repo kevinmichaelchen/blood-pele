@@ -898,3 +898,13 @@ test "styled labels come from the shared label module" {
     assert qlines[0] == "<x> & ' ' \" #"
     assert qsvg.contains("&lt;x&gt; &amp; ' ' \" #")
 }
+
+test "a narrow page never splits a name" {
+    let text = "sequenceDiagram\n"
+    for i in 0..9 { text.push("participant P$i as Participant $i\n") }
+    text.push("P0->>P8: Hello")
+    let options = scene.Options { max_width: .Some(300.0) }
+    let src = scene.read(text, options)?
+    let svg = scene.to_svg(draw(parse(src, options)?, src, options, scene.TableMeasure {}), options)
+    assert svg.contains(">Participant<")
+}

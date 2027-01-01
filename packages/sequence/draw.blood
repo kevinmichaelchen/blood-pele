@@ -221,7 +221,9 @@ priv fn tight_conf(base: Conf, cap: f64) -> Conf {
 }
 
 priv fn label_layout<M: scene.Measure>(raw: str, font: scene.Font, wrap: bool, max_w: f64, m: M) -> scene.Label {
-    scene.layout(raw, font, if wrap { .Some(max_w) } else { .None }, false, m)
+    if !wrap { return scene.layout(raw, font, .None, false, m) }
+    // A diagram too wide for its page can be scaled down. A name cut in two cannot be read at any size.
+    scene.layout_whole(raw, font, max_w, 160.0, false, m)
 }
 
 priv fn add_box_shape(mut sc: scene.Scene, x: f64, y: f64, w: f64, h: f64, r: f64, fill: scene.Paint, stroke: scene.Paint) {
