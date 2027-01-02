@@ -25,6 +25,7 @@ Read [docs/architecture.md](docs/architecture.md) first. [docs/parity.md](docs/p
 | `packages/cli` | Command-line tool |
 | `packages/view` | Zoom and pan arithmetic. Knows nothing about browsers |
 | `packages/web` | What the browser calls, built by `web/build.sh` |
+| `examples` | One diagram of each type, shown in the README. `examples/draw.sh` draws them again after a change to the output |
 | `web/pele.js` | The loader: fonts, elements and events only. Anything that can be worked out without the page belongs in `packages/view` |
 
 `packages/pie` is the pattern to copy. Shared code goes in `scene` only when two types need it.

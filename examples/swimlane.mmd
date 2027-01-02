@@ -1,0 +1,14 @@
+swimlane-beta LR
+  subgraph Customer
+    order([Order])
+    eat([Eat])
+  end
+  subgraph Kitchen
+    cook[Cook] --> plate[Plate]
+  end
+  subgraph Rider
+    ride[Deliver]
+  end
+  order --> cook
+  plate --> ride
+  ride --> eat

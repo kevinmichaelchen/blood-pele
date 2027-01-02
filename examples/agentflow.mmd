@@ -1,0 +1,11 @@
+agentflow-beta TB
+  flow triage["Triage"]
+    issue["New issue"]@{ shape: input }
+    read["Read the code"]@{ shape: tool }
+    known{"Known bug?"}
+    issue --> read --> known
+  end
+  link["Link the duplicate"]@{ shape: action }
+  fix["Write a fix"]@{ shape: task }
+  known -- yes --> link
+  known -- no --> fix
