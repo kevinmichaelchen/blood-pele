@@ -1,0 +1,13 @@
+usecase-beta
+  direction LR
+  actor Reader
+  actor Librarian
+  systemBoundary library["Library"]
+    Borrow("Borrow a book")
+    Return("Return a book")
+    Check("Check the card")
+  end
+  Reader --> Borrow
+  Reader --> Return
+  Librarian --> Return
+  Borrow ..> : include Check

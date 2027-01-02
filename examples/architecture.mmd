@@ -1,0 +1,9 @@
+architecture-beta
+  group api(cloud)[API]
+  service web(internet)[Web]
+  service gateway(server)[Gateway] in api
+  service db(database)[Orders] in api
+  service disk(disk)[Backups] in api
+  web:R --> L:gateway
+  gateway:R --> L:db
+  db:B --> T:disk

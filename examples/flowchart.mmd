@@ -1,0 +1,6 @@
+flowchart LR
+  push([Push]) --> test[Run the tests]
+  test --> ok{Pass?}
+  ok -- yes --> deploy[(Deploy)]
+  ok -- no --> fix[Fix it]
+  fix --> test

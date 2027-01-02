@@ -1,0 +1,10 @@
+gantt
+  title New kitchen
+  dateFormat YYYY-MM-DD
+  section Prepare
+  Measure :done, m, 2026-03-02, 3d
+  Order cabinets :active, o, after m, 14d
+  section Build
+  Remove the old one :crit, r, after o, 4d
+  Fit cabinets :f, after r, 7d
+  Open :milestone, after f, 0d

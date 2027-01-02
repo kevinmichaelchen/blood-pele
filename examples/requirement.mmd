@@ -1,0 +1,12 @@
+requirementDiagram
+  requirement speed {
+    id: 1
+    text: Draw in under 10 ms
+    risk: medium
+    verifymethod: test
+  }
+  element renderer {
+    type: program
+    docRef: docs/architecture.md
+  }
+  renderer - satisfies -> speed

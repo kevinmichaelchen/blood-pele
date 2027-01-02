@@ -1,0 +1,8 @@
+C4Context
+  title Online shop
+  Person(customer, "Customer", "Buys things")
+  System(shop, "Shop", "Takes orders")
+  System_Ext(bank, "Bank", "Takes payments")
+  Rel(customer, shop, "Orders from")
+  Rel(shop, bank, "Charges", "HTTPS")
+  UpdateLayoutConfig($c4ShapeInRow="2")

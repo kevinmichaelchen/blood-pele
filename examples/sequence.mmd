@@ -1,0 +1,13 @@
+sequenceDiagram
+  participant B as Browser
+  participant A as App
+  participant D as Database
+  B->>+A: Open the page
+  A->>+D: Find the record
+  D-->>-A: One row
+  alt allowed
+    A-->>B: The page
+  else not allowed
+    A-->>B: 403
+  end
+  deactivate A
